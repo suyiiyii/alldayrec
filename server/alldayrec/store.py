@@ -43,10 +43,24 @@ STORAGES = ("local", "s3", "dir")
 STORE_IMPL = os.environ.get("STORE_IMPL", "opendal")  # opendal | legacy
 STORE_IMPLS = ("legacy", "opendal")
 COLD_MARKER = ".alldayrec-cold"
+COLD_DIR_UNSUPPORTED = (
+    "STORAGE=dir requires POSIX dir_fd support (Linux/macOS) to guarantee mount-handle safety "
+    "and atomic no-overwrite writes; on Windows, use STORAGE=s3 (OpenDAL) or STORAGE=local"
+)
 REMOTE_PREFIXES = ("s3:", "cold:")
 OPENDAL_NEEDS = ("STORE_IMPL=opendal and STORAGE=dir need opendal==0.48.0: "
                  "pip install alldayrec, or in a checkout uv sync --locked")
 PUT_MAX = 5 * 1024 ** 3  # one PUT's limit (S3, and so most of its kind): no multipart, so no larger object
+
+
+def supports_cold_dir() -> bool:
+    return (
+        sys.platform != "win32"
+        and os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    )
 
 
 def is_remote(path: str) -> bool:
@@ -377,6 +391,8 @@ def check():
         if STORE_IMPL == "opendal" and not importlib.util.find_spec("opendal"):
             raise SystemExit(OPENDAL_NEEDS)
     elif STORAGE == "dir":
+        if not supports_cold_dir():
+            raise SystemExit(COLD_DIR_UNSUPPORTED)
         if STORE_IMPL == "legacy":
             raise SystemExit("STORAGE=dir requires STORE_IMPL=opendal (STORE_IMPL=legacy only supports S3)")
         if not importlib.util.find_spec("opendal"):
@@ -414,9 +430,11 @@ def s3():
 
 
 def cold():
-    """The cold directory store of STORAGE=dir, from COLD_DIR (always backed by OpenDAL fs)."""
+    """The cold directory store of STORAGE=dir, from COLD_DIR (POSIX dir_fd only: Linux/macOS)."""
     global _cold
     if _cold is None:
+        if not supports_cold_dir():
+            raise RuntimeError(COLD_DIR_UNSUPPORTED)
         if STORE_IMPL == "legacy":
             raise ValueError("STORAGE=dir requires STORE_IMPL=opendal (STORE_IMPL=legacy only supports S3)")
         cold_dir = os.environ.get("COLD_DIR", "").strip()

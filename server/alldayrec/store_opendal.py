@@ -4,12 +4,16 @@ S3 (OpenDALStore): drop-in replacement for store.S3 with identical key layout (S
 (x-amz-meta-sha256), conditional writes (If-None-Match: * / If-Match: <etag>), metrics (store.timed), and error types
 (store.Conflict / store.Unreachable).
 
-Cold directory (OpenDALDirStore, STORAGE=dir + COLD_DIR): Apache OpenDAL ``fs`` backend over a mounted HDD or NAS
-directory. Enforces a mount marker file (``.alldayrec-cold``) checked at startup and before every operation so an
-unmounted drive is never written through onto the root SSD. Writes without xattrs (checksums live in SQLite), uses
-``atomic_write_dir`` inside ``COLD_DIR`` (OpenDAL 0.48 fsyncs the temp file before atomic ``RENAME_NOREPLACE``), and
-explicitly fsyncs parent directories before returning. Late merges write new generation-tagged files instead of
-relying on ETag/``if_match``. Runs synchronously on the caller's thread (threads.MEDIA, seal.loop, trim).
+Cold directory (OpenDALDirStore, STORAGE=dir + COLD_DIR): POSIX dir_fd-bound cold directory store over a mounted HDD
+or NAS directory (Linux/macOS only; platforms without dir_fd such as Windows are rejected cleanly in favor of
+STORAGE=s3 or STORAGE=local). Enforces a mount marker file (``.alldayrec-cold``) checked at startup and before/after
+every operation on an opened mount directory fd (``O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC``) so an unmounted drive is
+never written through onto the root SSD. Writes without xattrs (checksums live in SQLite), stages in
+``<COLD_DIR>/.alldayrec-tmp`` with ``fsync``, publishes atomically without overwriting (``os.link`` ->
+``renameat2(RENAME_NOREPLACE)`` / ``renameatx_np(RENAME_EXCL)`` -> ``O_CREAT | O_EXCL`` copy+fsync; never plain
+``os.rename``), and explicitly fsyncs the full parent directory chain before returning or claiming landed files. Late
+merges write new generation-tagged files instead of relying on ETag/``if_match``. Runs synchronously on the caller's
+thread (threads.MEDIA, seal.loop, trim).
 
 Known differences vs legacy store.S3:
 - Payload signing: OpenDAL's S3 backend sends ``x-amz-content-sha256: UNSIGNED-PAYLOAD`` instead of
@@ -40,6 +44,7 @@ Known differences vs legacy store.S3:
   response), so ``write()`` raises ``store.Unreachable`` rather than a false ``store.Conflict``.
   Callers (``seal.py``) then recover cleanly on the next step via ``landed()`` -> ``seal.matches()``.
 """
+import ctypes
 import datetime as dt
 import errno
 import hashlib
@@ -62,7 +67,6 @@ from alldayrec import store
 
 log = logging.getLogger("live")
 _dir_sync_warned = False
-_POSIX_DIR_FD = sys.platform != "win32" and os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
 
 # opendal 0.48 exception classes all inherit directly from Exception (not Error, not OSError).
 # Map every one explicitly so none escape uncaught as HTTP 500.
@@ -378,6 +382,101 @@ _UNSUPPORTED_HARDLINK = frozenset(
     )
     if e is not None
 )
+_RENAME_NOREPLACE_LINUX = 1
+_RENAME_EXCL_DARWIN = 0x00000004
+_UNSUPPORTED_RENAME_NOREPLACE = frozenset(
+    e for e in (
+        errno.EINVAL,
+        errno.ENOSYS,
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+    )
+    if e is not None
+)
+
+
+def _load_renameat_noreplace():
+    if sys.platform.startswith("linux"):
+        name, flag = "renameat2", _RENAME_NOREPLACE_LINUX
+    elif sys.platform == "darwin":
+        name, flag = "renameatx_np", _RENAME_EXCL_DARWIN
+    else:
+        return None, 0
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, name, None)
+    except OSError:
+        return None, 0
+    if fn is None:
+        return None, 0
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    return fn, flag
+
+
+_RENAMEAT_NOREPLACE_FN, _RENAMEAT_NOREPLACE_FLAG = _load_renameat_noreplace()
+
+
+def _renameat_noreplace(src_dir_fd: int, src_name: str, dst_dir_fd: int, dst_name: str) -> bool:
+    """Atomically rename src -> dst only when dst does not exist (never overwrites).
+    Returns True on success, False if the OS/filesystem does not support non-overwriting atomic rename,
+    raises FileExistsError if dst already exists, or OSError on other I/O failures."""
+    if _RENAMEAT_NOREPLACE_FN is None:
+        return False
+    ctypes.set_errno(0)
+    rc = _RENAMEAT_NOREPLACE_FN(
+        src_dir_fd, os.fsencode(src_name), dst_dir_fd, os.fsencode(dst_name), _RENAMEAT_NOREPLACE_FLAG
+    )
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        raise FileExistsError(err, os.strerror(err), dst_name)
+    if err in _UNSUPPORTED_RENAME_NOREPLACE:
+        return False
+    raise OSError(err, os.strerror(err), dst_name)
+
+
+def _publish_excl_copy(src_dir_fd: int, src_name: str, dst_dir_fd: int, dst_name: str) -> None:
+    """Atomically create dst with O_CREAT|O_EXCL (never overwrites an existing file), copy bytes from src, and fsync.
+    Raises FileExistsError if dst already exists."""
+    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    wflags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    src_fd = os.open(src_name, rflags, dir_fd=src_dir_fd)
+    dst_fd: int | None = None
+    try:
+        dst_fd = os.open(dst_name, wflags, 0o666, dir_fd=dst_dir_fd)
+        while True:
+            chunk = os.read(src_fd, store.COPY_BYTES)
+            if not chunk:
+                break
+            mv = memoryview(chunk)
+            written = 0
+            while written < len(chunk):
+                written += os.write(dst_fd, mv[written:])
+        os.fsync(dst_fd)
+    except BaseException:
+        if dst_fd is not None:
+            try:
+                os.close(dst_fd)
+            except OSError:
+                pass
+            dst_fd = None
+            try:
+                os.unlink(dst_name, dir_fd=dst_dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        if dst_fd is not None:
+            os.close(dst_fd)
+        os.close(src_fd)
 
 
 def _fsync_dir_fd(parent: Path, fd: int):
@@ -428,29 +527,28 @@ def _rel_parts(key: str) -> tuple[str, ...]:
 
 
 class OpenDALDirStore:
-    """Mounted HDD / NAS cold directory store.
+    """Mounted HDD / NAS cold directory store (POSIX dir_fd only: Linux/macOS).
 
     Verifies the mount marker (.alldayrec-cold) at construction and on every operation (never auto-creates it).
-    On POSIX, binds verification and all directory/file I/O to an opened mount directory fd (dir_fd with O_NOFOLLOW)
-    so an unmount/remount race cannot write through onto the underlying SSD mountpoint; on Windows, uses OpenDAL fs
-    with separate read/write operators and pre/post mount checks on every exit path. Stores no xattrs (checksums live
-    in SQLite), refuses overwrites (if_not_exists semantics), and fsyncs both file and full parent directory chain
-    before returning or claiming landed files.
+    Binds verification and all directory/file I/O to an opened mount directory fd (dir_fd with O_NOFOLLOW) so an
+    unmount/remount race cannot write through onto the underlying SSD mountpoint. Stores no xattrs (checksums live
+    in SQLite), refuses overwrites via atomic no-replace publish (os.link -> renameat2/renameatx_np -> O_CREAT|O_EXCL,
+    never plain os.rename), and fsyncs both file and full parent directory chain before returning or claiming landed
+    files. Platforms without POSIX dir_fd (such as Windows) are rejected explicitly.
     """
 
     supports_etag = False
 
     def __init__(self, root: str | Path, prefix: str = ""):
+        if not store.supports_cold_dir():
+            raise RuntimeError(store.COLD_DIR_UNSUPPORTED)
         self.root = Path(root)
         self.marker = self.root / store.COLD_MARKER
         self.prefix = prefix.strip("/") + "/" if prefix.strip("/") else ""
         self._tmp_name = ".alldayrec-tmp"
-        self._tmp_dir = self.root / self._tmp_name
         self._lock = threading.RLock()
         self._root_fd: int | None = None
         self._mount_id: tuple[int, int] | None = None
-        self._read_op: opendal.Operator | None = None
-        self._write_op: opendal.Operator | None = None
         self.check_ready()
 
     def _reset_mount_locked(self):
@@ -461,8 +559,6 @@ class OpenDALDirStore:
                 pass
             self._root_fd = None
         self._mount_id = None
-        self._read_op = None
-        self._write_op = None
 
     def close(self):
         with self._lock:
@@ -473,18 +569,6 @@ class OpenDALDirStore:
             self.close()
         except Exception:
             pass
-
-    def _check_ready_win32(self):
-        try:
-            ok = self.root.is_dir() and self.marker.is_file()
-        except OSError as e:
-            with self._lock:
-                self._reset_mount_locked()
-            raise store.Unreachable(f"cold storage unreachable: {self.marker}: {type(e).__name__}: {e}") from None
-        if not ok:
-            with self._lock:
-                self._reset_mount_locked()
-            raise store.Unreachable(f"cold storage marker missing (drive not mounted?): {self.marker}")
 
     def _acquire_mount(self) -> tuple[int, tuple[int, int]]:
         """Verify mount & marker and return a private dup'd root dir_fd + (st_dev, st_ino). Never creates files/dirs."""
@@ -524,12 +608,25 @@ class OpenDALDirStore:
                     cur_st = os.stat(self.root)
                     if (fd_st.st_dev, fd_st.st_ino) != (cur_st.st_dev, cur_st.st_ino):
                         raise store.Unreachable(f"cold storage mount changed during open: {self.root}")
+                except store.Unreachable:
+                    os.close(fd)
+                    raise
+                except FileNotFoundError:
+                    os.close(fd)
+                    raise store.Unreachable(f"cold storage marker missing (drive not mounted?): {self.marker}") from None
+                except OSError as e:
+                    os.close(fd)
+                    raise store.Unreachable(f"cold storage unreachable: {self.marker}: {type(e).__name__}: {e}") from None
                 except BaseException:
                     os.close(fd)
                     raise
                 self._root_fd = fd
                 self._mount_id = (fd_st.st_dev, fd_st.st_ino)
-            return os.dup(self._root_fd), self._mount_id
+            try:
+                return os.dup(self._root_fd), self._mount_id
+            except OSError as e:
+                self._reset_mount_locked()
+                raise store.Unreachable(f"cold storage unreachable: {self.root}: {type(e).__name__}: {e}") from None
 
     def _verify_mount_after(self, op_fd: int, mount_id: tuple[int, int]):
         """Verify mount identity and marker remained intact through the operation; invalidate handle on failure."""
@@ -555,9 +652,6 @@ class OpenDALDirStore:
             raise store.Unreachable(f"cold storage mount changed or marker missing: {self.marker}")
 
     def check_ready(self):
-        if not _POSIX_DIR_FD:
-            self._check_ready_win32()
-            return
         op_fd, mount_id = self._acquire_mount()
         try:
             self._verify_mount_after(op_fd, mount_id)
@@ -601,34 +695,6 @@ class OpenDALDirStore:
                 except OSError:
                     pass
 
-    def _win_read_op(self) -> opendal.Operator:
-        self._check_ready_win32()
-        with self._lock:
-            if self._read_op is None:
-                try:
-                    self._read_op = opendal.Operator.from_config({"scheme": "fs", "root": str(self.root)})
-                except OPENDAL_ERRORS as e:
-                    _raise_mapped("INIT", str(self.root), e)
-            return self._read_op
-
-    def _win_write_op(self) -> opendal.Operator:
-        self._check_ready_win32()
-        try:
-            self._tmp_dir.mkdir(exist_ok=True)
-        except OSError as e:
-            raise store.Unreachable(f"cold storage temp dir unreachable: {self._tmp_dir}: {e}") from None
-        with self._lock:
-            if self._write_op is None:
-                try:
-                    self._write_op = opendal.Operator.from_config({
-                        "scheme": "fs",
-                        "root": str(self.root),
-                        "atomic_write_dir": str(self._tmp_dir),
-                    })
-                except OPENDAL_ERRORS as e:
-                    _raise_mapped("INIT", str(self.root), e)
-            return self._write_op
-
     def key(self, path: str) -> str:
         return store._object_key(self.prefix, path, kv_key="cold_prefix")
 
@@ -637,26 +703,6 @@ class OpenDALDirStore:
 
     def read(self, path: str, pos: int, size: int) -> bytes:
         k = self.key(path)
-        if not _POSIX_DIR_FD:
-            with store.timed("read"):
-                op = self._win_read_op()
-                if size <= 0:
-                    self._check_ready_win32()
-                    return b""
-                try:
-                    data = op.read(k, offset=pos, limit=size)
-                except oex.RangeNotSatisfied:
-                    self._check_ready_win32()
-                    return b""
-                except oex.NotFound as e:
-                    self._check_ready_win32()
-                    _raise_mapped("GET", k, e)
-                except OPENDAL_ERRORS as e:
-                    _raise_mapped("GET", k, e)
-                except OSError as e:
-                    _raise_file_oserror("GET", k, e)
-                self._check_ready_win32()
-                return data
         parts = _rel_parts(k)
         with store.timed("read"):
             op_fd, mount_id = self._acquire_mount()
@@ -705,45 +751,6 @@ class OpenDALDirStore:
     def download(self, path: str, out: BinaryIO):
         """The whole cold file into out, in bounded reads."""
         k = self.key(path)
-        if not _POSIX_DIR_FD:
-            with store.timed("read"):
-                op = self._win_read_op()
-                try:
-                    rf = op.open(k, "rb")
-                except oex.NotFound as e:
-                    self._check_ready_win32()
-                    _raise_mapped("GET", k, e)
-                except OPENDAL_ERRORS as e:
-                    _raise_mapped("GET", k, e)
-                except OSError as e:
-                    _raise_file_oserror("GET", k, e)
-                failed = False
-                try:
-                    while True:
-                        try:
-                            data = rf.read(store.COPY_BYTES)
-                        except OPENDAL_ERRORS as e:
-                            _raise_mapped("GET", k, e)
-                        except OSError as e:
-                            _raise_file_oserror("GET", k, e)
-                        if not data:
-                            break
-                        out.write(data)
-                except BaseException:
-                    failed = True
-                    raise
-                finally:
-                    try:
-                        rf.close()
-                    except OPENDAL_ERRORS as e:
-                        if not failed:
-                            _raise_mapped("GET", k, e)
-                    except OSError as e:
-                        if not failed:
-                            _raise_file_oserror("GET", k, e)
-                out.flush()
-                self._check_ready_win32()
-            return
         parts = _rel_parts(k)
         with store.timed("read"):
             op_fd, mount_id = self._acquire_mount()
@@ -777,8 +784,9 @@ class OpenDALDirStore:
                 os.close(op_fd)
 
     def write(self, path: str, data: bytes | BinaryIO, sha: str | None = None, replaces: str | None = None) -> None:
-        """Write path whole to the mounted cold directory without xattrs. Refuses overwrites (if_not_exists),
-        fsyncs the file and full parent directory chain, and binds all I/O to the opened mount directory fd."""
+        """Write path whole to the mounted cold directory without xattrs. Refuses overwrites atomically
+        (os.link -> renameat2/renameatx_np -> O_CREAT|O_EXCL copy+fsync; never plain os.rename), fsyncs the file
+        and full parent directory chain, and binds all I/O to the opened mount directory fd."""
         if replaces is not None:
             raise store.Unreachable("cold directory storage does not support if_match/ETag overwrites")
         if isinstance(data, bytes):
@@ -788,32 +796,6 @@ class OpenDALDirStore:
         if size > store.PUT_MAX:
             raise OSError(errno.EFBIG, f"{path}: {size} bytes is over one PUT's {store.PUT_MAX} limit")
         k = self.key(path)
-        if not _POSIX_DIR_FD:
-            with store.timed("write"):
-                op = self._win_write_op()
-                try:
-                    if isinstance(data, bytes):
-                        op.write(k, data, if_not_exists=True)
-                    else:
-                        wf = op.open(k, "wb", if_not_exists=True)
-                        failed = False
-                        try:
-                            for chunk in store.chunks(data, size):
-                                wf.write(chunk)
-                        except BaseException:
-                            failed = True
-                            raise
-                        finally:
-                            if not failed:
-                                wf.close()
-                except OPENDAL_ERRORS as e:
-                    _raise_mapped("PUT", k, e)
-                except OSError as e:
-                    if str(e) == "file ended early":
-                        raise
-                    _raise_file_oserror("PUT", k, e)
-                self._check_ready_win32()
-            return None
         parts = _rel_parts(k)
         with store.timed("write"):
             op_fd, mount_id = self._acquire_mount()
@@ -850,7 +832,7 @@ class OpenDALDirStore:
                 else:
                     self._verify_mount_after(op_fd, mount_id)
                     raise store.Conflict(f"object store: PUT {k}: HTTP 412 AlreadyExists")
-                # Write to a temp file anchored to tmp_fd (inside the mounted drive), fsync it, then atomically link
+                # Write to a temp file anchored to tmp_fd (inside the mounted drive), fsync it, then atomically publish
                 wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
                 tmp_name = f"{parts[-1]}.{secrets.token_hex(8)}.tmp"
                 try:
@@ -879,19 +861,24 @@ class OpenDALDirStore:
                     except OSError as e:
                         if e.errno not in _UNSUPPORTED_HARDLINK:
                             raise
-                        # Filesystems without hard links (e.g. exFAT/some SMB): check absence and rename via dir_fd
+                        # Never fall back to plain os.rename (which overwrites concurrent writers on POSIX).
+                        # Only atomic, no-overwrite publish mechanisms are permitted:
                         try:
-                            os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
-                        except FileNotFoundError:
-                            os.rename(tmp_name, parts[-1], src_dir_fd=tmp_fd, dst_dir_fd=parent_fd)
-                            tmp_name = None
-                        else:
+                            if _renameat_noreplace(tmp_fd, tmp_name, parent_fd, parts[-1]):
+                                tmp_name = None
+                            else:
+                                _publish_excl_copy(tmp_fd, tmp_name, parent_fd, parts[-1])
+                                os.unlink(tmp_name, dir_fd=tmp_fd)
+                                tmp_name = None
+                        except FileExistsError:
+                            self._verify_mount_after(op_fd, mount_id)
                             raise store.Conflict(f"object store: PUT {k}: HTTP 412 AlreadyExists") from None
                 except (store.Conflict, store.Unreachable):
                     raise
                 except OSError as e:
                     if str(e) == "file ended early":
                         raise
+                    self._verify_mount_after(op_fd, mount_id)
                     raise store.Unreachable(f"object store unreachable: PUT {k}: {_brief(e)}") from None
                 _sync_dir_fds(chain)
                 self._verify_mount_after(op_fd, mount_id)
@@ -918,20 +905,6 @@ class OpenDALDirStore:
     def head(self, path: str) -> tuple[int, None, None] | None:
         """(size, None, None) of the cold file, or None when absent (no xattrs, no ETag)."""
         k = self.key(path)
-        if not _POSIX_DIR_FD:
-            with store.timed("head"):
-                op = self._win_read_op()
-                try:
-                    m = op.stat(k)
-                except oex.NotFound:
-                    self._check_ready_win32()
-                    return None
-                except OPENDAL_ERRORS as e:
-                    _raise_mapped("HEAD", k, e)
-                except OSError as e:
-                    _raise_file_oserror("HEAD", k, e)
-                self._check_ready_win32()
-                return (m.content_length, None, None)
         parts = _rel_parts(k)
         with store.timed("head"):
             op_fd, mount_id = self._acquire_mount()
@@ -957,57 +930,6 @@ class OpenDALDirStore:
         When ensure_durable=True (used before committing SQLite / deleting hot copies), also re-syncs the entire
         parent directory chain so a prior dir-fsync failure or crash cannot leave an unsynced directory entry."""
         k = self.key(path)
-        if not _POSIX_DIR_FD:
-            with store.timed("head"):
-                op = self._win_read_op()
-                try:
-                    m = op.stat(k)
-                except oex.NotFound:
-                    self._check_ready_win32()
-                    return False
-                except OPENDAL_ERRORS as e:
-                    _raise_mapped("HEAD", k, e)
-                except OSError as e:
-                    _raise_file_oserror("HEAD", k, e)
-                if m.content_length != size:
-                    self._check_ready_win32()
-                    return False
-                try:
-                    rf = op.open(k, "rb")
-                except oex.NotFound:
-                    self._check_ready_win32()
-                    return False
-                except OPENDAL_ERRORS as e:
-                    _raise_mapped("GET", k, e)
-                except OSError as e:
-                    _raise_file_oserror("GET", k, e)
-                h, total, failed = hashlib.sha256(), 0, False
-                try:
-                    while True:
-                        try:
-                            chunk = rf.read(store.COPY_BYTES)
-                        except OPENDAL_ERRORS as e:
-                            _raise_mapped("GET", k, e)
-                        except OSError as e:
-                            _raise_file_oserror("GET", k, e)
-                        if not chunk:
-                            break
-                        h.update(chunk)
-                        total += len(chunk)
-                except BaseException:
-                    failed = True
-                    raise
-                finally:
-                    try:
-                        rf.close()
-                    except OPENDAL_ERRORS as e:
-                        if not failed:
-                            _raise_mapped("GET", k, e)
-                    except OSError as e:
-                        if not failed:
-                            _raise_file_oserror("GET", k, e)
-                self._check_ready_win32()
-                return total == size and h.hexdigest() == sha256
         parts = _rel_parts(k)
         with store.timed("head"):
             op_fd, mount_id = self._acquire_mount()
@@ -1054,20 +976,6 @@ class OpenDALDirStore:
 
     def delete(self, path: str):
         k = self.key(path)
-        if not _POSIX_DIR_FD:
-            with store.timed("delete"):
-                op = self._win_read_op()
-                try:
-                    op.delete(k)
-                except oex.NotFound:
-                    self._check_ready_win32()
-                    return
-                except OPENDAL_ERRORS as e:
-                    _raise_mapped("DELETE", k, e)
-                except OSError as e:
-                    _raise_file_oserror("DELETE", k, e)
-                self._check_ready_win32()
-            return
         parts = _rel_parts(k)
         with store.timed("delete"):
             op_fd, mount_id = self._acquire_mount()

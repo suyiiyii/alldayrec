@@ -58,6 +58,8 @@ def obj(path: str) -> dict:
 
 @pytest.fixture
 def cold(tmp_path, monkeypatch) -> Path:
+    if not store.supports_cold_dir():
+        pytest.skip("STORAGE=dir requires POSIX dir_fd support (Linux/macOS)")
     cold_dir = tmp_path / "cold-hdd"
     cold_dir.mkdir()
     (cold_dir / store.COLD_MARKER).write_text("mounted\n")
@@ -188,8 +190,6 @@ def test_fsync_before_local_delete_and_nas_dir_fsync_tolerance(cold, monkeypatch
     EINVAL/EOPNOTSUPP on dir fsync (e.g. SMB/CIFS NAS) is tolerated, while persistent EIO/EROFS across multiple
     retries NEVER commits or deletes local copies (neither on seal nor on merge), and recovers once EIO clears."""
     import os
-    if not store_opendal._POSIX_DIR_FD:
-        pytest.skip("POSIX dir_fd fsync test")
 
     events = []
     real_sync = store_opendal._sync_dir_fds
@@ -564,8 +564,6 @@ def test_mid_operation_unmount_no_write_through_and_early_return_checks(cold, tm
     """P1-1: Construction validates marker; read ops never create .alldayrec-tmp; mid-operation unmount / directory
     swap during write never writes through to empty SSD mountpoint; mid-op unmount on read/head/verify/delete
     (including missing-key early returns) raises store.Unreachable; remounting rebuilds handle cleanly."""
-    if not store_opendal._POSIX_DIR_FD:
-        pytest.skip("POSIX dir_fd mount-handle test")
     # 1. Construction rejects missing marker immediately
     unmounted = tmp_path / "unmounted-dir"
     unmounted.mkdir()
@@ -781,11 +779,11 @@ def test_consecutive_generation_moves_read_and_snapshot_retry(cold, monkeypatch)
     real_sealed = final_parity.sealed
     snap_race = []
 
-    def race_once(c, store_path, recordings, path):
+    def race_once(c, store_path, recordings, path, out=None):
         if not snap_race:
             snap_race.append(True)
             seal.step()  # switches generation and deletes old path right before download!
-        return real_sealed(c, store_path, recordings, path)
+        return real_sealed(c, store_path, recordings, path, out)
 
     monkeypatch.setattr(final_parity, "sealed", race_once)
     buf = io.BytesIO()
@@ -798,3 +796,176 @@ def test_consecutive_generation_moves_read_and_snapshot_retry(cold, monkeypatch)
         for p in pcs:
             raw = tf.extractfile(f"recordings/{p['path']}").read()
             assert raw[p["pos"]:p["pos"] + p["size"]] == kept[p["start_ms"]]
+
+
+def test_hardlink_unsupported_dual_writer_never_overwrites(cold, monkeypatch):
+    """R3 Blocking 1: When os.link raises EOPNOTSUPP, write() never falls back to plain os.rename.
+    Both atomic renameat2/renameatx_np(NOREPLACE/EXCL) and O_CREAT|O_EXCL copy+fsync preserve a concurrent
+    first writer's bytes intact and raise store.Conflict; if even O_CREAT|O_EXCL is unsupported, write()
+    refuses cleanly with store.Unreachable and leaves hot local files untouched."""
+    import os
+
+    s = store.cold()
+
+    def no_link(*a, **k):
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    def forbid_rename(*a, **k):
+        raise AssertionError("plain os.rename must never be called for cold-dir publish")
+
+    monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(os, "rename", forbid_rename)
+
+    # 1. Atomic noreplace rename path: normal write succeeds, and dual-writer race preserves first writer's bytes
+    if store_opendal._RENAMEAT_NOREPLACE_FN is not None:
+        s.write("cold:chunks/noreplace-ok.ogg", b"noreplace-clean")
+        assert s.read("cold:chunks/noreplace-ok.ogg", 0, 32) == b"noreplace-clean"
+
+        real_noreplace = store_opendal._renameat_noreplace
+        target_path = cold / "local" / "chunks" / "race-noreplace.ogg"
+        raced = []
+
+        def inject_first_writer(src_dir_fd, src_name, dst_dir_fd, dst_name):
+            if dst_name == "race-noreplace.ogg" and not raced:
+                raced.append(True)
+                # Concurrent Writer A wins the slot right after Writer B's initial stat check!
+                target_path.write_bytes(b"first-writer-noreplace")
+            return real_noreplace(src_dir_fd, src_name, dst_dir_fd, dst_name)
+
+        monkeypatch.setattr(store_opendal, "_renameat_noreplace", inject_first_writer)
+        with pytest.raises(store.Conflict):
+            s.write("cold:chunks/race-noreplace.ogg", b"second-writer-must-lose")
+        assert raced == [True]
+        assert target_path.read_bytes() == b"first-writer-noreplace"
+
+    # 2. Neither hardlink nor renameat_noreplace supported -> O_CREAT|O_EXCL copy+fsync path
+    monkeypatch.setattr(store_opendal, "_renameat_noreplace", lambda *a, **k: False)
+    s.write("cold:chunks/excl-ok.ogg", b"excl-clean-bytes")
+    assert s.read("cold:chunks/excl-ok.ogg", 0, 32) == b"excl-clean-bytes"
+
+    real_excl = store_opendal._publish_excl_copy
+    target_excl = cold / "local" / "chunks" / "race-excl.ogg"
+    raced_excl = []
+
+    def inject_first_writer_excl(src_dir_fd, src_name, dst_dir_fd, dst_name):
+        if dst_name == "race-excl.ogg" and not raced_excl:
+            raced_excl.append(True)
+            target_excl.write_bytes(b"first-writer-excl")
+        return real_excl(src_dir_fd, src_name, dst_dir_fd, dst_name)
+
+    monkeypatch.setattr(store_opendal, "_publish_excl_copy", inject_first_writer_excl)
+    with pytest.raises(store.Conflict):
+        s.write("cold:chunks/race-excl.ogg", b"second-writer-must-not-overwrite")
+    assert raced_excl == [True]
+    assert target_excl.read_bytes() == b"first-writer-excl"
+
+    # 3. If all atomic no-overwrite publish methods are unsupported -> refuse with Unreachable, keep hot file
+    def unsupported_excl(*a, **k):
+        raise OSError(errno.EOPNOTSUPP, "O_EXCL not supported")
+
+    monkeypatch.setattr(store_opendal, "_publish_excl_copy", unsupported_excl)
+    body = tone(1, 500)
+    audio.save("phone", H10, body, "audio/ogg")
+    seal.step()
+    assert rows()[0]["path"] == HOUR and (T().recordings / HOUR).is_file()
+    assert not (cold / "local" / HOUR).exists()
+
+
+def test_acquire_mount_marker_vanishes_after_open_maps_to_unreachable_503(cold, monkeypatch):
+    """R3 Blocking 2: If .alldayrec-cold vanishes (or errors with OSError) right after os.open(self.root)
+    inside _acquire_mount(), the newly opened fd is closed and store.Unreachable is raised (never raw
+    FileNotFoundError, which audio.py would misclassify as missing audio instead of HTTP 503)."""
+    import os
+
+    sealed_hour()
+    s = store.cold()
+    s.close()  # force _acquire_mount() to reopen self.root
+
+    real_open = os.open
+    real_close = os.close
+    opened_roots: list[int] = []
+    closed_fds: list[int] = []
+    dropped = []
+
+    def open_then_drop_marker(path, flags, *a, **k):
+        fd = real_open(path, flags, *a, **k)
+        if not dropped and Path(path) == cold and not k.get("dir_fd"):
+            dropped.append(True)
+            opened_roots.append(fd)
+            (cold / store.COLD_MARKER).unlink()
+        return fd
+
+    def spy_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", open_then_drop_marker)
+    monkeypatch.setattr(os, "close", spy_close)
+
+    # Direct read must raise store.Unreachable (NOT FileNotFoundError, NOT store.MissingObject)
+    with pytest.raises(store.Unreachable) as exc_info:
+        s.read("cold:" + HOUR, 0, 16)
+    assert type(exc_info.value) is store.Unreachable
+    assert dropped == [True] and opened_roots and opened_roots[0] in closed_fds
+    assert s._root_fd is None
+
+    # Playback route must surface HTTP 503 (never 404 / empty cut)
+    (cold / store.COLD_MARKER).write_text("mounted\n")
+    dropped.clear()
+    opened_roots.clear()
+    closed_fds.clear()
+    with pytest.raises(Exception) as http_exc:
+        anyio.run(
+            routes_audio.cut,
+            dt.datetime.fromtimestamp(H10 / 1000).isoformat(),
+            dt.datetime.fromtimestamp(H10 / 1000 + 2).isoformat(),
+            "wav",
+            "phone",
+        )
+    assert getattr(http_exc.value, "status_code", None) == 503
+    assert dropped == [True] and opened_roots and opened_roots[0] in closed_fds
+
+    # Also verify non-ENOENT OSError (e.g. EIO) on marker stat after open closes fd and maps to Unreachable
+    monkeypatch.setattr(os, "open", real_open)
+    (cold / store.COLD_MARKER).write_text("mounted\n")
+    real_stat = os.stat
+    injected_eio = []
+
+    def eio_on_dir_fd_marker(path, *a, **k):
+        if path == store.COLD_MARKER and k.get("dir_fd") is not None and not injected_eio:
+            injected_eio.append(k["dir_fd"])
+            raise OSError(errno.EIO, "Input/output error")
+        return real_stat(path, *a, **k)
+
+    monkeypatch.setattr(os, "stat", eio_on_dir_fd_marker)
+    closed_fds.clear()
+    with pytest.raises(store.Unreachable) as eio_exc:
+        s.check_ready()
+    assert type(eio_exc.value) is store.Unreachable
+    assert injected_eio and injected_eio[0] in closed_fds
+    assert s._root_fd is None
+
+
+def test_cold_dir_rejected_without_posix_dir_fd(tmp_path, monkeypatch):
+    """R3 Blocking 3: STORAGE=dir is cleanly rejected on platforms without POSIX dir_fd (such as Windows),
+    never falling back to unsafe path-based writes or creating any files."""
+    cold_dir = tmp_path / "cold-win"
+    cold_dir.mkdir()
+    (cold_dir / store.COLD_MARKER).write_text("mounted\n")
+    monkeypatch.setenv("COLD_DIR", str(cold_dir))
+    monkeypatch.setattr(store, "STORAGE", "dir")
+    monkeypatch.setattr(store, "STORE_IMPL", "opendal")
+    monkeypatch.setattr(store, "_cold", None)
+
+    if sys.platform == "win32":
+        assert not store.supports_cold_dir()
+    else:
+        monkeypatch.setattr(store, "supports_cold_dir", lambda: False)
+
+    with pytest.raises(SystemExit, match=r"POSIX dir_fd.*STORAGE=s3"):
+        store.check()
+    with pytest.raises(RuntimeError, match=r"POSIX dir_fd.*STORAGE=s3"):
+        store.cold()
+    with pytest.raises(RuntimeError, match=r"POSIX dir_fd.*STORAGE=s3"):
+        store_opendal.OpenDALDirStore(cold_dir)
+    assert sorted(p.name for p in cold_dir.iterdir()) == [store.COLD_MARKER]

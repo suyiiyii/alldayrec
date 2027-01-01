@@ -20,11 +20,14 @@ import io
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import sys
 import tarfile
+import tempfile
 import time
 from pathlib import Path
+from typing import BinaryIO
 
 ROWS = "SELECT id, start, end, speaker, text, music, speaker_confidence, source FROM sentences ORDER BY start, id"
 CONVS = "SELECT id, start, end, participants, sentences, speech_s FROM conversations ORDER BY start"
@@ -35,11 +38,11 @@ _SNAPSHOT_RETRIES = 3
 
 def snapshot(store: str, recordings: str, device: str, a: str, b: str):
     """The pieces of device starting in [a, b), the hour files they are in, the people bank and 我's voiceprint, as a
-    tar on stdout. Reads only. Retries consistently if a concurrent seal/merge replaces a file before tar emission."""
+    tar on stdout. Reads only. Streams into a temporary tar file and retries consistently if a concurrent seal/merge
+    replaces a file before tar emission."""
     from alldayrec import store as objects
 
     ms = lambda s: int(dt.datetime.fromisoformat(s).timestamp() * 1000)
-    pieces = people = files = None
     for attempt in range(_SNAPSHOT_RETRIES):
         c = sqlite3.connect(f"file:{store}?mode=ro", uri=True)
         c.row_factory = sqlite3.Row
@@ -50,62 +53,82 @@ def snapshot(store: str, recordings: str, device: str, a: str, b: str):
             )]
             paths = list(dict.fromkeys(p["path"] for p in raw_pieces))
             people = [{"name": r["name"], "n": r["n"], "e": r["e"].hex()} for r in c.execute("SELECT * FROM people")]
-            collected = []
-            try:
-                for path in paths:
-                    if path.startswith(("s3:", "cold:")):
-                        raw = path.removeprefix("s3:").removeprefix("cold:")
-                        collected.append((f"recordings/{raw}", sealed(c, store, recordings, path)))
-                    else:
-                        collected.append((f"recordings/{path}", (Path(recordings) / path).read_bytes()))
-            except (FileNotFoundError, objects.MissingObject):
-                if attempt + 1 < _SNAPSHOT_RETRIES:
-                    continue
-                raise SystemExit(
-                    f"snapshot: recording moved or deleted concurrently during export after {_SNAPSHOT_RETRIES} attempts; retry"
-                ) from None
+            pieces = []
             for p in raw_pieces:
-                p["env"] = None  # the envelope is for the timeline page
-                p["path"] = p["path"].removeprefix("s3:").removeprefix("cold:")
-            pieces, files = raw_pieces, collected
-            break
+                q = dict(p)
+                q["env"] = None  # the envelope is for the timeline page
+                q["path"] = q["path"].removeprefix("s3:").removeprefix("cold:")
+                pieces.append(q)
+            with tempfile.TemporaryFile() as tar_tmp:
+                try:
+                    with tarfile.open(fileobj=tar_tmp, mode="w") as t:
+                        def add_bytes(name: str, data: bytes):
+                            info = tarfile.TarInfo(name)
+                            info.size = len(data)
+                            t.addfile(info, io.BytesIO(data))
+
+                        add_bytes("pieces.json", json.dumps({"device": device, "pieces": pieces}).encode())
+                        add_bytes("people.json", json.dumps(people).encode())
+                        if (vp := Path(store).parent / "owner-redimnet2.npz").exists():
+                            t.add(vp, "owner-redimnet2.npz")
+                        for path in paths:
+                            if path.startswith(("s3:", "cold:")):
+                                raw = path.removeprefix("s3:").removeprefix("cold:")
+                                with tempfile.TemporaryFile() as obj_tmp:
+                                    sealed(c, store, recordings, path, obj_tmp)
+                                    size = obj_tmp.tell()
+                                    obj_tmp.seek(0)
+                                    info = tarfile.TarInfo(f"recordings/{raw}")
+                                    info.size = size
+                                    t.addfile(info, obj_tmp)
+                            else:
+                                with (Path(recordings) / path).open("rb") as lf:
+                                    info = tarfile.TarInfo(f"recordings/{path}")
+                                    info.size = os.fstat(lf.fileno()).st_size
+                                    t.addfile(info, lf)
+                except (FileNotFoundError, objects.MissingObject):
+                    if attempt + 1 < _SNAPSHOT_RETRIES:
+                        continue
+                    raise SystemExit(
+                        f"snapshot: recording moved or deleted concurrently during export after {_SNAPSHOT_RETRIES} attempts; retry"
+                    ) from None
+                tar_tmp.seek(0)
+                shutil.copyfileobj(tar_tmp, sys.stdout.buffer, objects.COPY_BYTES)
+                sys.stdout.buffer.flush()
+                return
         finally:
             c.close()
 
-    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as t:
-        def add(name: str, data: bytes):
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            t.addfile(info, io.BytesIO(data))
-        add("pieces.json", json.dumps({"device": device, "pieces": pieces}).encode())
-        add("people.json", json.dumps(people).encode())
-        if (vp := Path(store).parent / "owner-redimnet2.npz").exists():
-            t.add(vp, "owner-redimnet2.npz")
-        for name, data in files:
-            add(name, data)
 
-
-def sealed(c, store: str, recordings: str, path: str) -> bytes:
-    """An s3: or cold: row's object, whole (STORAGE=s3|dir), from the store's own key prefix."""
+def sealed(c, store: str, recordings: str, path: str, out: BinaryIO | None = None) -> bytes | None:
+    """An s3: or cold: row's object, whole (STORAGE=s3|dir), from the store's own key prefix.
+    Streams into out when provided (bounded memory), or returns bytes when out is None."""
     from alldayrec import store as objects, tenant
 
     t = tenant.Tenant("snapshot", "", Path(store).parent, recordings, db=Path(store))
     tenant.enter(t)
     e = os.environ
+    target = out if out is not None else io.BytesIO()
     if path.startswith("cold:"):
         prefix = json.loads(c.execute("SELECT value FROM kv WHERE key = 'cold_prefix'").fetchone()[0])
         t.cold_prefix = prefix
         from alldayrec.store_opendal import OpenDALDirStore
         ds = OpenDALDirStore(e["COLD_DIR"])
         try:
-            buf = io.BytesIO()
-            ds.download(path, buf)
-            return buf.getvalue()
+            ds.download(path, target)
         finally:
             ds.close()
+        return None if out is not None else target.getvalue()
     prefix = json.loads(c.execute("SELECT value FROM kv WHERE key = 's3_prefix'").fetchone()[0])
     s3 = objects.S3(e["S3_ENDPOINT"], e["S3_BUCKET"], e["S3_ACCESS_KEY"], e["S3_SECRET_KEY"], e.get("S3_REGION", ""))
-    return s3.request("GET", prefix + path.removeprefix("s3:"), (200,)).content
+    r = s3.request("GET", prefix + path.removeprefix("s3:"), (200,), stream=True)
+    try:
+        for chunk in r.iter_bytes(objects.COPY_BYTES):
+            target.write(chunk)
+    finally:
+        r.close()
+    target.flush()
+    return None if out is not None else target.getvalue()
 
 
 def run(snap: Path, out: Path, cache_path: Path | None, latency: bool):

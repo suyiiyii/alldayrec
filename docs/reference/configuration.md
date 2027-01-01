@@ -128,7 +128,7 @@ type: reference
 |---|---|---|---|
 | `STORAGE` | `s3` 或 `dir` | 未设且配了 `COLD_DIR` 时为 `dir`，否则 `local` | `local`：录音全在本地磁盘；`dir`：封存到机械盘或 NAS 挂载目录（见 `COLD_DIR`）；`s3`：封存进兼容 S3、支持条件写入的对象存储（见 `S3_ENDPOINT`）。`dir` 与 `s3` 二选一，不能同时配置 |
 | `STORE_IMPL` | `opendal` | `opendal` | 仅 `STORAGE=s3` 生效。对象存储驱动实现：`opendal`（Apache OpenDAL，现为正式依赖与默认实现）或 `legacy`（内置 `sigv4.py` + `httpx2`，单次 PUT，用于过渡期随时回切）。两种实现的对象键与元数据完全兼容，改回 `legacy` 重启即可回滚。`STORAGE=dir` 固定使用 OpenDAL |
-| `COLD_DIR` | `/mnt/hdd/alldayrec` | `STORAGE=dir` 时必填 | 机械盘或 NAS 挂载目录（与 `STORAGE=s3` 互斥）。每个租户的文件放在 `<COLD_DIR>/<租户 id>/` 下。**必须先在已挂载的硬盘目录里手动创建一个空标记文件 `.alldayrec-cold`**（例如 `touch /mnt/hdd/alldayrec/.alldayrec-cold`）；服务器启动和每次搬运前都会检查该标记文件，硬盘未挂载时拒绝写入，防止误写进固态盘上的空挂载目录 |
+| `COLD_DIR` | `/mnt/hdd/alldayrec` | `STORAGE=dir` 时必填 | 机械盘或 NAS 挂载目录（与 `STORAGE=s3` 互斥；**仅支持 Linux/macOS 等具备 POSIX `dir_fd` 的系统**，Windows 建议使用 `STORAGE=s3`（OpenDAL）或 `STORAGE=local`）。每个租户的文件放在 `<COLD_DIR>/<租户 id>/` 下。**必须先在已挂载的硬盘目录里手动创建一个空标记文件 `.alldayrec-cold`**（例如 `touch /mnt/hdd/alldayrec/.alldayrec-cold`）；服务器启动和每次搬运前后都会通过已打开的挂载目录句柄核验该标记文件，硬盘未挂载时拒绝写入，防止误写进固态盘上的空挂载目录 |
 | `S3_ENDPOINT` | `https://s3.example.com` | `STORAGE=s3` 时必填 | 接口地址，可以带端口和路径。按路径访问（`<地址>/<桶>/<键>`），不用桶名开头的域名。存储要支持条件写入（`If-None-Match`、`If-Match`），HEAD 要返回 ETag：MinIO（2024-11 及以后的版本实测过）、AWS S3、Cloudflare R2 支持；阿里云 OSS、火山引擎 TOS 未验证 |
 | `S3_BUCKET` | `alldayrec` | `STORAGE=s3` 时必填 | 桶名，要先建好 |
 | `S3_ACCESS_KEY`、`S3_SECRET_KEY` | 空 | `STORAGE=s3` 时必填 | 访问密钥，要有这个桶的读、写、删和 HEAD 权限 |
@@ -141,7 +141,7 @@ type: reference
 | `MERGE_MAX_S` | `1800` | `1800` | 最早暂存的一块等了这么多秒就马上合并 |
 
 - 一个冷文件/对象最大 5 GB：S3 `STORE_IMPL=opendal` 对大于 5 MiB 的文件流式写入时会走 S3 Multipart Upload（仍保持 5 GB 上限以兼容回滚；需对象存储支持在 `CompleteMultipartUpload` 上执行条件头，且建议给桶配置生命周期规则清理异常中断留下的未完成分片）；`STORE_IMPL=legacy` 使用单次 PUT。超过 5 GB 的文件（只可能是很大的导入文件）留在本地磁盘，日志里报错，照常能读。
-- 冷目录（`STORAGE=dir`）不依赖文件扩展属性（xattr）或 ETag：写入时先在 `<COLD_DIR>/.alldayrec-tmp` 落盘并 `fsync`，原子移入目标路径再 `fsync` 父目录；校验值存在 SQLite 数据库里；合并迟到录音时写成带代号的新文件（`<HH>.g<代>.<扩展名>`），逐字节核对大小和 SHA-256、数据库原子切过去后再删旧文件。硬盘掉挂载时搬运与回听立即报错（播放返回 503，新录音照常写本地），绝不会写进未挂载的空目录；重新挂载后自动恢复。
+- 冷目录（`STORAGE=dir`，仅限 Linux/macOS POSIX `dir_fd` 环境）不依赖文件扩展属性（xattr）或 ETag：全部校验与 I/O 绑定到已打开的挂载目录句柄；写入时先在 `<COLD_DIR>/.alldayrec-tmp` 落盘并 `fsync`，再以原子不覆盖方式发布到目标路径（`os.link` / `renameat2(RENAME_NOREPLACE)` / `O_CREAT|O_EXCL`，绝不覆写并发写者）并 `fsync` 整条父目录链；校验值存在 SQLite 数据库里；合并迟到录音时写成带代号的新文件（`<HH>.g<代>.<扩展名>`），逐字节核对大小和 SHA-256、数据库原子切过去后再删旧文件。硬盘掉挂载时搬运与回听立即报错（播放返回 503，新录音照常写本地），绝不会写进未挂载的空目录；重新挂载后自动恢复。Windows 节点请改用 `STORAGE=s3`（OpenDAL）或 `STORAGE=local`。
 - 冷存储连不上时，上传照常写进本地；封存和合并按 30 秒、60 秒……最长 10 分钟的间隔重试，本地文件会变多。已封存的录音这时读不到：播放返回 503，转写停在那一块，等恢复后继续。
 - 改成 `s3` 或 `dir` 之前已经在本地的录音留在本地，照常读，不会自动搬走。要搬进冷存储，用实例的环境和时区跑 `seal adopt`：它只给这些小时文件记一行「到时间该封存了」，搬运、核对、改索引、删本地文件都由正在运行的实例照常封存（停着的实例启动后再做）。当前这一小时、`LOCAL_KEEP_MIN` 内还来过块的文件和超过 5 GB 的文件留在本地。和 `trim.py` 的 `apply`、`purge` 用同一把锁，不会同时跑。先 `--dry-run` 看要收哪些、一共多少字节，再用 `--limit` 分批，每批看 `lr_store_pending_seal` 回到 0 再跑下一批：
 

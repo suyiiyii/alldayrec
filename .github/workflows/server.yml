@@ -25,6 +25,7 @@ jobs:
           test_platform_io.py test_addresses.py test_routes_snapshot.py test_import_m4a.py
           test_late_audio.py::test_unicode_pass_roundtrip test_firmware.py
           test_store.py::test_local test_store.py::test_local_seals_nothing
+          test_store_cold_dir.py
           test_trim.py::test_one_apply_at_a_time test_trim.py::test_purge_holds_off_a_late_piece
 
   mcp-browser:
