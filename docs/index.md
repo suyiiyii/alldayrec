@@ -6,10 +6,10 @@ titleTemplate: "AllDayRec（全天录）：:title"
 hero:
   name: AllDayRec（全天录）
   text: 全天记录，让 Agent 更懂你
-  tagline: 用你已有的设备记录每一天：戴着录、用手机录，或导入其他设备的录音，整理成运行在你自己服务器上、每句话都能回听原声、AI Agent 可经 MCP 检索的个人记忆。<br>读作 all day rec。
+  tagline: 从早录到晚，把一天整理成可以查的记录：谁说了什么，定了什么，你答应过什么。录音和文字保存在你自己的服务器上。<br>读作 all day rec。
   image:
     src: https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/live-zh-20261229.png
-    alt: 实时页：实时流式字幕与 AI 实时议题摘要（示例数据）
+    alt: 实时页：边说边出的字幕和对话摘要（示例数据）
   actions:
     # the online demo is pages of its own next to the docs: target keeps the docs' router from taking the link
     - theme: brand
@@ -17,77 +17,94 @@ hero:
       link: /demo/
       target: _self
     - theme: alt
-      text: 新手入门
+      text: 开始使用
       link: /start
-    - theme: alt
-      text: 快速开始
-      link: /tutorial/first-run
-    - theme: alt
-      text: 系统架构
-      link: /explanation/architecture
     - theme: alt
       text: GitHub
       link: https://github.com/suyiiyii/alldayrec
 features:
-  - title: 多端采集与开放硬件
-    details: iPhone（App Store）、Android（Google Play / APK）、浏览器直录与音频文件导入；支持开源录音设备（LR-X1 / LR-P3）与安克录音豆实时同步。
-    link: /how-to/install-app
-  - title: 两层转写与本地声纹
-    details: 本机运行 FireRed VAD 与 ReDimNet2 声纹（纯 NumPy 聚类，可拆独立 <code>--infer</code> 节点）；云端定稿支持千问、豆包、阶跃、AssemblyAI Universal-2，也可 <code>ENGINE=local</code> 本机转写。
-    link: /how-to/change-asr-engine
-  - title: L1 + S1 + L2 分层记忆
-    details: 底层 L1 严格线性切分；可选 S1 Curator 抽离插播通话，L2 <code>Episode</code> 将同场打断续接折叠为统一摘要与去重待办，支持一键无损拆回。
-    link: /explanation/architecture
-  - title: 声纹认人与 persona_v2
-    details: 认出自己与已命名人物，支持原声复核与一键清空声纹（<code>DELETE /api/voiceprints</code>）；可选 <code>persona_v2</code> 仅以本人原句为证据生成侧写，源对话改动自动失效重算。
-    link: /explanation/privacy
-  - title: 待办闸门、FTS5 与 MCP
-    details: 可选五维 Todo Gate 过滤闲聊（支持一键恢复），后续对话提到完成或放弃时自动闭环待办（<code>todo_auto</code>）；SQLite FTS5 二元组检索；远程 MCP 端点按网页/云端 AI（可作废只读链接）与本地 Agent 分别接入。
+  - title: 看得到谁说了什么
+    details: 打开实时页，说话几秒后就有字幕，随后整理成带说话人的文字。给一个声音起过名字，下次就能认出来。
+  - title: 记得你答应过的事
+    details: 每段对话都有标题、摘要、决定和待办。待办附着当时的原话，方便核对。
+  - title: 找得回每一句
+    details: 搜标题、摘要和全部原文。原音还在时，点一句就能听当时的声音。
+  - title: 每天一篇回顾
+    details: 几分钟看完昨天聊了什么、和谁聊的、还有什么没办。
+  - title: 让 Agent 帮你查
+    details: 接上 Claude Code、Codex 或 Cursor，直接问「我上周二答应了谁什么事」。
     link: /how-to/connect-mcp
-  - title: 原音掌控与隔离多租户
-    details: 按设备和小时归档，支持本地磁盘或 S3、四档原音留存及多租户隔离。
-    link: /reference/configuration
+    linkText: 接入方法
+  - title: 数据由你保管
+    details: 原音可以一直保留，也可以设成 90、30 或 0 天后清理。声纹能一键清空。
+    link: /explanation/privacy
+    linkText: 数据会发到哪里
 ---
 
 <div class="vp-doc" style="max-width: 960px; margin: 40px auto 0; padding: 0 24px">
-
-## 获取客户端
-
-<div class="home-badges">
-  <a href="https://apps.apple.com/app/id6838781769"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-app-store-zh-20261229.svg" alt="下载 App，请前往 App Store"></a>
-  <a href="https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-google-play-zh-20261229.svg" alt="下载应用，请到 Google Play"></a>
-  <a href="https://github.com/suyiiyii/alldayrec/releases"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-android-apk-zh-20261229.svg" alt="从 GitHub Releases 下载 Android APK"></a>
-</div>
 
 ## 界面一览
 
 <div class="home-gallery">
   <figure>
-    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/timeline-feed-zh-20261229.png" alt="时间线：L2 同场续接合并卡片、昨日回顾与每日对话">
-    <figcaption>时间线与 L2 同场合并卡片</figcaption>
+    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/timeline-feed-zh-20261229.png" alt="时间线：每段对话的摘要、昨天的回顾和待办">
+    <figcaption>时间线和昨天的回顾</figcaption>
   </figure>
   <figure>
-    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/episode-zh-20261229.png" alt="L2 Episode 详情：统一摘要、插播通话分隔条与去重待办">
-    <figcaption>L2 Episode 统一详情与无损拆回</figcaption>
+    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/episode-zh-20261229.png" alt="一段对话的详情：摘要、参与的人和议题">
+    <figcaption>一段对话的摘要和议题</figcaption>
   </figure>
   <figure>
-    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/person-zh-20261229.png" alt="persona_v2 人物侧写：每条事实附带原句时间戳可回听">
-    <figcaption>persona_v2 原句实证人物档案</figcaption>
+    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/person-zh-20261229.png" alt="人物页：介绍和近况，每条附带出处时间">
+    <figcaption>人物页，每条都有出处</figcaption>
   </figure>
   <figure>
-    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/search-zh-20261229.png" alt="FTS5 二元组全文检索与高亮定位">
-    <figcaption>FTS5 全文检索与高亮定位</figcaption>
+    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/search-zh-20261229.png" alt="搜索「固件」：列出对话并标出命中的原句">
+    <figcaption>搜索每一句原话</figcaption>
   </figure>
 </div>
 
-## 文档导航
+截图里的人物和对话都是示例。<a href="./demo/" target="_self">在线体验</a>用的也是示例数据，不用安装。
 
-- 跟着[新手入门](./start.md)，用桌面启动器、AI Agent 或命令行启动服务，通过本机向导配置密钥，再核对 6 位码或扫码连接手机。
-- [教程](./tutorial/first-run.md)：从零开始跑起服务器，在网页上看到第一句转写。
-- [操作指南](./how-to/run-uvx.md)：uvx / Docker / 源码部署、安装并连接 App、绑定录音设备、导入录音、更换 ASR、接入 MCP、多租户、备份与升级。
-- [参考](./reference/configuration.md)：配置项、HTTP API、MCP 工具、命令行 `lr.py`、网页与 App、数据目录、模型文件、硬件与隐私政策。
-- [说明](./explanation/intro.md)：产品定位、架构与数据流、领域模型、隐私与数据去向、语音识别评测、局限与路线图。
+## 用什么录
+
+- **手机**：iPhone 和安卓都能在锁屏后继续录。
+- **录音设备**：可以[自己做一个](./reference/hardware.md)，图纸和固件都开源，也可以连接[安克录音豆](./how-to/bind-recorder.md#安克录音豆)。
+- **浏览器**：打开网页录音页，用电脑的麦克风录。
+- **已有的录音**：[导入音频文件](./how-to/import-recordings.md)，按录音时间归到当天。
+
+## 需要准备什么
+
+- **一台保存录音的电脑或服务器**：Mac、Windows、Linux 都行。它关机时手机照常录，开机后再补传。
+- **一部手机**：用来录音和查看。只想先试试，用电脑浏览器也可以。
+- **一把语音识别和大模型的 API Key**：默认用阿里云百炼，一把就够。软件免费，识别费用付给你选的服务商，默认引擎约 ¥0.05 每小时音频，大模型另计。也可以[在本机转写](./how-to/change-asr-engine.md)。
+
+使用外部服务时，它们会收到要处理的音频或文字。录音前请告诉身边的人，并遵守当地法律。
+
+## 怎么开始
+
+1. **在电脑上启动服务**：照着[新手入门](./start.md)做，也可以[交给电脑上的 AI Agent](./start.md#agent)代装。
+2. **装好手机 App**：从下面选一个安装。App Store 目前没有在中国大陆和欧盟上架，见[安装说明](./how-to/install-app.md)。
+3. **连接手机，说几句话**：[核对 6 位码或扫码](./start.md#phone)，开始录音，转写完成后就能在时间线看到。
+
+<div class="home-badges" id="获取客户端">
+  <a href="https://apps.apple.com/app/id6838781769"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-app-store-zh-20261229.svg" alt="下载 App，请前往 App Store"></a>
+  <a href="https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-google-play-zh-20261229.svg" alt="下载应用，请到 Google Play"></a>
+  <a href="https://github.com/suyiiyii/alldayrec/releases"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-android-apk-zh-20261229.svg" alt="从 GitHub Releases 下载 Android APK"></a>
+</div>
+
+## 技术细节 {#文档导航}
+
+- **转写**：语音检测和声纹在你的服务器上运行，文字由[你选的识别引擎](./how-to/change-asr-engine.md)生成，支持千问、豆包、阶跃星辰、AssemblyAI 和本机转写。
+- **整理**：可选把被打断的同一场对话合成一条，随时能拆回原来的片段。见[架构与数据流](./explanation/architecture.md)和[领域模型](./explanation/domain-model.md)。
+- **接入**：提供 [MCP](./reference/mcp.md)、[HTTP API](./reference/api.md) 和[命令行](./reference/cli.md)。
+- **部署**：可用 [uvx](./how-to/run-uvx.md)、[Docker](./how-to/deploy-docker.md) 或[源码](./how-to/deploy-without-docker.md)运行，音频存本地磁盘或 S3，一台服务器可以给[多个人](./how-to/add-person.md)分开使用。见[配置项](./reference/configuration.md)。
+- **开源**：代码采用 MIT 许可，欢迎[参与开发](./how-to/contribute.md)。
 
 给 AI Agent 的入口：<a href="./llms.txt" target="_self">llms.txt</a>（全部页面的目录）、<a href="./llms-full.txt" target="_self">llms-full.txt</a>（全部内容合成一个文件）、<a href="./SKILL.md" target="_self">SKILL.md</a>（部署并连接 AllDayRec 的 Agent 技能文件）。每一页把地址里的 `.html` 换成 `.md` 就是它的 Markdown 原文。
+
+## 联系
+
+使用问题和建议请提 [GitHub Issue](https://github.com/suyiiyii/alldayrec/issues)。不方便公开的，写信到 [suyiiyii@gmail.com](mailto:suyiiyii@gmail.com)。另见 [App 隐私政策](./reference/app-privacy.md)。
 
 </div>

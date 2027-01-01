@@ -7,7 +7,7 @@ description: "Privacy notice for self-hosted AllDayRec apps (iOS and Android, in
 
 This notice covers AllDayRec for iOS and Android connected to a self-hosted server: **builds compiled from the public repository**, and **version 1.9.0 and later from the Apple App Store and Google Play**. First effective December 5, 2026. Revised January 1, 2027. Features vary by version; the sections below apply only to the features you use.
 
-From 1.9.0, the app store versions connect only to self-hosted servers. They have no official cloud account and send no crash or diagnostic reports. They are published by the developer listed on the app store page, which also gives contact details. Earlier app store versions are covered by the privacy policy their publisher provided.
+From 1.9.0, the app store versions connect only to self-hosted servers. They have no official cloud account, and the app itself sends no crash or diagnostic reports. Version 1.9.0 on Google Play has one exception: see [QR scanner in older Android versions](#qr-scanner-in-older-android-versions). They are published by the developer listed on the app store page, which also gives contact details. Earlier app store versions are covered by the privacy policy their publisher provided.
 
 These versions contain no ads, require no account with the open-source authors or the publisher, and perform no cross-app or cross-site tracking. Your recordings, voiceprints, transcripts, summaries, to-dos, people profiles, self-hosted server addresses, sign-in tokens, and server-side external API keys are never sent to the open-source authors or the publisher; apart from copies you explicitly save elsewhere, operational data goes to the self-hosted server you configure or trust.
 
@@ -35,9 +35,15 @@ When you change the server address, change the token, or scan a new sign-in QR c
 
 ## No usage statistics or crash reports
 
-The app has no code that reports usage or crashes. It sends no usage data to the project's authors, the publisher or any third-party diagnostic service. Sign-in QR codes are decoded on your phone.
+The app has no code that reports usage or crashes. It sends no usage data to the project's authors, the publisher or any third-party diagnostic service. Sign-in QR codes are decoded on your phone. Older Android versions that still use the Google scanner are an exception, described below.
 
 The app's own logs go only to the server you connect to, so that you can look into problems yourself.
+
+### QR scanner in older Android versions
+
+Version 1.9.0 on Google Play, and other Android builds that have not switched scanners, use Google ML Kit to read sign-in QR codes on the phone. According to Google’s disclosure, this component sends device and app information, an installation ID, scanner configuration, feature versions and events, input/output sizes, performance metrics, and error codes to Google over an encrypted connection for diagnostics and usage analytics. See Google’s [ML Kit data disclosure](https://developers.google.com/ml-kit/android-data-disclosure). The project’s authors and the publisher do not receive this data.
+
+Android builds switched to the open-source ZXing scanner (after 1.9.0) no longer include ML Kit. The iOS app does not use it.
 
 ## Local copies, retention, and deletion
 
@@ -68,4 +74,4 @@ Recordings may capture conversations of people around you. Tell people around yo
 
 ## Contact
 
-For questions or feedback about the open-source codebase’s privacy design, please open a [GitHub issue](https://github.com/suyiiyii/alldayrec/issues). Never post personal recordings, transcripts, server access links, tokens, or API keys in public issues. For app store versions, you can also use the developer contact details on the store page.
+For questions or feedback about the open-source codebase’s privacy design, please open a [GitHub issue](https://github.com/suyiiyii/alldayrec/issues). Never post personal recordings, transcripts, server access links, tokens, or API keys in public issues. For anything private, write to [suyiiyii@gmail.com](mailto:suyiiyii@gmail.com). For app store versions, you can also use the developer contact details on the store page.

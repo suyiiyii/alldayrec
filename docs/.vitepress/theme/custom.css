@@ -15,6 +15,7 @@
 .VPHero.has-image .image-container .image-src {
   position: static;
   transform: none;
+  margin: 0 auto;
   width: 260px;
   max-width: 100%;
   max-height: none;
@@ -84,7 +85,7 @@ html.dark .only-light {
 }
 .home-gallery {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
   gap: 16px;
   margin: 16px 0 32px;
 }
