@@ -1160,4 +1160,183 @@ quietBuffer.withUnsafeBufferPointer { micInput.observe($0) }
 check(micInput.quietMs, 5000, "silent input")
 [Float](repeating: 0.0001, count: 100).withUnsafeBufferPointer { micInput.observe($0) }
 check(micInput.quietMs, 0, "input recovered")
+
+// BleRepairProbe: bounded foreground away short-scan, cooldown, candidate filtering, and one-tap bleId switch.
+do {
+  let bound = "LR-R2C-1A2B"
+  let oldId = UUID().uuidString
+  let newId = UUID().uuidString
+  let otherId = UUID().uuidString
+
+  // Candidate filter rules.
+  check(BleRepairProbe.match(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 0, connectable: true),
+        true, "exact same name + LR_BOUND=0 + new id matches")
+  check(BleRepairProbe.match(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 8, connectable: nil),
+        true, "charging with LR_BOUND=0 matches")
+  check(BleRepairProbe.match(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 4, connectable: true),
+        true, "paused with LR_BOUND=0 matches")
+  check(BleRepairProbe.match(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 1, connectable: true),
+        false, "LR_BOUND=1 must be ignored")
+  check(BleRepairProbe.match(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 9, connectable: true),
+        false, "charging + LR_BOUND=1 must be ignored")
+  check(BleRepairProbe.match(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 2, connectable: true),
+        false, "connected/busy bit must be ignored")
+  check(BleRepairProbe.match(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 0, connectable: false),
+        false, "non-connectable advertisement must be ignored")
+  check(BleRepairProbe.match(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: -1, connectable: true),
+        false, "missing manufacturer state must be ignored")
+  check(BleRepairProbe.match(boundName: bound, currentId: oldId, discoveredId: oldId, advertisedName: bound, state: 0, connectable: true),
+        false, "same bleId must be ignored")
+  check(BleRepairProbe.match(boundName: bound, currentId: oldId, discoveredId: oldId.lowercased(), advertisedName: bound, state: 0, connectable: true),
+        false, "same bleId case-insensitive must be ignored")
+  check(BleRepairProbe.match(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: "LR-R2C-9999", state: 0, connectable: true),
+        false, "different device name must be ignored")
+  check(BleRepairProbe.match(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: "LR-R2C", state: 0, connectable: true),
+        false, "short advertised name must be ignored")
+  check(BleRepairProbe.match(boundName: nil, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 0, connectable: true),
+        false, "unbound device must be ignored")
+  check(BleRepairProbe.match(boundName: "D3200-1A2B", currentId: oldId, discoveredId: newId, advertisedName: "D3200-1A2B", state: 0, connectable: true),
+        false, "bean must be ignored")
+  check(BleRepairProbe.match(boundName: bound, currentId: nil, discoveredId: newId, advertisedName: bound, state: 0, connectable: true),
+        false, "missing current bleId must be ignored")
+
+  // Away delay threshold, bounded scan duration, cooldown, background stop, and reconnect reset.
+  var probe = BleRepairProbe(awayDelay: 6, scanDuration: 5, cooldown: 30, candidateTtl: 90)
+  // Background away never schedules or starts a scan.
+  check(probe.update(foreground: false, away: true, hasBoundDevice: true, now: 100), .none, "background away does not scan")
+  check(probe.scanning, false, "not scanning in background")
+
+  // Entering foreground away schedules scan after awayDelay (6 s).
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 110), .scheduleStart(after: 6), "foreground away schedules after 6 s")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 115.5), .scheduleStart(after: 0.5), "still waiting before 6 s")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 116), .startScan(duration: 5), "starts 5 s short scan at threshold")
+  check(probe.scanning, true, "scanning active")
+
+  // Filtering during active scan ignores LR_BOUND=1 and wrong names without stopping scan.
+  check(probe.onDiscover(boundName: bound, currentId: oldId, discoveredId: otherId, advertisedName: bound, state: 1, connectable: true, rssi: -55, now: 117),
+        nil, "ignores LR_BOUND=1 while scanning")
+  check(probe.onDiscover(boundName: bound, currentId: oldId, discoveredId: otherId, advertisedName: "LR-R2C-9999", state: 0, connectable: true, rssi: -55, now: 117.5),
+        nil, "ignores other device while scanning")
+  check(probe.scanning, true, "scan keeps going after ignored ads")
+
+  // Going background mid-scan stops scan immediately and enters cooldown.
+  check(probe.update(foreground: false, away: true, hasBoundDevice: true, now: 118), .stopScan, "background stops active scan immediately")
+  check(probe.scanning, false, "scan stopped on background")
+  check(probe.onDiscover(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 0, connectable: true, rssi: -55, now: 118.1),
+        nil, "late discover after stop is ignored")
+
+  // Returning to foreground respects cooldown (30 s from 118 -> 148).
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 125), .scheduleStart(after: 23), "cooldown throttles repeat scan")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 147), .scheduleStart(after: 1), "still cooling down")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 148), .startScan(duration: 5), "starts after cooldown")
+
+  // Scan ends after duration if nothing found, then enters cooldown again.
+  check(probe.finishScan(now: 153), .stopScan, "scan ends at timeout")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 153), .scheduleStart(after: 30), "next scan waits full cooldown")
+
+  // Reconnect clears cooldown and candidate so a fresh outage probes after normal awayDelay.
+  probe.onConnected()
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 160), .scheduleStart(after: 6), "fresh outage after connect uses awayDelay")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 166), .startScan(duration: 5), "second scan starts")
+
+  // Matching same-name unbound peripheral with new identifier produces candidate and stops scan.
+  let hit = probe.onDiscover(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 0, connectable: true, rssi: -62, now: 167)
+  check(hit, BleRepairCandidate(name: bound, id: newId, rssi: -62, discoveredAt: 167), "valid candidate captured")
+  check(probe.scanning, false, "scan stops immediately upon candidate hit")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 200), .none, "does not rescan while candidate is active")
+
+  // Explicit user switch validation (bleId switch requires foreground + away + matching active candidate).
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: newId, candidate: hit, foreground: true, away: true),
+        newId, "valid switch accepted")
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: newId, candidate: hit, foreground: false, away: true),
+        nil, "background late tap rejected")
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: newId, candidate: hit, foreground: true, away: false),
+        nil, "non-away late tap rejected")
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: "LR-R2C-9999", currentId: oldId, targetId: newId, candidate: hit, foreground: true, away: true),
+        nil, "mismatched device name rejected")
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: oldId, candidate: hit, foreground: true, away: true),
+        nil, "switching to same old bleId rejected")
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: otherId, candidate: hit, foreground: true, away: true),
+        nil, "switching to non-candidate id rejected")
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: newId, candidate: nil, foreground: true, away: true),
+        nil, "switching without active candidate rejected")
+
+  // Going background after candidate hit clears candidate immediately while preserving cooldown.
+  check(probe.update(foreground: false, away: true, hasBoundDevice: true, now: 170), .none, "background after candidate hit")
+  check(probe.candidate, nil, "candidate cleared on background")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 180), .scheduleStart(after: 17), "cooldown preserved after background clear")
+
+  // Consuming candidate clears it cleanly.
+  probe.onConnected()
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 210), .scheduleStart(after: 6), "schedule fresh scan")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 216), .startScan(duration: 5), "start fresh scan")
+  let hit2 = probe.onDiscover(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 0, connectable: true, rssi: -61, now: 217)
+  check(probe.consumeCandidate(), hit2, "consume returns active candidate")
+  check(probe.candidate, nil, "candidate cleared after consume")
+
+  // Candidate TTL expiration allows re-probing.
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 300), .scheduleStart(after: 6), "schedule after consume")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 306), .startScan(duration: 5), "start scan for ttl test")
+  _ = probe.onDiscover(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 0, connectable: true, rssi: -60, now: 307)
+  check(probe.candidate != nil, true, "candidate present before ttl")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 397), .startScan(duration: 5), "expired candidate clears and rescans")
+
+  // Unbound / disconnected-without-device clears candidate and stops active scan.
+  check(probe.update(foreground: true, away: true, hasBoundDevice: false, now: 398), .stopScan, "losing bound device stops scan")
+  check(probe.candidate, nil, "losing bound device clears candidate")
+
+  // P1 recovery case 1: stored bleId cache miss -> original bleId reappears and reconnects directly.
+  var missOriginal = BleRepairProbe(awayDelay: 6, scanDuration: 5, cooldown: 30, candidateTtl: 90)
+  check(missOriginal.beginMissingPeripheralLookup(foreground: true, hasBoundDevice: true, now: 500),
+        .startScan(duration: 5), "cache miss starts bounded foreground recovery scan")
+  check(missOriginal.missingPeripheral, true, "missingPeripheral flag set")
+  check(missOriginal.handleDiscover(boundName: bound, currentId: oldId, discoveredId: oldId.lowercased(),
+                                    advertisedName: nil, state: -1, connectable: true, rssi: -55,
+                                    allowOriginalReconnect: true, now: 501),
+        .reconnectOriginal(id: oldId.lowercased()), "original bleId reappearing reconnects directly")
+  check(missOriginal.scanning, false, "recovery scan stops after original bleId hit")
+  check(missOriginal.missingPeripheral, false, "missingPeripheral cleared on original reconnect")
+  check(missOriginal.candidate, nil, "no repair candidate emitted for original bleId")
+
+  // P1 recovery case 2: stored bleId cache miss -> same-name unbound new bleId surfaces candidate (never silent swap);
+  // timeout falls back to away with cooldown.
+  var missNew = BleRepairProbe(awayDelay: 6, scanDuration: 5, cooldown: 30, candidateTtl: 90)
+  check(missNew.beginMissingPeripheralLookup(foreground: true, hasBoundDevice: true, now: 600),
+        .startScan(duration: 5), "cache miss starts scan for new id")
+  check(missNew.handleDiscover(boundName: bound, currentId: oldId, discoveredId: otherId,
+                               advertisedName: bound, state: 1, connectable: true, rssi: -58,
+                               allowOriginalReconnect: true, now: 601),
+        .ignore, "cache miss still rejects LR_BOUND=1")
+  let missHit = BleRepairCandidate(name: bound, id: newId, rssi: -57, discoveredAt: 602)
+  check(missNew.handleDiscover(boundName: bound, currentId: oldId, discoveredId: newId,
+                               advertisedName: bound, state: 0, connectable: true, rssi: -57,
+                               allowOriginalReconnect: true, now: 602),
+        .candidate(missHit), "cache miss surfaces same-name unbound new id as candidate")
+  check(missNew.scanning, false, "scan stops on candidate hit during cache miss")
+  check(missNew.candidate, missHit, "candidate stored for explicit user tap")
+
+  // Timeout path: cache miss scan times out -> transitions to away + 30 s cooldown.
+  var missTimeout = BleRepairProbe(awayDelay: 6, scanDuration: 5, cooldown: 30, candidateTtl: 90)
+  check(missTimeout.beginMissingPeripheralLookup(foreground: true, hasBoundDevice: true, now: 700),
+        .startScan(duration: 5), "cache miss starts bounded scan")
+  check(missTimeout.finishScan(now: 705), .stopScan, "bounded recovery scan ends at 5 s timeout")
+  check(missTimeout.update(foreground: true, away: true, hasBoundDevice: true, now: 705),
+        .scheduleStart(after: 30), "after timeout enters away with cooldown")
+
+  // P1 recovery case 3: backgrounding during cache-miss recovery stops scan immediately (and background cache-miss never starts).
+  var missBg = BleRepairProbe(awayDelay: 6, scanDuration: 5, cooldown: 30, candidateTtl: 90)
+  check(missBg.beginMissingPeripheralLookup(foreground: false, hasBoundDevice: true, now: 800),
+        .none, "background cache miss does not scan")
+  check(missBg.scanning, false, "not scanning on background cache miss")
+  check(missBg.beginMissingPeripheralLookup(foreground: true, hasBoundDevice: true, now: 810),
+        .startScan(duration: 5), "foreground cache miss starts scan")
+  check(missBg.update(foreground: false, away: true, hasBoundDevice: true, now: 812),
+        .stopScan, "backgrounding mid-recovery stops scan immediately")
+  check(missBg.scanning, false, "scan stopped on background")
+  check(missBg.handleDiscover(boundName: bound, currentId: oldId, discoveredId: oldId,
+                              advertisedName: bound, state: 0, connectable: true, rssi: -55,
+                              allowOriginalReconnect: true, now: 812.1),
+        .ignore, "late discover after background stop is ignored")
+}
+
 print("storecheck ok")

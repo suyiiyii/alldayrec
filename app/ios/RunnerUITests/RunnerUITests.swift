@@ -86,11 +86,11 @@ final class Flow: XCTestCase {
   /// The lock button (XCUIDevice's private pressLockButton, as WebDriverAgent uses): the phone then needs unlocking.
   func testLock() { XCUIDevice.shared.perform(NSSelectorFromString("pressLockButton")) }
 
-  /// Another phone took the recorder: the recorder page says so.
+  /// Pairing was lost (reset or bound to another phone): the recorder page says so.
   func testKicked() {
     app.activate()
     page("录音设备")
-    XCTAssert(text("已被其他手机绑定").waitForExistence(timeout: waitS), "the page does not say 已被其他手机绑定")
+    XCTAssert(text("配对已失效").waitForExistence(timeout: waitS), "the page does not say 配对已失效")
     say("kicked page")
   }
 

@@ -278,6 +278,19 @@ enum Recorder {
         for k in ["bleKicked", "bleModel", "bleFw"] { defaults.removeObject(forKey: k) }
         syncWidgetRecordingState(feedback: nil)
         result(nil)
+      case "repair":
+        guard let name = a["name"] as? String, let address = a["address"] as? String else {
+          return result(FlutterError(code: "repairNotFound", message: nil, details: nil))
+        }
+        guard let l = link else {
+          return result(FlutterError(code: "notStarted", message: nil, details: nil))
+        }
+        if let err = l.repair(id: address, name: name) {
+          result(FlutterError(code: err, message: nil, details: nil))
+        } else {
+          syncWidgetRecordingState(feedback: nil)
+          result(nil)
+        }
       case "commandLog":
         let fields = a["fields"] as? [String: Any] ?? [:]
         DeviceLog.app(DeviceLog.mine(), "device_command", "设备命令 \(fields["op"] ?? "-") · \(fields["outcome"] ?? "-")", fields: fields)
@@ -323,6 +336,7 @@ enum Recorder {
           if let name {  // its backlog no longer comes from here, nor a fast transfer it was in
             for k in ["hold", "wifiAt"] { defaults.removeObject(forKey: "\(k):\(Ble.tag(name))") }
           }
+          link?.cancelRepairProbe()
           let forgot = link?.forgetAll(expected) ?? false  // a bean is told nothing: only this phone forgets it
           if let name {
             DeviceLog.app(Ble.tag(name), "unbind", forgot ? "解除绑定：录音设备忘掉了所有手机"
@@ -490,6 +504,7 @@ enum Recorder {
             "micRecovery": micRecovery ?? NSNull(),
             "uploadFails": uploader?.uploadFails ?? 0, "uploadHaltedAt": uploader?.haltedAt ?? 0,
             "source": (slicer != nil ? "mic" : l != nil || b != nil ? "ble" : nil) ?? NSNull(), "link": l?.state ?? b?.state ?? NSNull(),
+            "repairCandidate": l?.repairCandidate ?? NSNull(),
             "connected": l?.state["code"] as? String == "connected" || b?.connected == true, "tag": l?.tag ?? b?.name ?? NSNull(),
             "hw": l?.hw ?? b?.hw ?? NSNull(), "bleSlow": b?.bleSlow ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(), "wifiStep": b?.wifiStep ?? NSNull(), "lastSync": l?.syncNote ?? NSNull(),
             "syncDone": l?.syncDoneKb ?? b?.syncDoneKb ?? NSNull(), "syncTotal": l?.syncTotalKb ?? b?.syncTotalKb ?? NSNull(), "syncLive": l?.syncLiveKb ?? NSNull(), "sync": l?.ledger ?? b?.ledger ?? NSNull(), "pausedUntil": l?.pausedUntil ?? b?.pausedUntil ?? NSNull(),
@@ -758,7 +773,7 @@ enum Recorder {
     }
     let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]  // undated audio: in the Files app, as on Android
     link = BleLink(chunks: dir, undated: queue.documentFolder(docs, "undated"), mirrors: support.appendingPathComponent("recorder"),
-                   sliceS: sliceS, report: { name, hw in
+                   sliceS: sliceS, foreground: foregroundApp, report: { name, hw in
       sender?.report(name, hw)
       if #available(iOS 17.0, *) { Glance.requestTick() }
     })
@@ -897,6 +912,7 @@ enum Recorder {
     }
     foregroundApp = on
     slicer?.setForeground(foregroundApp)
+    link?.setForeground(foregroundApp)
     if foregroundApp {
       onForeground(force: forceRecover)
       if #available(iOS 17.0, *) { Glance.tick(urgent: true) }

@@ -282,6 +282,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   @Shared var syncDoneKb: Int64 = 0    // the catch-up under way: taken of total (0 of 0: none)
   @Shared var syncTotalKb: Int64 = 0
   @Shared var syncLiveKb: Int64 = 0    // of it, what LIVE still waits for: the file being recorded
+  @Shared var repairCandidate: [String: Any]?  // foreground away probe hit: same-name unbound peripheral ready to re-pair
   /// The sync summary as a bean's (BeanSync.ledger(): the status's `sync`): the card's files lacking, in bytes; it
   /// records all the time
   var ledger: [String: Any] {
@@ -308,9 +309,17 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   @Shared private var staleNote: [String: Any]?  // iOS still has keys the recorder forgot: what the person has to do
   @Shared private var bluetoothOff = false  // as last logged
   @Shared private var waiting = false  // a reconnect request said in the device log, until the link is up again
+  private var repairProbe = BleRepairProbe()  // on q
+  private var repairForeground = false        // on q
+  private var repairPeripheral: CBPeripheral? // on q
+  private var repairStartWork: DispatchWorkItem?   // on q
+  private var repairStopWork: DispatchWorkItem?    // on q
+  private var repairExpireWork: DispatchWorkItem?  // on q
 
-  init(chunks: URL, undated: URL, mirrors: URL, sliceS: @escaping () -> Int, report: @escaping (String, [String: Any]) -> Void) {
-    self.chunks = chunks; self.undated = undated; self.mirrors = mirrors; self.sliceS = sliceS; self.report = report
+  private static func mono() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+  init(chunks: URL, undated: URL, mirrors: URL, sliceS: @escaping () -> Int, foreground: Bool = true, report: @escaping (String, [String: Any]) -> Void) {
+    self.chunks = chunks; self.undated = undated; self.mirrors = mirrors; self.sliceS = sliceS; self.repairForeground = foreground; self.report = report
     super.init()
     tag = prefs.string(forKey: "bleName").map(Ble.tag)  // for the end signal, connected or not
   }
@@ -327,6 +336,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     // its session runs already: iOS connected while the app was not running, the restored link started one at
     // poweredOn and iOS still says didConnect (10-09, 10-15: services read twice)
     if conn?.p === p { return }
+    clearRepairProbe(connected: true)
     let c = Conn(p)
     conn = c
     Thread.detachNewThread { self.session(c) }
@@ -342,6 +352,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     on = false
     try? listen(false)
     q.sync {
+      clearRepairProbe(connected: false)
       conn = nil
       abort()
       if central?.state == .poweredOn {
@@ -352,6 +363,186 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       central?.delegate = nil
       central = nil
     }
+  }
+
+  /// App entered or left foreground: stops any active away probe immediately when backgrounded.
+  func setForeground(_ fg: Bool) {
+    q.async { [self] in
+      repairForeground = fg
+      syncRepairProbe()
+    }
+  }
+
+  /// Explicit user tap on "Re-pair": switches `bleId` to the discovered same-name unbound peripheral and starts
+  /// system pairing in place, preserving `bleName`, `Mirror` directory, and upload queue.
+  func repair(id: String, name: String) -> String? {
+    q.sync {
+      guard on, let c = central else { return "notStarted" }
+      guard c.state == .poweredOn else { return "bluetoothOff" }
+      if conn != nil || peripheral?.state == .connected {
+        clearRepairProbe(connected: true)
+        return nil
+      }
+      let bound = prefs.string(forKey: "bleName")
+      let oldId = prefs.string(forKey: "bleId")
+      let isAway = state["code"] as? String == "away"
+      guard let nextId = BleRepairProbe.validSwitch(boundName: bound, expectedName: name, currentId: oldId,
+                                                    targetId: id, candidate: repairProbe.candidate,
+                                                    foreground: repairForeground, away: isAway),
+            let uuid = UUID(uuidString: nextId) else {
+        return "repairNotFound"
+      }
+      let cached = repairPeripheral?.identifier == uuid ? repairPeripheral : nil
+      guard let target = cached ?? c.retrievePeripherals(withIdentifiers: [uuid]).first else {
+        clearRepairProbe(connected: false)
+        return "repairNotFound"
+      }
+      if repairProbe.scanning { c.stopScan() }
+      stopRepairTimers()
+      _ = repairProbe.consumeCandidate()
+      repairCandidate = nil
+      repairPeripheral = nil
+      if let old = peripheral, old !== target {
+        old.delegate = nil
+        c.cancelPeripheralConnection(old)
+      }
+      peripheral = nil
+      conn = nil
+      staleNote = nil
+      pairingFailed = false
+      waiting = false
+      prefs.set(uuid.uuidString, forKey: "bleId")
+      prefs.set(true, forKey: "bindPending")
+      prefs.set(false, forKey: "bindForce")
+      prefs.removeObject(forKey: "bleKicked")
+      tag = Ble.tag(name)
+      Ble.log("repair \(name): \(oldId ?? "-") -> \(uuid.uuidString)")
+      DeviceLog.app(Ble.tag(name), "repair", "一键重新配对：切换到新蓝牙标识并开始配对",
+                    fields: ["from": oldId ?? NSNull(), "to": uuid.uuidString])
+      connect(target, auto: false)
+      return nil
+    }
+  }
+
+  private var hasBoundDeviceForRepair: Bool {
+    guard on, central?.state == .poweredOn, conn == nil, peripheral?.state != .connected, staleNote == nil else { return false }
+    guard !prefs.bool(forKey: "bleKicked") else { return false }
+    guard let bound = prefs.string(forKey: "bleName"), Store.fullName(bound) else { return false }
+    guard let id = prefs.string(forKey: "bleId"), !id.isEmpty else { return false }
+    return true
+  }
+
+  private func stopRepairTimers() {
+    repairStartWork?.cancel(); repairStartWork = nil
+    repairStopWork?.cancel(); repairStopWork = nil
+    repairExpireWork?.cancel(); repairExpireWork = nil
+  }
+
+  private func scheduleRepairExpiry(after delay: TimeInterval) {
+    repairExpireWork?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.repairExpireWork = nil
+      self.syncRepairProbe()
+    }
+    repairExpireWork = work
+    q.asyncAfter(deadline: .now() + max(0.1, delay), execute: work)
+  }
+
+  /// Synchronously stops any active repair probe scan and clears candidate/timers on `q` without disturbing a live
+  /// connection (used by native `unbind` before `forgetAll`).
+  func cancelRepairProbe() {
+    q.sync { clearRepairProbe(connected: false) }
+  }
+
+  private var awayState: [String: Any] { ["code": "away", "lastSeen": lastSeen ?? NSNull()] }
+
+  private var isAwayOrMissingRecovery: Bool {
+    let code = state["code"] as? String
+    return code == "away" || (repairProbe.missingPeripheral && code == "scanning")
+  }
+
+  private func startRepairScan(_ duration: TimeInterval, now: TimeInterval) {
+    repairStartWork?.cancel(); repairStartWork = nil
+    repairStopWork?.cancel()
+    guard let c = central, c.state == .poweredOn else {
+      _ = repairProbe.finishScan(now: now)
+      return
+    }
+    Ble.log("repair probe scan start (\(Int(duration)) s)")
+    c.scanForPeripherals(withServices: [Ble.store], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+    let stop = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.repairStopWork = nil
+      self.finishRepairScan()
+    }
+    repairStopWork = stop
+    q.asyncAfter(deadline: .now() + duration, execute: stop)
+  }
+
+  private func syncRepairProbe() {
+    let now = Self.mono()
+    let action = repairProbe.update(foreground: repairForeground,
+                                    away: isAwayOrMissingRecovery,
+                                    hasBoundDevice: hasBoundDeviceForRepair,
+                                    now: now)
+    if repairProbe.candidate == nil && (repairCandidate != nil || repairPeripheral != nil || repairExpireWork != nil) {
+      repairCandidate = nil
+      repairPeripheral = nil
+      repairExpireWork?.cancel()
+      repairExpireWork = nil
+    }
+    switch action {
+    case .none:
+      if !repairProbe.scanning {
+        repairStartWork?.cancel()
+        repairStartWork = nil
+      }
+    case .scheduleStart(let delay):
+      repairStartWork?.cancel()
+      let work = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        self.repairStartWork = nil
+        self.syncRepairProbe()
+      }
+      repairStartWork = work
+      q.asyncAfter(deadline: .now() + max(0.05, delay), execute: work)
+    case .startScan(let duration):
+      startRepairScan(duration, now: now)
+    case .stopScan:
+      repairStartWork?.cancel(); repairStartWork = nil
+      repairStopWork?.cancel(); repairStopWork = nil
+      if central?.state == .poweredOn { central?.stopScan() }
+      if repairProbe.missingPeripheral && state["code"] as? String == "scanning" {
+        state = awayState
+      }
+      Ble.log("repair probe scan stop")
+    }
+  }
+
+  private func finishRepairScan() {
+    let now = Self.mono()
+    if repairProbe.finishScan(now: now) == .stopScan {
+      if central?.state == .poweredOn { central?.stopScan() }
+      Ble.log("repair probe scan end")
+    }
+    if repairProbe.missingPeripheral && state["code"] as? String == "scanning" {
+      state = awayState
+    }
+    syncRepairProbe()
+  }
+
+  private func clearRepairProbe(connected: Bool) {
+    stopRepairTimers()
+    let wasScanning = repairProbe.scanning
+    if connected {
+      repairProbe.onConnected()
+    } else {
+      _ = repairProbe.update(foreground: repairForeground, away: false, hasBoundDevice: false, now: Self.mono())
+    }
+    if wasScanning && central?.state == .poweredOn { central?.stopScan() }
+    repairCandidate = nil
+    repairPeripheral = nil
   }
 
   // on q from here to the session
@@ -369,11 +560,14 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         bluetoothOff = true
         DeviceLog.app(DeviceLog.mine(), "bluetooth", "手机蓝牙关了" + (conn != nil ? "，连接随之断开" : ""), level: "warn", fields: ["on": false])
       }
+      clearRepairProbe(connected: false)
       conn = nil
       abort()
       peripheral = nil
       state = ["code": "bluetoothOff"]
-    case .unauthorized: state = ["code": "noPermission"]
+    case .unauthorized:
+      clearRepairProbe(connected: false)
+      state = ["code": "noPermission"]
     default: break
     }
   }
@@ -400,8 +594,26 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     guard on, let c = central else { return }
     guard let bound = prefs.string(forKey: "bleName") else { state = ["code": "unbound"]; return }
     if prefs.bool(forKey: "bleKicked") { state = ["code": "kicked"]; return }
-    if let id = prefs.string(forKey: "bleId").flatMap(UUID.init(uuidString:)), let p = c.retrievePeripherals(withIdentifiers: [id]).first {
-      return connect(p, auto: false)
+    if let storedId = prefs.string(forKey: "bleId"), !storedId.isEmpty {
+      if let id = UUID(uuidString: storedId), let p = c.retrievePeripherals(withIdentifiers: [id]).first {
+        return connect(p, auto: false)
+      }
+      // Stored bleId missed iOS's peripheral cache: run bounded recovery (reconnect original UUID if seen, or surface
+      // a same-name unbound candidate for one-tap re-pair without silently overwriting bleId; fall back to away).
+      let now = Self.mono()
+      let action = repairProbe.beginMissingPeripheralLookup(foreground: repairForeground,
+                                                            hasBoundDevice: hasBoundDeviceForRepair,
+                                                            now: now)
+      switch action {
+      case .startScan(let duration):
+        state = ["code": "scanning", "name": bound]
+        Ble.log("bounded recovery scan for \(bound) (cached \(storedId) missing)")
+        startRepairScan(duration, now: now)
+      default:
+        state = awayState
+        syncRepairProbe()
+      }
+      return
     }
     state = ["code": "scanning", "name": bound]
     Ble.log("scanning for \(bound)")
@@ -409,6 +621,42 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   }
 
   func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData a: [String: Any], rssi: NSNumber) {
+    if repairProbe.scanning {
+      let advertised = a[CBAdvertisementDataLocalNameKey] as? String
+      let st = Ble.state(a)
+      let connectable = a[CBAdvertisementDataIsConnectable] as? Bool
+      let bound = prefs.string(forKey: "bleName")
+      let currentId = prefs.string(forKey: "bleId")
+      let rssiVal = rssi.intValue == 127 ? -100 : rssi.intValue
+      switch repairProbe.handleDiscover(boundName: bound, currentId: currentId,
+                                        discoveredId: p.identifier.uuidString,
+                                        advertisedName: advertised, state: st,
+                                        connectable: connectable, rssi: rssiVal,
+                                        allowOriginalReconnect: peripheral == nil,
+                                        now: Self.mono()) {
+      case .ignore:
+        break
+      case .reconnectOriginal(let id):
+        stopRepairTimers()
+        c.stopScan()
+        advertisement = a[CBAdvertisementDataManufacturerDataKey] as? Data
+        Ble.log("recovery scan found original \(id) rssi=\(rssiVal)")
+        connect(p, auto: false)
+      case .candidate(let cand):
+        stopRepairTimers()
+        c.stopScan()
+        if state["code"] as? String == "scanning" { state = awayState }
+        repairPeripheral = p
+        repairCandidate = ["name": cand.name, "id": cand.id, "rssi": cand.rssi]
+        Ble.log("repair candidate \(cand.id) \(cand.name) state=\(st) rssi=\(cand.rssi)")
+        DeviceLog.app(Ble.tag(cand.name), "repair_found", "发现同名未绑定录音设备，可一键重新配对",
+                      fields: ["from": currentId ?? NSNull(), "to": cand.id, "state": st, "rssi": cand.rssi])
+        scheduleRepairExpiry(after: repairProbe.candidateTtl)
+      }
+      return
+    }
+    // Never silently overwrite an already stored bleId from a late buffered repair-scan callback.
+    if let storedId = prefs.string(forKey: "bleId"), !storedId.isEmpty { return }
     let name = Ble.name([a[CBAdvertisementDataLocalNameKey] as? String, p.name])
     // in the background iOS asks for no scan responses: a full name never comes (binding saves the identifier for that)
     guard let bound = prefs.string(forKey: "bleName"), name == bound else {
@@ -429,13 +677,24 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     p.delegate = self
     peripheral = p
     c.connect(p)
+    syncRepairProbe()
     // the request waits for the recorder as long as it takes: after a while, say where it is
-    if !auto { q.asyncAfter(deadline: .now() + 10) { if self.peripheral === p && p.state == .connecting && self.staleNote == nil { self.state = away } } }
+    if !auto {
+      q.asyncAfter(deadline: .now() + 10) {
+        if self.peripheral === p && p.state == .connecting && self.staleNote == nil {
+          self.state = away
+          self.syncRepairProbe()
+        }
+      }
+    }
   }
 
   func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
     Ble.log("connected")
-    if p === peripheral { begin(p) }
+    if p === peripheral {
+      clearRepairProbe(connected: true)
+      begin(p)
+    }
   }
 
   func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) { gone(p, error) }
@@ -444,9 +703,9 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
   private func gone(_ p: CBPeripheral, _ error: Error?) {
     Ble.log("disconnected: \(error.map { "\($0)" } ?? "-")")
+    guard p === peripheral else { return }  // an old link, already given up
     conn = nil  // its session ends at its next step
     abort()
-    guard p === peripheral else { return }  // an old link, already given up
     DeviceLog.disconnected(tag ?? p.identifier.uuidString, error?.localizedDescription, owner: prefs)
     lastSeen = Recorder.now()
     if BleLink.stale(error) { forgotten(p) }
@@ -470,19 +729,22 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// The recorder forgot this phone while iOS kept its keys. Not adding it: kicked. Adding it: iOS must forget it too
   /// (no API for that) before it pairs again; asked of the person, tried again every 30 s (gone()).
   private func forgotten(_ p: CBPeripheral) {
+    clearRepairProbe(connected: false)
     if !prefs.bool(forKey: "bindPending") { return kicked(p, "peer removed pairing information") }
     staleNote = ["code": "stalePairing", "name": prefs.string(forKey: "bleName") ?? NSNull()]
     state = staleNote!
     pairingFailed = true
   }
 
-  /// The recorder no longer knows this phone: no pairing behind the person's back, no reconnecting.
+  /// The recorder no longer knows this phone: no pairing behind the person's back, no reconnecting. Must run on q.
   private func kicked(_ p: CBPeripheral, _ why: String) {
+    guard p === peripheral else { return }
     Ble.log("kicked: \(why)")
+    clearRepairProbe(connected: false)
     prefs.set(true, forKey: "bleKicked")
-    DeviceLog.app(tag ?? p.identifier.uuidString, "kicked", "录音设备不再认这台手机（\(why)），不再重连", level: "error")
+    DeviceLog.app(tag ?? p.identifier.uuidString, "kicked", "配对已失效（设备可能被重置或被其他手机绑定：\(why)），不再自动重连", level: "error")
     state = ["code": "kicked"]
-    q.async { self.central?.cancelPeripheralConnection(p) }
+    central?.cancelPeripheralConnection(p)
   }
 
   //
@@ -602,11 +864,22 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         pairingFailed = false
       } catch {
         Ble.log("first read: \(error)")
-        if BleLink.stale(error) { return q.async { self.forgotten(p.p); self.central?.cancelPeripheralConnection(p.p) } }
-        if !adding, let e = error as? CBATTError, [.insufficientAuthentication, .insufficientEncryption].contains(e.code) {
-          return kicked(p.p, "\(error)")  // no keys any more, and the person did not pair again in iOS's dialog
+        if BleLink.stale(error) {
+          return q.async {
+            guard self.alive(p) else { return }
+            self.forgotten(p.p)
+            self.central?.cancelPeripheralConnection(p.p)
+          }
         }
-        if adding { state = ["code": "pairingFailed"] }
+        if !adding, let e = error as? CBATTError, [.insufficientAuthentication, .insufficientEncryption].contains(e.code) {
+          return q.async {
+            guard self.alive(p) else { return }
+            self.kicked(p.p, "\(error)")  // no keys any more, and the person did not pair again in iOS's dialog
+          }
+        }
+        if adding {
+          q.sync { if self.alive(p) { self.state = ["code": "pairingFailed"] } }
+        }
         throw error
       }
       live.clear(); ctrl.clear(); data.clear()
@@ -712,9 +985,10 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     } catch is Gone {
     } catch {
       Ble.log("session: \(error)")
-      if alive(p) {
-        if state["code"] as? String != "pairingFailed" { state = ["code": "linkError", "detail": "\(error)"] }
-        q.async { self.central?.cancelPeripheralConnection(p.p) }
+      q.async {
+        guard self.alive(p) else { return }
+        if self.state["code"] as? String != "pairingFailed" { self.state = ["code": "linkError", "detail": "\(error)"] }
+        self.central?.cancelPeripheralConnection(p.p)
       }
     }
   }

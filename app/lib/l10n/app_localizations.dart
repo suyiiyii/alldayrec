@@ -509,13 +509,13 @@ abstract class AppLocalizations {
   /// No description provided for @kickedChip.
   ///
   /// In zh, this message translates to:
-  /// **'已被其他手机绑定'**
+  /// **'配对已失效'**
   String get kickedChip;
 
   /// No description provided for @kickedHelp.
   ///
   /// In zh, this message translates to:
-  /// **'另一台手机绑定了这台录音设备，这台手机不再连它。要拿回来，就重新添加（原来那台手机会被顶掉）。'**
+  /// **'配对已失效（设备可能被重置或被其他手机绑定），这台手机不再自动重连。要恢复连接，请重新添加（若被其他手机绑定，原来那台手机会被顶掉）。'**
   String get kickedHelp;
 
   /// No description provided for @kickedIosForget.
@@ -2153,7 +2153,7 @@ abstract class AppLocalizations {
   /// No description provided for @linkKicked.
   ///
   /// In zh, this message translates to:
-  /// **'已被其他手机绑定：在「录音设备」页重新添加'**
+  /// **'配对已失效（设备可能被重置或被其他手机绑定）：在「录音设备」页重新添加'**
   String get linkKicked;
 
   /// No description provided for @linkElsewhere.
@@ -3755,7 +3755,7 @@ abstract class AppLocalizations {
   /// No description provided for @kickedShort.
   ///
   /// In zh, this message translates to:
-  /// **'已被另一台手机绑定。重新添加可以拿回来，那台手机会断开。'**
+  /// **'配对已失效（设备可能被重置或被其他手机绑定）。重新添加即可恢复连接；若被其他手机绑定，原手机会断开。'**
   String get kickedShort;
 
   /// No description provided for @pauseHelp.
@@ -3907,6 +3907,36 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'尚未绑定录音设备，请先在「录音设备」页添加'**
   String get widgetNoRecorderBound;
+
+  /// No description provided for @repairAvailableTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'发现可重新配对的 {name}'**
+  String repairAvailableTitle(Object name);
+
+  /// No description provided for @repairAvailableBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'检测到这台录音设备已重置配对。点一下直接重新配对，无需进系统蓝牙设置，已有录音记录不受影响。'**
+  String get repairAvailableBody;
+
+  /// No description provided for @repairAction.
+  ///
+  /// In zh, this message translates to:
+  /// **'一键重新配对'**
+  String get repairAction;
+
+  /// No description provided for @repairInProgress.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在发起配对…'**
+  String get repairInProgress;
+
+  /// No description provided for @errRepairNotFound.
+  ///
+  /// In zh, this message translates to:
+  /// **'附近已找不到待重新配对的录音设备，请靠近后重试'**
+  String get errRepairNotFound;
 }
 
 class _AppLocalizationsDelegate

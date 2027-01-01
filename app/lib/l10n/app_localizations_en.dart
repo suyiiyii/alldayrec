@@ -248,11 +248,11 @@ class AppLocalizationsEn extends AppLocalizations {
       'A recorder starts recording once bound to this phone: with the phone nearby it uploads live; when the phone is away it records to its card and uploads that in the background when the phone is back, live upload carrying on. Unbound it does not record; this phone\'s microphone is used now.';
 
   @override
-  String get kickedChip => 'Bound by another phone';
+  String get kickedChip => 'Pairing lost';
 
   @override
   String get kickedHelp =>
-      'Another phone bound this recorder, so this phone no longer connects to it. To take it back, add it again (the other phone is pushed out).';
+      'Pairing lost (device may have been reset or bound to another phone), so this phone no longer reconnects automatically. Add it again to reconnect (if another phone bound it, that phone is pushed out).';
 
   @override
   String kickedIosForget(Object name) {
@@ -1225,7 +1225,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get linkKicked =>
-      'Bound to another phone: add it again on the Recorder page';
+      'Pairing lost (device may have been reset or bound to another phone): add it again on the Recorder page';
 
   @override
   String linkElsewhere(Object name) {
@@ -2212,7 +2212,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get kickedShort =>
-      'Another phone bound this recorder. Add it again to take it back; the other phone is pushed out.';
+      'Pairing lost (device may have been reset or bound to another phone). Add it again to reconnect; if another phone bound it, that phone is pushed out.';
 
   @override
   String get pauseHelp =>
@@ -2314,4 +2314,23 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get widgetNoRecorderBound =>
       'No recorder is bound; add one on the Recorder page first';
+
+  @override
+  String repairAvailableTitle(Object name) {
+    return 'Ready to re-pair $name';
+  }
+
+  @override
+  String get repairAvailableBody =>
+      'This recorder\'s pairing was reset. Tap to re-pair directly without opening Bluetooth settings; your recordings stay intact.';
+
+  @override
+  String get repairAction => 'Re-pair';
+
+  @override
+  String get repairInProgress => 'Starting pairing…';
+
+  @override
+  String get errRepairNotFound =>
+      'Recorder is no longer nearby to re-pair; bring it closer and try again';
 }

@@ -257,7 +257,7 @@ step_kicked() {  # another phone (this Mac) force-binds it: the app says it was 
   t=$(ms)
   ui Launch LR_E2E="$(settings "$LINK")"
   ev wait-event kicked "$t" 180 && verdict kicked PASS "kicked event; the app stopped reconnecting" || verdict kicked FAIL "no kicked event within 3 min"
-  ui Kicked LR_WAIT_S=30 && verdict kicked-page PASS "the page says 已被其他手机绑定" || verdict kicked-page FAIL "the page does not say so (ui log)"
+  ui Kicked LR_WAIT_S=30 && verdict kicked-page PASS "the page says 配对已失效" || verdict kicked-page FAIL "the page does not say so (ui log)"
 }
 
 step_readd() {  # taking it back: the app's advice to forget it, done in Settings, paired again; the Mac is out

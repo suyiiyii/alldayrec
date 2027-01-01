@@ -888,3 +888,250 @@ struct MicInput {
     quietSamples = energy < Float(pcm.count) * 3.16228e-9 ? min(80000, quietSamples + pcm.count) : 0
   }
 }
+
+/// Foreground away probe candidate: same full LR name, unbound (`LR_BOUND == 0`), and a new peripheral UUID.
+struct BleRepairCandidate: Equatable {
+  let name: String
+  let id: String
+  let rssi: Int
+  let discoveredAt: TimeInterval
+}
+
+/// Pure state machine for bounded foreground short-scans while a bound LR recorder stays `away` on an old `bleId`.
+/// Never scans in background, when connected, when unbound/kicked, or without a stored `bleId`; cools down between
+/// scans and only emits a candidate for an exact same-name, unbound (`state >= 0 && state & 1 == 0`), connectable
+/// peripheral whose identifier differs from the stored `bleId`.
+struct BleRepairProbe {
+  static let defaultAwayDelay: TimeInterval = 6
+  static let defaultScanDuration: TimeInterval = 5
+  static let defaultCooldown: TimeInterval = 30
+  static let defaultCandidateTtl: TimeInterval = 90
+
+  enum Action: Equatable {
+    case none
+    case scheduleStart(after: TimeInterval)
+    case startScan(duration: TimeInterval)
+    case stopScan
+  }
+
+  enum Discovery: Equatable {
+    case ignore
+    case reconnectOriginal(id: String)
+    case candidate(BleRepairCandidate)
+  }
+
+  let awayDelay: TimeInterval
+  let scanDuration: TimeInterval
+  let cooldown: TimeInterval
+  let candidateTtl: TimeInterval
+
+  private(set) var foreground = false
+  private(set) var away = false
+  private(set) var missingPeripheral = false
+  private(set) var eligibleSince: TimeInterval?
+  private(set) var scanning = false
+  private(set) var scanStartedAt: TimeInterval?
+  private(set) var lastScanEndedAt: TimeInterval?
+  private(set) var candidate: BleRepairCandidate?
+
+  init(awayDelay: TimeInterval = defaultAwayDelay,
+       scanDuration: TimeInterval = defaultScanDuration,
+       cooldown: TimeInterval = defaultCooldown,
+       candidateTtl: TimeInterval = defaultCandidateTtl) {
+    self.awayDelay = awayDelay
+    self.scanDuration = scanDuration
+    self.cooldown = cooldown
+    self.candidateTtl = candidateTtl
+  }
+
+  /// Strict candidate filter: exact same full LR name, scan-response manufacturer state present with `LR_BOUND == 0`
+  /// (bit 0 clear) and not busy (bit 1 clear, connectable != false), and a different identifier from `currentId`.
+  static func match(boundName: String?, currentId: String?, discoveredId: String, advertisedName: String?,
+                    state: Int, connectable: Bool?) -> Bool {
+    guard let bound = boundName, Store.fullName(bound) else { return false }
+    guard let cur = currentId?.trimmingCharacters(in: .whitespacesAndNewlines), !cur.isEmpty else { return false }
+    let disc = discoveredId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !disc.isEmpty, disc.caseInsensitiveCompare(cur) != .orderedSame else { return false }
+    guard advertisedName == bound, Store.fullNameConfirmed(advertisedName, state: state) else { return false }
+    guard (state & 1) == 0, (state & 2) == 0, connectable != false else { return false }
+    return true
+  }
+
+  /// Validates an explicit user tap to switch `bleId` to `targetId` for `expectedName` (requires foreground + away).
+  static func validSwitch(boundName: String?, expectedName: String, currentId: String?, targetId: String,
+                          candidate: BleRepairCandidate?, foreground: Bool, away: Bool) -> String? {
+    guard foreground, away else { return nil }
+    guard let bound = boundName, Store.fullName(bound), bound == expectedName else { return nil }
+    guard let cur = currentId?.trimmingCharacters(in: .whitespacesAndNewlines), !cur.isEmpty else { return nil }
+    let next = targetId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !next.isEmpty, next.caseInsensitiveCompare(cur) != .orderedSame else { return nil }
+    guard let cand = candidate, cand.name == bound,
+          cand.id.caseInsensitiveCompare(next) == .orderedSame else { return nil }
+    return next
+  }
+
+  /// Starts bounded recovery when a stored `bleId` is absent from iOS's CoreBluetooth peripheral cache.
+  /// Runs a bounded short-scan immediately in foreground (respecting cooldown), or stays in `away` without scanning
+  /// in background. Discovered peripherals matching the original `bleId` reconnect directly; same-name unbound new
+  /// identifiers emit a one-tap candidate without silently overwriting `bleId`.
+  mutating func beginMissingPeripheralLookup(foreground: Bool, hasBoundDevice: Bool, now: TimeInterval) -> Action {
+    self.foreground = foreground
+    if !hasBoundDevice {
+      let wasScanning = scanning
+      scanning = false
+      scanStartedAt = nil
+      eligibleSince = nil
+      candidate = nil
+      missingPeripheral = false
+      away = false
+      return wasScanning ? .stopScan : .none
+    }
+    away = true
+    missingPeripheral = true
+    candidate = nil
+    if !foreground {
+      let wasScanning = scanning
+      if wasScanning {
+        scanning = false
+        scanStartedAt = nil
+        lastScanEndedAt = now
+      }
+      eligibleSince = nil
+      return wasScanning ? .stopScan : .none
+    }
+    if scanning { return .none }
+    eligibleSince = now
+    let readyByCooldown = lastScanEndedAt.map { $0 + cooldown } ?? -.infinity
+    if now >= readyByCooldown {
+      scanning = true
+      scanStartedAt = now
+      return .startScan(duration: scanDuration)
+    }
+    return .scheduleStart(after: readyByCooldown - now)
+  }
+
+  mutating func update(foreground: Bool, away: Bool, hasBoundDevice: Bool, now: TimeInterval) -> Action {
+    self.foreground = foreground
+    self.away = away
+    if !hasBoundDevice {
+      let wasScanning = scanning
+      scanning = false
+      scanStartedAt = nil
+      eligibleSince = nil
+      candidate = nil
+      missingPeripheral = false
+      if !away { lastScanEndedAt = nil }
+      return wasScanning ? .stopScan : .none
+    }
+    if let cand = candidate, now - cand.discoveredAt >= candidateTtl {
+      candidate = nil
+    }
+    let eligible = foreground && away
+    if !eligible {
+      let wasScanning = scanning
+      if wasScanning {
+        scanning = false
+        scanStartedAt = nil
+        lastScanEndedAt = now
+      }
+      eligibleSince = nil
+      candidate = nil
+      return wasScanning ? .stopScan : .none
+    }
+    if candidate != nil {
+      if scanning {
+        scanning = false
+        scanStartedAt = nil
+        lastScanEndedAt = now
+        return .stopScan
+      }
+      return .none
+    }
+    if eligibleSince == nil { eligibleSince = now }
+    if scanning {
+      if now - (scanStartedAt ?? now) >= scanDuration {
+        scanning = false
+        scanStartedAt = nil
+        lastScanEndedAt = now
+        return .stopScan
+      }
+      return .none
+    }
+    let readyByAway = (eligibleSince ?? now) + awayDelay
+    let readyByCooldown = lastScanEndedAt.map { $0 + cooldown } ?? -.infinity
+    let nextStart = max(readyByAway, readyByCooldown)
+    if now >= nextStart {
+      scanning = true
+      scanStartedAt = now
+      return .startScan(duration: scanDuration)
+    }
+    return .scheduleStart(after: nextStart - now)
+  }
+
+  mutating func finishScan(now: TimeInterval) -> Action {
+    guard scanning else { return .none }
+    scanning = false
+    scanStartedAt = nil
+    lastScanEndedAt = now
+    return .stopScan
+  }
+
+  mutating func handleDiscover(boundName: String?, currentId: String?, discoveredId: String, advertisedName: String?,
+                               state: Int, connectable: Bool?, rssi: Int, allowOriginalReconnect: Bool,
+                               now: TimeInterval) -> Discovery {
+    guard scanning, foreground, away else { return .ignore }
+    if allowOriginalReconnect,
+       let cur = currentId?.trimmingCharacters(in: .whitespacesAndNewlines), !cur.isEmpty {
+      let disc = discoveredId.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !disc.isEmpty, disc.caseInsensitiveCompare(cur) == .orderedSame,
+         connectable != false, (state < 0 || (state & 2) == 0) {
+        scanning = false
+        scanStartedAt = nil
+        eligibleSince = nil
+        missingPeripheral = false
+        candidate = nil
+        return .reconnectOriginal(id: disc)
+      }
+    }
+    guard Self.match(boundName: boundName, currentId: currentId, discoveredId: discoveredId,
+                     advertisedName: advertisedName, state: state, connectable: connectable) else { return .ignore }
+    let cand = BleRepairCandidate(name: boundName!, id: discoveredId, rssi: rssi, discoveredAt: now)
+    candidate = cand
+    scanning = false
+    scanStartedAt = nil
+    lastScanEndedAt = now
+    return .candidate(cand)
+  }
+
+  mutating func onDiscover(boundName: String?, currentId: String?, discoveredId: String, advertisedName: String?,
+                           state: Int, connectable: Bool?, rssi: Int, now: TimeInterval) -> BleRepairCandidate? {
+    if case .candidate(let cand) = handleDiscover(boundName: boundName, currentId: currentId,
+                                                  discoveredId: discoveredId, advertisedName: advertisedName,
+                                                  state: state, connectable: connectable, rssi: rssi,
+                                                  allowOriginalReconnect: false, now: now) {
+      return cand
+    }
+    return nil
+  }
+
+  mutating func onConnected() {
+    away = false
+    missingPeripheral = false
+    eligibleSince = nil
+    scanning = false
+    scanStartedAt = nil
+    lastScanEndedAt = nil
+    candidate = nil
+  }
+
+  mutating func consumeCandidate() -> BleRepairCandidate? {
+    let cand = candidate
+    candidate = nil
+    missingPeripheral = false
+    scanning = false
+    scanStartedAt = nil
+    eligibleSince = nil
+    lastScanEndedAt = nil
+    return cand
+  }
+}

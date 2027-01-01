@@ -36,6 +36,7 @@ final codes = <Map<String, Object?>>[
   {'code': 'beanWifiDenied'}, {'code': 'beanWifiUnavailable'}, {'code': 'beanWifiBackground'}, {'code': 'beanWifiLeft'}, {'code': 'beanWifiNoJoin'}, {'code': 'beanWifiJoinLate'}, {'code': 'beanWifiNoAsk'}, {'code': 'beanWifiJoinTimeout'},
   {'code': 'beanWifiPhoneOff'}, {'code': 'beanWifiNoSocket'}, {'code': 'beanWifiNoAnswer'}, {'code': 'beanWifiBusy'}, {'code': 'beanWifiNoUnits'},
   {'code': 'beanWifiFailed', 'detail': 'Wi-Fi socket closed'},
+  {'code': 'repairNotFound'},
 ];
 
 void main() {
@@ -66,6 +67,8 @@ void main() {
   testWidgets('the words and their values', (tester) async {
     final zh = await contextIn(tester, const Locale('zh'));
     expect(nativeText(zh, {'code': 'connected'}), '已连接 · 实时上传');
+    expect(nativeText(zh, {'code': 'kicked'}), contains('配对已失效（设备可能被重置或被其他手机绑定）'));
+    expect(nativeText(zh, {'code': 'repairNotFound'}), contains('重新配对'));
     expect(nativeText(zh, {'code': 'scanning', 'name': 'LR-P3-2420'}), '正在找 LR-P3-2420');
     expect(nativeText(zh, {'code': 'dfuProgress', 'pct': 42, 'kbps': 1.94}), '升级中 42% · 1.9 KB/s');
     expect(nativeText(zh, {'code': 'dfuFailed', 'why': 'dfuNoConnect'}), '升级失败：连不上录音设备（录音设备还在就再试一次，不见了就插 USB 用 lr.sh flash 刷）');
@@ -73,6 +76,8 @@ void main() {
     expect(nativeText(zh, refused), contains('扫码'));
     expect(nativeText(zh, refused, managed: true), allOf(contains('重新登录'), isNot(contains('扫码'))));
     final en = await contextIn(tester, const Locale('en'));
+    expect(nativeText(en, {'code': 'kicked'}), contains('Pairing lost (device may have been reset or bound to another phone)'));
+    expect(nativeText(en, {'code': 'repairNotFound'}), contains('re-pair'));
     expect(nativeText(en, refused), contains('Scan the code'));
     expect(nativeText(en, refused, managed: true), allOf(contains('sign in again'), isNot(contains('Scan'))));
     expect(nativeText(en, {'code': 'dfuFailed', 'why': 'dfuRefused', 'detail': 'Write not permitted'}),

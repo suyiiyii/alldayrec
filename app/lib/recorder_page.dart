@@ -78,6 +78,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
   bool finding = false;
   Timer? timer;
   bool unbinding = false;
+  bool repairing = false;
   final diagnostics = ExpansibleController();
   @override
   Map get fastStatus => st;
@@ -206,6 +207,16 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     final bound = await Navigator.push<bool>(context, MaterialPageRoute(builder: (_) => const AddRecorderPage()));
     if (bound == true) await widget.onSource('ble');
     _load();
+  }
+
+  Future<void> _repair(String name, String id) async {
+    if (repairing) return;
+    setState(() => repairing = true);
+    try {
+      await _call(() => Recorder.repair(name, id));
+    } finally {
+      if (mounted) setState(() => repairing = false);
+    }
   }
 
   Future<void> _unbind(String name, bool linked, bool bean) async {
@@ -351,6 +362,14 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
           ),
           add,
         ],
+        if (r['kicked'] != true && !bean)
+          BleRepairBanner(
+            status: st,
+            boundName: name,
+            busy: repairing,
+            margin: const EdgeInsets.only(top: 12),
+            onRepair: _repair,
+          ),
         // pause
         if (bean)
           section(l.beanControls, BeanControls(connected: live && hw['name'] == name, recording: hw['recording'] == true,

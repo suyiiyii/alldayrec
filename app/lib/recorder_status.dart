@@ -505,6 +505,7 @@ String nativeText(BuildContext context, Object? v, {bool managed = false}) {
     'findConnectFailed' => l.errFindConnectFailed,
     'findTimeout' => l.errFindTimeout,
     'findWriteFailed' => l.errFindWriteFailed,
+    'repairNotFound' => l.errRepairNotFound,
     final code => detail.isNotEmpty ? detail : '$code',  // iOS's start: the system's message
   };
 }
@@ -862,5 +863,76 @@ class MicWarning extends StatelessWidget {
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: ink))),
         ])),
     ));
+  }
+}
+
+/// Extracts a valid foreground-discovered one-tap re-pair candidate from native [status].
+/// Only returns non-null for an active, disconnected LR board (never connected, never stopped, never D3200 bean,
+/// never mismatched with [boundName]).
+({String name, String id})? bleRepairCandidate(Map status, {String? boundName}) {
+  if (status['running'] != true || status['connected'] == true) return null;
+  if (status['source'] != null && status['source'] != 'ble') return null;
+  final raw = status['repairCandidate'];
+  if (raw is! Map) return null;
+  final name = (raw['name'] as String?)?.trim() ?? '';
+  final id = (raw['id'] as String?)?.trim() ?? '';
+  if (name.isEmpty || id.isEmpty || name.startsWith('D3200-')) return null;
+  if (boundName != null && boundName.isNotEmpty && name != boundName) return null;
+  return (name: name, id: id);
+}
+
+/// Banner shown on the recorder page and status panel when iOS foreground away-scan discovers the same bound LR
+/// recorder advertising unbound (`LR_BOUND == 0`) under a new peripheral identifier, offering one-tap re-pairing.
+class BleRepairBanner extends StatelessWidget {
+  final Map status;
+  final String? boundName;
+  final bool busy;
+  final EdgeInsetsGeometry margin;
+  final void Function(String name, String id) onRepair;
+  const BleRepairBanner({
+    super.key,
+    required this.status,
+    required this.onRepair,
+    this.boundName,
+    this.busy = false,
+    this.margin = const EdgeInsets.fromLTRB(12, 8, 12, 4),
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cand = bleRepairCandidate(status, boundName: boundName);
+    if (cand == null) return const SizedBox.shrink();
+    final t = Theme.of(context), cs = t.colorScheme, l = AppLocalizations.of(context);
+    return Padding(
+      padding: margin,
+      child: Material(
+        color: cs.primaryContainer.withValues(alpha: 0.45),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: cs.primary.withValues(alpha: 0.35)),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+            Row(children: [
+              Icon(Icons.bluetooth_searching_rounded, size: 18, color: cs.primary),
+              const SizedBox(width: 6),
+              Expanded(child: Text(l.repairAvailableTitle(cand.name), style: t.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600))),
+            ]),
+            const SizedBox(height: 4),
+            Text(l.repairAvailableBody, style: t.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+            const SizedBox(height: 8),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+              icon: busy
+                  ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.link_rounded, size: 16),
+              label: Text(busy ? l.repairInProgress : l.repairAction),
+              onPressed: busy ? null : () => onRepair(cand.name, cand.id),
+            ),
+          ]),
+        ),
+      ),
+    );
   }
 }
