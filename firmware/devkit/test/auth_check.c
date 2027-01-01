@@ -3,8 +3,8 @@
 // own: bad frames, weak keys, every byte of every message changed, a wipe cut short at every step, NVS and flash that
 // fail; then whole connections: what is open when, who may pair, a pairing undone, timeouts, the key's 10 s and a link
 // lost at each point. Ed25519 and SHA-256 are OpenSSL's here, nrf_oberon's on the board.
-//   d=$(mktemp -d) && mkdir -p $d/zephyr/{bluetooth,random,settings} && touch $d/ocrypto_{ed25519,sha256}.h $d/zephyr/kernel.h \
-//   $d/zephyr/bluetooth/{conn,gatt,hci}.h $d/zephyr/random/random.h $d/zephyr/settings/settings.h &&
+//   d=$(mktemp -d) && mkdir -p $d/zephyr/{bluetooth,random,settings} && touch $d/ocrypto_{ed25519,sha256}.h $d/zephyr/kernel.h &&
+//   touch $d/zephyr/bluetooth/{conn,gatt,hci}.h $d/zephyr/random/random.h $d/zephyr/settings/settings.h &&
 //   cc -Wall -Wextra -Wno-unused-parameter -Werror -O1 -I$d -o $d/auth_check test/auth_check.c -lcrypto &&
 //   python3 test/auth_vectors.py | $d/auth_check
 #include <assert.h>
