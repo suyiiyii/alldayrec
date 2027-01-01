@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -1634,6 +1635,202 @@ def test_storage_unavailable_returns_json_503_and_offloads_principal(env, monkey
     assert r_503_auth.headers.get("cache-control") == "no-store"
     assert r_503_auth.json() == {"decision": "deny", "reason": "unavailable", "request_id": None}
 
-    # GET /api/client-config remains available for legacy slice while omitting recorder_ownership
-    r_cfg = client_a.get("/api/client-config")
-    assert r_cfg.status_code == 200 and "slice" in r_cfg.json() and "recorder_ownership" not in r_cfg.json()
+    # GET /api/client-config MUST return 503 (never 200 omitting recorder_ownership) on storage failure
+    # so newly upgraded clients never mistake a broken v1 server for a legacy server (docs/PROTOCOLS.md:938-939).
+    r_cfg_503 = client_a.get("/api/client-config")
+    assert r_cfg_503.status_code == 503
+    assert r_cfg_503.headers.get("cache-control") == "no-store"
+    assert r_cfg_503.json() == {"detail": "recorder ownership unavailable"}
+
+    # Restoring the DB path cleanly restores 200 with recorder_ownership.
+    server.app.state.recorder_ownership_db = env["db_path"]
+    r_cfg_ok = client_a.get("/api/client-config")
+    assert r_cfg_ok.status_code == 200 and r_cfg_ok.json()["recorder_ownership"]["ownership_version"] == 1
+
+
+def test_cross_process_lock_and_interleaved_phase1_query_consistency(env):
+    """P1-1 + P1-3: Cross-process OS file lock serializes HTTP server and independent CLI processes across
+    Phase 1 -> Phase 2; same-transaction projection_intents check and post-lock clock read protect op_query."""
+    client_a, client_b, store, clock, a, db_path = (
+        env["client_a"], env["client_b"], env["store"], env["clock"], env["a"], env["db_path"],
+    )
+    cfg_a, cfg_b = _cfg(client_a), _cfg(client_b)
+    inst_a, sess_a = crypto.random_id16(), crypto.random_id16()
+    rec = _claim_legacy(client_a, store, cfg_a, family="lr", name=BOARD_LR, install_id=inst_a, session_id=sess_a)
+    ref = rec["device_ref"]
+
+    # Subtest A: Real child subprocess holds the OS file lock, writes Phase 1 (unowned epoch 2 + pending intent),
+    # pauses, then writes Phase 2 (tenant live.db + clear intent). Concurrent HTTP query MUST block on the OS
+    # lock and observe only the fully synchronized state (never half-completed Phase 1).
+    ready_file = env["tmp"] / "child_locked"
+    child_code = """
+import json, sqlite3, sys, time
+from pathlib import Path
+from alldayrec import filelock
+
+db_path, lock_path, tenant_db, ref, inst_id, tenant_uid, ready_path = sys.argv[1:]
+with open(lock_path, "a+b") as fh:
+    filelock.acquire(fh, shared=False, blocking=True)
+    # Phase 1: commit unowned epoch=2 + pending projection_intents in recorder_ownership.db
+    c = sqlite3.connect(db_path, timeout=30.0, isolation_level=None)
+    c.execute("BEGIN IMMEDIATE")
+    c.execute(
+        "UPDATE devices SET owner_tenant_uid=NULL, owner_subject_id=NULL, shared_scope='private', "
+        " owner_epoch=2, projection_rev=projection_rev+1, updated_at=1800000050 WHERE device_ref=?",
+        (ref,),
+    )
+    rev = c.execute("SELECT projection_rev FROM devices WHERE device_ref=?", (ref,)).fetchone()[0]
+    proj = {
+        "device_ref": ref, "family": "lr", "device_name": "LR-R2C-A1B2", "hardware_id": None,
+        "identity_level": "legacy", "owner_instance_id": None, "owner_tenant_uid": None,
+        "owner_subject_id": None, "shared_scope": "private", "owner_epoch": 2, "min_protocol": 0,
+        "updated_at": 1800000050,
+    }
+    c.execute(
+        "INSERT OR REPLACE INTO projection_intents "
+        "(device_ref, target_tenant_uid, target_tenant_db, projection_rev, record_json, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 1800000050)",
+        (ref, tenant_uid, tenant_db, rev, json.dumps(proj)),
+    )
+    c.execute("COMMIT")
+    c.close()
+
+    # Signal parent while still holding the OS lock between Phase 1 and Phase 2
+    Path(ready_path).write_text("1", encoding="utf-8")
+    time.sleep(0.2)
+
+    # Phase 2: sync tenant live.db and clear pending intent
+    tc = sqlite3.connect(tenant_db, timeout=30.0, isolation_level=None)
+    tc.execute("BEGIN IMMEDIATE")
+    tc.execute(
+        "INSERT OR REPLACE INTO recorder_ownership_records "
+        "(device_ref, family, device_name, hardware_id, identity_level, owner_instance_id, "
+        " owner_tenant_uid, owner_subject_id, shared_scope, owner_epoch, min_protocol, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (ref, "lr", "LR-R2C-A1B2", None, "legacy", None, None, None, "private", 2, 0, 1800000050),
+    )
+    tc.execute("COMMIT")
+    tc.close()
+
+    c2 = sqlite3.connect(db_path, timeout=30.0, isolation_level=None)
+    c2.execute("BEGIN IMMEDIATE")
+    c2.execute("DELETE FROM projection_intents WHERE device_ref=? AND projection_rev=?", (ref, rev))
+    c2.execute("COMMIT")
+    c2.close()
+"""
+    proc = subprocess.Popen(
+        [
+            sys.executable, "-c", child_code,
+            str(db_path), str(store.lock_path()), str(a.db),
+            ref, cfg_a["instance_id"], cfg_a["tenant_uid"], str(ready_file),
+        ],
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            assert proc.poll() is None
+            time.sleep(0.01)
+        assert ready_file.exists()
+
+        t0 = time.monotonic()
+        q_resp = client_a.post("/api/recorder-ownership/query", json={
+            **_common(cfg_a, inst_a, sess_a),
+            "family": "lr", "device_name": BOARD_LR, "device_ref": ref, "hardware_id": None,
+        })
+        elapsed = time.monotonic() - t0
+        proc.wait(timeout=10)
+        assert proc.returncode == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    # Query waited for the child's OS lock and saw the complete post-Phase-2 unowned epoch=2 state
+    assert elapsed >= 0.1
+    assert q_resp.status_code == 200
+    assert q_resp.json()["state"] == "unowned" and q_resp.json()["record"]["owner_epoch"] == 2
+    assert store.admin_inspect_device(ref)["pending_projection"] is None
+    assert store._read_tenant_record_db(a.db, ref)["owner_epoch"] == 2
+
+    # Subtest B: Even if an uncoordinated raw SQLite connection leaves a pending intent, same-tx check
+    # hides half-completed state from tenant B (unknown) and auto-reconciles for tenant A.
+    raw_c = sqlite3.connect(db_path, timeout=30.0, isolation_level=None)
+    try:
+        raw_c.execute("BEGIN IMMEDIATE")
+        raw_c.execute(
+            "UPDATE devices SET owner_tenant_uid=?, owner_subject_id=?, owner_epoch=3, "
+            " projection_rev=projection_rev+1, updated_at=1800000060 WHERE device_ref=?",
+            (cfg_a["tenant_uid"], cfg_a["subject_id"], ref),
+        )
+        rev = raw_c.execute("SELECT projection_rev FROM devices WHERE device_ref=?", (ref,)).fetchone()[0]
+        proj = {
+            "device_ref": ref, "family": "lr", "device_name": BOARD_LR, "hardware_id": None,
+            "identity_level": "legacy", "owner_instance_id": cfg_a["instance_id"],
+            "owner_tenant_uid": cfg_a["tenant_uid"], "owner_subject_id": cfg_a["subject_id"],
+            "shared_scope": "private", "owner_epoch": 3, "min_protocol": 0, "updated_at": 1800000060,
+        }
+        raw_c.execute(
+            "INSERT OR REPLACE INTO projection_intents "
+            "(device_ref, target_tenant_uid, target_tenant_db, projection_rev, record_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 1800000060)",
+            (ref, cfg_a["tenant_uid"], str(a.db), rev, json.dumps(proj)),
+        )
+        raw_c.execute("COMMIT")
+    finally:
+        raw_c.close()
+
+    q_b = client_b.post("/api/recorder-ownership/query", json={
+        **_common(cfg_b, crypto.random_id16(), crypto.random_id16()),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref, "hardware_id": None,
+    })
+    assert q_b.status_code == 200 and q_b.json()["state"] == "unknown" and q_b.json()["record"] is None
+
+    q_a = client_a.post("/api/recorder-ownership/query", json={
+        **_common(cfg_a, inst_a, sess_a),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref, "hardware_id": None,
+    })
+    assert q_a.status_code == 200 and q_a.json()["state"] == "owned_by_me" and q_a.json()["record"]["owner_epoch"] == 3
+    assert store._read_tenant_record_db(a.db, ref)["owner_epoch"] == 3
+
+    # Subtest C: op_query reads clock inside BEGIN IMMEDIATE after waiting on lock -> observes expiry->uncertain!
+    clock.t = 1800000100
+    req_u = crypto.random_id16()
+    l_u = client_a.post("/api/recorder-ownership/lease", json={
+        **_common(cfg_a, inst_a, sess_a, req_u),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 3, "action": "connect",
+    }).json()["lease_id"]
+    client_a.post("/api/recorder-ownership/commit", json={
+        **_common(cfg_a, inst_a, sess_a, req_u),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 3, "lease_id": l_u, "action": "connect", "outcome": "ok",
+    })
+    req_bc = crypto.random_id16()
+    bc_exp = client_a.post("/api/recorder-ownership/lease", json={
+        **_common(cfg_a, inst_a, sess_a, req_bc),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 3, "action": "board_clear",
+        "confirmed": True, "previous_lease_id": l_u,
+    }).json()["expires_at"]
+
+    clock.t = bc_exp - 1
+    q_out: list[Any] = []
+    started = threading.Event()
+
+    def do_query():
+        c = TestClient(server.app, headers={"Authorization": "Bearer ta"})
+        started.set()
+        q_out.append(c.post("/api/recorder-ownership/query", json={
+            **_common(cfg_a, inst_a, sess_a),
+            "family": "lr", "device_name": BOARD_LR, "device_ref": ref, "hardware_id": None,
+        }))
+
+    with ro._STORE_LOCK:
+        th = threading.Thread(target=do_query)
+        th.start()
+        started.wait(timeout=5)
+        time.sleep(0.05)
+        clock.t = bc_exp  # Cross expiry while query waits on lock
+    th.join(timeout=10)
+    assert q_out[0].status_code == 200 and q_out[0].json()["state"] == "unknown" and q_out[0].json()["record"] is None
+    assert store.admin_inspect_device(ref)["device"]["frozen_reason"] == "uncertain"

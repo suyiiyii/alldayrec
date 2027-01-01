@@ -29,7 +29,7 @@ import anyio.to_thread
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from alldayrec import auth, core, db, tenant, threads
+from alldayrec import auth, core, db, filelock, tenant, threads
 from alldayrec import recorder_ownership_crypto as crypto
 
 log = logging.getLogger("live")
@@ -45,9 +45,46 @@ VALID_SHARED_SCOPES = frozenset(("private", "tenant"))
 VALID_MEDIA = frozenset(("cleared", "replaced"))
 VALID_OUTCOMES = frozenset(("ok", "cancelled", "uncertain"))
 
-# Process-level mutex serializing SQLite BEGIN IMMEDIATE write sequences and two-phase tenant projections.
-# Holds no per-tenant state; cross-process exclusion is enforced by SQLite file locking.
+# In-process re-entrant lock plus cross-process OS file lock (fcntl.flock / win32file.LockFileEx).
+# Serializes HTTP server threads AND independent `alldayrec ownership` CLI processes across Phase 1 / Phase 2
+# projection steps and reconciliation. Holds no per-tenant state.
 _STORE_LOCK = threading.RLock()
+
+
+class _CrossProcessLock:
+    """Re-entrant in-process + cross-process exclusive lock backed by a lock file beside recorder_ownership.db."""
+
+    def __init__(self) -> None:
+        self._depth = 0
+        self._path: Path | None = None
+        self._fh: Any = None
+
+    @contextmanager
+    def acquire(self, lock_path: Path):
+        resolved = lock_path.resolve()
+        with _STORE_LOCK:
+            if self._depth > 0 and self._path == resolved:
+                self._depth += 1
+                try:
+                    yield
+                finally:
+                    self._depth -= 1
+                return
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(resolved, "a+b")
+            try:
+                filelock.acquire(fh, shared=False, blocking=True)
+                prev_depth, prev_path, prev_fh = self._depth, self._path, self._fh
+                self._depth, self._path, self._fh = 1, resolved, fh
+                try:
+                    yield
+                finally:
+                    self._depth, self._path, self._fh = prev_depth, prev_path, prev_fh
+            finally:
+                fh.close()
+
+
+_PROCESS_LOCK = _CrossProcessLock()
 
 router = APIRouter()
 
@@ -519,15 +556,14 @@ def resolve_principal(
 
 
 def client_config_block(request: Request) -> dict[str, Any] | None:
-    """Build the auth-layer ``recorder_ownership`` block for GET /api/client-config."""
+    """Build the auth-layer ``recorder_ownership`` block for GET /api/client-config.
+
+    Storage errors propagate so the endpoint returns 503 rather than silently omitting the block.
+    """
     app_state = getattr(request.app, "state", None)
     db_path = resolve_db_path(app_state)
     store = OwnershipStore(db_path, app_state=app_state)
-    try:
-        principal = resolve_principal(request, store, require_bearer=False)
-    except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError):
-        log.warning("recorder_ownership storage unavailable during client-config; omitting block")
-        return None
+    principal = resolve_principal(request, store, require_bearer=False)
     if principal is None:
         return None
     block: dict[str, Any] = {
@@ -582,10 +618,18 @@ class OwnershipStore:
             c.close()
             raise
 
+    def lock_path(self) -> Path:
+        return self.db_path.with_name(self.db_path.name + ".lock")
+
+    @contextmanager
+    def _exclusive_lock(self):
+        with _PROCESS_LOCK.acquire(self.lock_path()):
+            yield
+
     @contextmanager
     def _connect(self, *, write: bool = False):
-        """Open a single-DB SQLite connection to recorder_ownership.db (caller holds or acquires _STORE_LOCK)."""
-        with _STORE_LOCK:
+        """Open a single-DB SQLite connection to recorder_ownership.db under cross-process lock."""
+        with self._exclusive_lock():
             c = self._open_index_conn()
             try:
                 if write:
@@ -806,18 +850,29 @@ class OwnershipStore:
                     )
         return c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone(), changed
 
+    def _assert_no_pending_intent_in_tx(
+        self,
+        c: sqlite3.Connection,
+        device_ref: str,
+        request_id: str | None = None,
+    ) -> None:
+        """Same-transaction guard: refuse to proceed if any un-synced projection intent exists for device_ref."""
+        if c.execute("SELECT 1 FROM projection_intents WHERE device_ref = ?", (device_ref,)).fetchone() is not None:
+            raise OwnershipDeny(503, "unavailable", request_id)
+
     def _prepare_device_in_lock(
         self,
         device_ref: str,
         *,
         principal: Principal | None,
         is_admin: bool = False,
-        read_only_hint: bool = False,
     ) -> tuple[sqlite3.Row | None, bool]:
         """Reconcile pending projections and durably commit any expiry/uncertain/index_mismatch markers.
 
-        Because this commits in its own transaction BEFORE the business transaction begins, subsequent
-        ``OwnershipDeny`` exceptions in business checks NEVER roll back ``uncertain`` or ``index_mismatch`` freezes.
+        Runs entirely under ``_exclusive_lock`` (in-process + cross-process OS file lock) and verifies
+        ``projection_intents`` is empty inside the SAME ``BEGIN IMMEDIATE`` transaction where it reads
+        ``self.now()`` and the device row. Because this commits before the business transaction begins,
+        subsequent ``OwnershipDeny`` exceptions NEVER roll back ``uncertain`` or ``index_mismatch`` freezes.
         """
         reconciled = self._reconcile_pending_projection_in_lock(
             device_ref,
@@ -829,32 +884,10 @@ class OwnershipStore:
             with self._connect(write=False) as c:
                 return c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone(), False
 
-        # Fast read-only check when requested (used by op_query so clean queries do zero writes).
-        if read_only_hint:
-            with self._connect(write=False) as c:
-                dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
-                if dev is None:
-                    return None, True
-                now = self.now()
-                has_expired = c.execute(
-                    "SELECT 1 FROM leases WHERE device_ref = ? AND ("
-                    "  status = 'permitted' OR (status = 'committed' AND action IN ('connect', 'repair', 'renew'))"
-                    ") AND expires_at <= ? LIMIT 1",
-                    (device_ref, now),
-                ).fetchone() is not None
-                inst_row = c.execute("SELECT value FROM instance_meta WHERE key = 'instance_id'").fetchone()
-                inst_id = inst_row["value"] if inst_row is not None else (principal.instance_id if principal else "")
-                mismatch = (
-                    principal is not None
-                    and dev["owner_tenant_uid"] == principal.tenant_uid
-                    and dev["frozen_reason"] is None
-                    and not self._verify_tenant_record(inst_id, dev, principal.tenant_obj.db)
-                )
-                if not has_expired and not mismatch:
-                    return dev, True
-
-        # Durable maintenance transaction: read clock AFTER BEGIN IMMEDIATE (P1-3) and commit freezes before business checks (P1-2).
+        # Durable maintenance transaction: check intent empty + read clock AFTER BEGIN IMMEDIATE (P1-1, P1-2, P1-3).
         with self._connect(write=True) as c:
+            if c.execute("SELECT 1 FROM projection_intents WHERE device_ref = ?", (device_ref,)).fetchone() is not None:
+                return c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone(), False
             dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
             if dev is None:
                 return None, True
@@ -1121,24 +1154,54 @@ class OwnershipStore:
         device_ref: str | None,
         hardware_id: str | None,
     ) -> dict[str, Any]:
-        with _STORE_LOCK:
-            with self._connect(write=False) as c:
+        with self._exclusive_lock():
+            with self._connect(write=True) as c:
                 cand = self._find_device_for_query(
                     c, family=family, device_name=device_name, device_ref=device_ref, hardware_id=hardware_id,
                 )
-            if cand is None:
-                return {
-                    "ownership_version": OWNERSHIP_VERSION,
-                    "request_id": request_id,
-                    "action": "query",
-                    "decision": "ok",
-                    "reason": None,
-                    "state": "unknown",
-                    "record": None,
-                }
-            dev, reconciled = self._prepare_device_in_lock(
-                cand["device_ref"], principal=principal, read_only_hint=True,
-            )
+                if cand is None:
+                    return {
+                        "ownership_version": OWNERSHIP_VERSION,
+                        "request_id": request_id,
+                        "action": "query",
+                        "decision": "ok",
+                        "reason": None,
+                        "state": "unknown",
+                        "record": None,
+                    }
+                cand_ref = cand["device_ref"]
+                intent = c.execute(
+                    "SELECT * FROM projection_intents WHERE device_ref = ?",
+                    (cand_ref,),
+                ).fetchone()
+                if intent is None:
+                    # Consistent single BEGIN IMMEDIATE snapshot: verified no pending intent + read clock inside tx.
+                    now = self.now()
+                    inst_id = self._instance_id_in_tx(c)
+                    dev, _ = self._sweep_device_leases_in_tx(c, cand_ref, now)
+                    if (
+                        dev["owner_tenant_uid"] == principal.tenant_uid
+                        and dev["frozen_reason"] is None
+                        and not self._verify_tenant_record(inst_id, dev, principal.tenant_obj.db)
+                    ):
+                        c.execute(
+                            "UPDATE devices SET frozen_reason = 'index_mismatch', updated_at = ? WHERE device_ref = ?",
+                            (now, cand_ref),
+                        )
+                        dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (cand_ref,)).fetchone()
+                    state, record = self._render_view(dev, principal)
+                    return {
+                        "ownership_version": OWNERSHIP_VERSION,
+                        "request_id": request_id,
+                        "action": "query",
+                        "decision": "ok",
+                        "reason": None,
+                        "state": state,
+                        "record": record,
+                    }
+
+            # Pending projection intent found: reconcile under the SAME cross-process lock, then re-read in BEGIN IMMEDIATE.
+            dev, reconciled = self._prepare_device_in_lock(cand_ref, principal=principal)
             state, record = self._render_view(dev, principal, force_unknown=not reconciled)
             return {
                 "ownership_version": OWNERSHIP_VERSION,
@@ -1165,11 +1228,12 @@ class OwnershipStore:
         confirmed: bool,
         req_hash: str,
     ) -> dict[str, Any]:
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
             if not reconciled:
                 raise OwnershipDeny(503, "unavailable", request_id)
             with self._connect(write=True) as c:
+                self._assert_no_pending_intent_in_tx(c, device_ref, request_id)
                 now = self.now()
                 cached = self._check_idempotency_root(c, principal, install_id, request_id, "claim", req_hash)
                 if cached is not None:
@@ -1273,12 +1337,13 @@ class OwnershipStore:
         shared_scope: str,
         req_hash: str,
     ) -> dict[str, Any]:
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
             if not reconciled:
                 raise OwnershipDeny(503, "unavailable", request_id)
             projection_to_sync: tuple[int, dict[str, Any]] | None = None
             with self._connect(write=True) as c:
+                self._assert_no_pending_intent_in_tx(c, device_ref, request_id)
                 now = self.now()
                 inst_id = self._instance_id_in_tx(c)
                 cached = self._check_idempotency_root(c, principal, install_id, request_id, "share", req_hash)
@@ -1354,11 +1419,12 @@ class OwnershipStore:
         previous_lease_id: str | None,
         req_hash: str,
     ) -> dict[str, Any]:
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
             if not reconciled:
                 raise OwnershipDeny(503, "unavailable", request_id)
             with self._connect(write=True) as c:
+                self._assert_no_pending_intent_in_tx(c, device_ref, request_id)
                 now = self.now()
                 cached = self._check_idempotency_root(c, principal, install_id, request_id, "lease", req_hash)
                 if cached is not None:
@@ -1497,11 +1563,12 @@ class OwnershipStore:
         previous_lease_id: str,
         req_hash: str,
     ) -> dict[str, Any]:
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
             if not reconciled:
                 raise OwnershipDeny(503, "unavailable", request_id)
             with self._connect(write=True) as c:
+                self._assert_no_pending_intent_in_tx(c, device_ref, request_id)
                 now = self.now()
                 cached = self._check_idempotency_root(c, principal, install_id, request_id, "renew", req_hash)
                 if cached is not None:
@@ -1623,11 +1690,12 @@ class OwnershipStore:
         media: str,
         req_hash: str,
     ) -> dict[str, Any]:
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
             if not reconciled:
                 raise OwnershipDeny(503, "unavailable", request_id)
             with self._connect(write=True) as c:
+                self._assert_no_pending_intent_in_tx(c, device_ref, request_id)
                 now = self.now()
                 cached = self._check_idempotency_root(c, principal, install_id, request_id, "release", req_hash)
                 if cached is not None:
@@ -1805,12 +1873,13 @@ class OwnershipStore:
         if issuer_priv is None:
             raise OwnershipDeny(503, "unavailable", request_id)
 
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
             if not reconciled:
                 raise OwnershipDeny(503, "unavailable", request_id)
             with self._connect(write=True) as c:
-                # Read clock strictly AFTER acquiring _STORE_LOCK and entering BEGIN IMMEDIATE (P1-3).
+                self._assert_no_pending_intent_in_tx(c, device_ref, request_id)
+                # Read clock strictly AFTER acquiring cross-process lock and entering BEGIN IMMEDIATE (P1-3).
                 now = self.now()
                 binding, cached = self._check_idempotency_followup(c, principal, install_id, request_id, "grant", req_hash)
                 if cached is not None:
@@ -1956,13 +2025,14 @@ class OwnershipStore:
         result_bytes: bytes | None,
         req_hash: str,
     ) -> dict[str, Any]:
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
             if not reconciled:
                 raise OwnershipDeny(503, "unavailable", request_id)
             projection_to_sync: tuple[int, dict[str, Any]] | None = None
             with self._connect(write=True) as c:
-                # Read clock strictly AFTER acquiring _STORE_LOCK and entering BEGIN IMMEDIATE (P1-3).
+                self._assert_no_pending_intent_in_tx(c, device_ref, request_id)
+                # Read clock strictly AFTER acquiring cross-process lock and entering BEGIN IMMEDIATE (P1-3).
                 now = self.now()
                 inst_id = self._instance_id_in_tx(c)
                 binding, cached = self._check_idempotency_followup(c, principal, install_id, request_id, "commit", req_hash)
@@ -2144,7 +2214,7 @@ class OwnershipStore:
         install_id: str,
         request_id: str,
     ) -> dict[str, Any]:
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             with self._connect(write=False) as c:
                 binding = c.execute(
                     "SELECT * FROM request_bindings WHERE tenant_uid = ? AND subject_id = ? AND install_id = ? AND request_id = ?",
@@ -2158,8 +2228,10 @@ class OwnershipStore:
                 dev_ref = lease["device_ref"]
 
             dev, reconciled = self._prepare_device_in_lock(dev_ref, principal=principal)
-            with self._connect(write=False) as c:
+            with self._connect(write=True) as c:
+                has_intent = c.execute("SELECT 1 FROM projection_intents WHERE device_ref = ?", (dev_ref,)).fetchone() is not None
                 lease = c.execute("SELECT * FROM leases WHERE lease_id = ?", (binding["lease_id"],)).fetchone()
+                dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (dev_ref,)).fetchone()
             status = lease["status"]
             if status in ("closed", "replaced"):
                 decision, reason = "ok", None
@@ -2170,7 +2242,7 @@ class OwnershipStore:
             else:
                 decision, reason = status, None
 
-            state, record = self._render_view(dev, principal, force_unknown=not reconciled)
+            state, record = self._render_view(dev, principal, force_unknown=(not reconciled or has_intent))
             return {
                 "ownership_version": OWNERSHIP_VERSION,
                 "request_id": request_id,
@@ -2199,11 +2271,12 @@ class OwnershipStore:
     ) -> dict[str, Any]:
         if action not in crypto.USAGE_ACTIONS:
             raise OwnershipDeny(400, "invalid_request", request_id)
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
             if not reconciled:
                 raise OwnershipDeny(503, "unavailable", request_id)
             with self._connect(write=True) as c:
+                self._assert_no_pending_intent_in_tx(c, device_ref, request_id)
                 now = self.now()
                 binding, cached = self._check_idempotency_followup(c, principal, install_id, request_id, "close", req_hash)
                 if cached is not None:
@@ -2359,10 +2432,11 @@ class OwnershipStore:
                 raise ValueError("invalid authorize_tenant_uid or authorize_subject_id")
 
         if upgrade_device_ref is not None:
-            with _STORE_LOCK:
+            with self._exclusive_lock():
                 self._prepare_device_in_lock(upgrade_device_ref, principal=None, is_admin=True)
                 projection_to_sync: tuple[int, dict[str, Any]] | None = None
                 with self._connect(write=True) as c:
+                    self._assert_no_pending_intent_in_tx(c, upgrade_device_ref)
                     now = self.now()
                     inst_id = self._instance_id_in_tx(c)
                     existing = c.execute("SELECT * FROM devices WHERE device_ref = ?", (upgrade_device_ref,)).fetchone()
@@ -2464,9 +2538,10 @@ class OwnershipStore:
     ) -> dict[str, Any]:
         if not crypto.is_valid_id(target_tenant_uid) or not crypto.is_valid_id(target_subject_id):
             raise ValueError("invalid target_tenant_uid or target_subject_id")
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             self._prepare_device_in_lock(device_ref, principal=None, is_admin=True)
             with self._connect(write=True) as c:
+                self._assert_no_pending_intent_in_tx(c, device_ref)
                 now = self.now()
                 dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
                 if dev is None:
@@ -2500,9 +2575,10 @@ class OwnershipStore:
     ) -> dict[str, Any]:
         if media not in VALID_MEDIA:
             raise ValueError(f"media must be one of {sorted(VALID_MEDIA)}")
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             self._prepare_device_in_lock(device_ref, principal=None, is_admin=True)
             with self._connect(write=True) as c:
+                self._assert_no_pending_intent_in_tx(c, device_ref)
                 now = self.now()
                 dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
                 if dev is None:
@@ -2540,10 +2616,11 @@ class OwnershipStore:
         """Resolve a frozen uncertain transaction after physical verification: 'complete' or 'revert'."""
         if resolution not in ("complete", "revert"):
             raise ValueError("resolution must be 'complete' or 'revert'")
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             self._prepare_device_in_lock(device_ref, principal=None, is_admin=True)
             projection_to_sync: tuple[int, dict[str, Any]] | None = None
             with self._connect(write=True) as c:
+                self._assert_no_pending_intent_in_tx(c, device_ref)
                 now = self.now()
                 inst_id = self._instance_id_in_tx(c)
                 dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
@@ -2637,11 +2714,12 @@ class OwnershipStore:
 
     def admin_reconcile_index(self, *, device_ref: str, owner_tenant_db: Path) -> dict[str, Any]:
         """Re-sync the owner tenant's recorder_ownership_records row from the verified instance index and unfreeze."""
-        with _STORE_LOCK:
+        with self._exclusive_lock():
             self._reconcile_pending_projection_in_lock(
                 device_ref, caller_tenant_uid=None, caller_tenant_db=owner_tenant_db, is_admin=True,
             )
             with self._connect(write=True) as c:
+                self._assert_no_pending_intent_in_tx(c, device_ref)
                 now = self.now()
                 inst_id = self._instance_id_in_tx(c)
                 dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()

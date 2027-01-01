@@ -5,12 +5,13 @@ import errno
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import time
 
 import anyio.to_thread
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from alldayrec import account_time, client_extensions
@@ -469,7 +470,15 @@ async def client_config(request: Request):
         result.update(server_id=pair.server_id, server_name=pair.name)
     # Auth-layer generated capability block; tenant client-config.json can never inject or override it.
     result.pop("recorder_ownership", None)
-    ownership = await anyio.to_thread.run_sync(recorder_ownership.client_config_block, request, limiter=threads.DB)
+    try:
+        ownership = await anyio.to_thread.run_sync(recorder_ownership.client_config_block, request, limiter=threads.DB)
+    except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError):
+        log.warning("recorder_ownership storage unavailable during GET /api/client-config")
+        return JSONResponse(
+            {"detail": "recorder ownership unavailable"},
+            status_code=503,
+            headers={"Cache-Control": "no-store"},
+        )
     if ownership is not None:
         result["recorder_ownership"] = ownership
     return result
