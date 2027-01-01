@@ -24,18 +24,18 @@ For a new phone, sign in to the same account first. If a new LR recorder needs t
 
 **A different account or a changed server signing key will erase all recordings on the recorder once you confirm and authentication succeeds.** Sync anything you need first. If you expected to keep the recordings, cancel and check the account and server before continuing.
 
-## Find nearby LR recorders, aliases, and OTA updates
+## Find nearby recorders, aliases, and OTA updates
 
-- **Find nearby LR recorders**: from the **录音设备** (Recorder) page, open **Find nearby LR recorders** to locate nearby open-source recorders by signal strength, ring an unbound recorder or one connected to this phone, and set custom aliases.
+- **Find other nearby recorders**: from the **录音设备** (Recorder) page, open **查找附近其他设备** (Find other nearby recorders) to locate nearby open-source recorders by signal strength, ring an unbound recorder or one connected to this phone, and set custom aliases.
 - **BLE firmware updates (OTA) and low-battery guard**: firmware updates run over BLE from **录音设备 › 固件更新** (Recorder › Firmware update), with live progress on the iPhone lock screen and Dynamic Island. Below 20% battery, the app blocks OTA by default to prevent mid-update power loss (with an explicit override if needed). Open-source recorders sync audio and receive firmware updates over BLE; USB is used for charging and CDC serial logs.
 
-## Unbind
+## Remove a recorder
 
-On the **录音设备** page, tap **解除绑定** (Unbind). Removing a new LR recorder from this phone does not transfer it to another account. For older LR firmware, the following rules apply.
+On the **录音设备** (Recorder) page, open the recorder and choose **移除这台设备** (Remove this recorder). This phone stops connecting to it. Recordings on the recorder stay intact, and other phones signed in to this account are unaffected.
 
-- With the recorder nearby: it forgets all phones and stops recording; the app first fetches the recordings on its card. This phone switches to its own mic.
-- With the recorder away: only this phone drops the binding. The recorder still remembers it and keeps recording.
-- iPhone: the app can't delete the system's own pairing record. After unbinding, go to **Settings › Bluetooth › device name › Forget This Device**. To bind the recorder to this iPhone again later, you must forget it there first.
+- To pair it again or hand it to someone else: hold the recorder button for 10 seconds until the green light breathes.
+- If you cannot hold the button: connect the recorder, then choose **重置设备蓝牙配对** (Reset recorder Bluetooth pairing) under **设备诊断** (Device diagnostics). It forgets the phones paired with it and keeps its recordings.
+- iPhone: the app can't delete the system's own pairing record. After resetting, go to **Settings › Bluetooth › device name › Forget This Device**. To bind the recorder to this iPhone again later, you must forget it there first.
 
 ## Anker Soundcore Work
 
@@ -58,7 +58,7 @@ The binding is kept on this phone only. From then on:
 
 The **录音设备** (Recorder) page has no live listening or firmware update for a bean.
 
-Unbinding only makes this phone forget the bean and switch to its own mic. Nothing changes on the bean: its button still records, the manufacturer's app can still connect, and recordings not fetched yet stay on the bean.
+Removing it only makes this phone stop connecting to the bean. Nothing changes on the bean: its button still records, the manufacturer's app can still connect, and recordings not fetched yet stay on the bean.
 
 ## Old recordings on the card after a phone change
 

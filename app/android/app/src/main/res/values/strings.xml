@@ -2,10 +2,10 @@
 <!-- Any language but Chinese (res/values-zh), as the Flutter side (lib/l10n, main.dart appLocale). The rest is the
      foreground notification (RecorderService.notice), worded as lib/l10n/app_en.arb words the same codes. -->
 <resources>
-    <string name="recorder_certificate_missing">No valid recorder certificate. Connect to your server and sign in again.</string>
-    <string name="recorder_transfer_title">Transfer recorder?</string>
-    <string name="recorder_transfer_message">Check that %1$s is the recorder in your hand. Transferring it to this account permanently deletes all recordings on the recorder.</string>
-    <string name="recorder_transfer_accept">Erase and transfer</string>
+    <string name="recorder_certificate_missing">Account authorization expired. Connect to the network and sign in again.</string>
+    <string name="recorder_transfer_title">Erase and use this recorder?</string>
+    <string name="recorder_transfer_message">Make sure %1$s is in your hand. It was used with another account. Continuing permanently deletes any unuploaded recordings still on it.</string>
+    <string name="recorder_transfer_accept">Erase and use</string>
     <string name="tile_disconnected">Connect recorder</string>
     <string name="tile_start">Start recording</string>
     <string name="tile_stop">Stop recording</string>
@@ -22,7 +22,7 @@
     <string name="link_away">The recorder is away and records offline; it catches up when back</string>
     <string name="link_away_since">The recorder is away and records offline (last connected %1$s); it catches up when back</string>
     <string name="link_connecting">Connecting to the recorder</string>
-    <string name="link_mtu">Connected, negotiating the packet size</string>
+    <string name="link_mtu">Connecting…</string>
     <string name="link_pairing">Pairing</string>
     <string name="link_pairing_failed">Pairing did not finish, retrying in 30 s</string>
     <string name="link_services">Reading the recorder\'s services</string>

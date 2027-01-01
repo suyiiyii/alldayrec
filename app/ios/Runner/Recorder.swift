@@ -71,8 +71,8 @@ enum Recorder {
       guard !over.wrappedValue, eraseAlert == nil, var top = scene?.keyWindow?.rootViewController else { answer.signal(); return }
       while let p = top.presentedViewController { top = p }
       if top.isBeingPresented || top.isBeingDismissed || top is UIAlertController { answer.signal(); return }
-      let a = UIAlertController(title: NSLocalizedString("Erase this recorder?", comment: ""),
-                                message: String(format: NSLocalizedString("%@ was used with another account. Continuing permanently erases the recordings still on it.", comment: ""), name),
+      let a = UIAlertController(title: NSLocalizedString("Erase and use this recorder?", comment: ""),
+                                message: String(format: NSLocalizedString("Make sure %@ is in your hand. It was used with another account. Continuing permanently deletes any unuploaded recordings still on it.", comment: ""), name),
                                 preferredStyle: .alert)
       func end(_ erase: Bool) { eraseAlert = nil; yes = erase; answer.signal() }
       a.addAction(UIAlertAction(title: NSLocalizedString("Cancel", comment: ""), style: .cancel) { _ in end(false) })

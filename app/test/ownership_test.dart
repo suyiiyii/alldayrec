@@ -132,6 +132,9 @@ void main() {
 
     // Only the two unbound LR units (LR-R2C-1111 & LR-P3-2222) show Ring ("响一下").
     expect(find.text('响一下'), findsNWidgets(2));
+    // A bean's vendor binding is said in words, without its raw flags byte.
+    expect(find.textContaining('已绑定厂商 App'), findsOneWidget);
+    expect(find.textContaining('0x'), findsNothing);
     // All five devices can still be bound.
     expect(find.text('绑定'), findsNWidgets(5));
 
@@ -147,7 +150,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('绑定 LR-R2C-1111？'), findsOneWidget);
-    expect(find.textContaining('归属当前账号'), findsOneWidget);
+    expect(find.textContaining('绑定到当前账号'), findsOneWidget);
     expect(find.textContaining('认领'), findsNothing);
     await tester.tap(find.text('取消'));
     await tester.pump();
@@ -197,14 +200,14 @@ void main() {
         const Locale('zh'),
         '绑定',
         '取消',
-        ['归属当前账号', '普通蓝牙配对', '不会更改原厂绑定'],
+        ['绑定到当前账号', '普通蓝牙配对', '不会更改原厂绑定'],
         ['认领', '租约', '签发'],
       ),
       (
         const Locale('en'),
         'Bind',
         'Cancel',
-        ['belongs to your current account', 'standard Bluetooth', 'without changing its vendor pairing'],
+        ['bound to your current account', 'standard Bluetooth', 'without changing its vendor pairing'],
         ['claim', 'lease'],
       ),
     ]) {

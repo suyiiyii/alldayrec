@@ -224,7 +224,7 @@
     }
   },
   "updateTakesMinutes": "升级要几分钟：手机放在录音设备旁边，别关 App；期间不录音也不同步",
-  "updateFailedHelp": "中途失败、录音设备不见了：插 USB 用 lr.sh flash 刷（升级模式下的录音设备换了地址，再点升级连不上）",
+  "updateFailedHelp": "中途失败、录音设备不见了：再点升级也连不上，请连接电脑按官网教程通过 USB 恢复",
   "startUpdate": "开始升级",
   "forceLowBatteryAction": "忽略低电继续",
   "forceLowBatteryTitle": "忽略低电限制继续升级？",
@@ -283,7 +283,7 @@
       "model": {}
     }
   },
-  "lrP1UsbOnly": "LR-P1 只能插 USB 升级：lr.sh flash promicro（蓝牙升级中途一断，只能插 USB 救回）",
+  "lrP1UsbOnly": "LR-P1 只能通过 USB 升级，请连接电脑按官网教程操作（蓝牙升级中途断开，也用这个办法恢复）",
   "updateToLatest": "升级到最新版本",
   "alreadyLatest": "已是最新版本",
   "changelog": "更新日志",
@@ -393,11 +393,11 @@
       "name": {}
     }
   },
-  "pairConfirmV2": "请核对设备名。绑定后这台录音设备将归属当前账号，其他账号无法连接。若以后换绑到新账号，会先请你确认，再清除设备内的旧录音。",
+  "pairConfirmV2": "请核对设备名。这台录音设备将绑定到当前账号，其他账号无法连接。若以后换绑到新账号，会先请你确认，再清除设备内的旧录音。",
   "pairConfirm": "请核对设备名。将通过普通蓝牙配对并连接使用，无需额外账号验证。",
   "beanConfirm": "请核对录音豆名称。本机将直接通过蓝牙连接录音，不会更改原厂绑定。",
   "sameName": "发现同名设备，请分开后重扫",
-  "ownershipDenied": "无法连接这台录音设备。请确认它已绑定当前账号，或先在原账号解除绑定后重试。",
+  "ownershipDenied": "无法连接这台录音设备。请确认它已绑定当前账号，或长按录音豆按键 10 秒后重试。",
   "clearPending": "设备尚未确认清除配对，请靠近设备后重试",
   "clearConfirmed": "已清除设备上的配对",
   "managedClear": "已清除设备上的配对",
@@ -475,7 +475,7 @@
   "demoUrl": "https://alldayrec.suyiiyii.top/demo/",
   "setupGuideUrl": "https://alldayrec.suyiiyii.top/tutorial/first-run.html",
   "deviceName": "设备名",
-  "deviceNameHelp": "取自系统设置里的手机名称；BLE 录音硬件的音频按硬件名上传",
+  "deviceNameHelp": "取自系统设置里的手机名称；连接录音设备时，将使用录音设备名称",
   "recordingSection": "录音",
   "lockScreenTalk": "通知与锁屏显示",
   "lockScreenTalkHelp": "正在进行的对话和实时 AI 总结默认静默显示在通知和锁屏上。如需在锁屏隐藏内容，请在系统通知隐私设置中开启隐藏敏感内容",
@@ -499,8 +499,8 @@
   "copiesRemove": "移除副本",
   "copiesLow": "手机剩余空间不足 1 GB。请尽快腾出空间，以免录音中断。",
   "copiesFull": "录音写入失败。请腾出空间后重新开始录音。待上传录音已保留。",
-  "dfuUsbRequired": "当前引导程序版本需通过 USB 更新",
-  "dfuBootUnknown": "无法读取引导程序版本。0.6.0 的蓝牙更新可能卡在 0%，只能用 USB 恢复。建议取消并通过 USB 更新。",
+  "dfuUsbRequired": "当前设备版本需用电脑连接 USB 更新",
+  "dfuBootUnknown": "无法读取设备版本，蓝牙更新可能卡住，建议取消并通过电脑 USB 更新",
   "localNetworkDenied": "请在系统设置中允许附近设备权限，以连接局域网服务器。",
   "keepRecordings": "在手机上保留录音副本",
   "keepRecordingsIos": "上传后存到「文件」App › 我的 iPhone › AllDayRec › recordings › 日期",
@@ -510,7 +510,7 @@
       "dir": {}
     }
   },
-  "pieceLength": "切片长度（服务端下发）",
+  "pieceLength": "录音分段时长",
   "piecesIos": "前台 {foreground} 秒 · 后台 {background} 秒",
   "@piecesIos": {
     "placeholders": {
@@ -629,7 +629,7 @@
       "version": {}
     }
   },
-  "updateUnauthorized": "服务器不认这次登录（401）：重新扫码登录后再试",
+  "updateUnauthorized": "登录已失效，请重新扫码登录后再试",
   "updateNoApk": "服务器上还没有安卓安装包",
   "updateOffline": "连不上服务器，检查网络后再试（{error}）",
   "@updateOffline": {
@@ -715,7 +715,7 @@
       "name": {}
     }
   },
-  "linkMtu": "已连接，协商包长",
+  "linkMtu": "正在连接…",
   "linkPairing": "正在配对",
   "linkPairingDialog": "正在配对：在弹出的对话框里点「配对」",
   "linkEncrypting": "正在建立加密连接",
@@ -932,7 +932,7 @@
   },
   "dfuDone": "升级完成，录音设备已重启",
   "dfuAborted": "升级已取消",
-  "dfuFailed": "升级失败：{why}（录音设备还在就再试一次，不见了就插 USB 用 lr.sh flash 刷）",
+  "dfuFailed": "升级失败：{why}（录音设备还在就再试一次，不见了就请连接电脑按官网教程通过 USB 恢复）",
   "@dfuFailed": {
     "placeholders": {
       "why": {}
@@ -997,7 +997,7 @@
     }
   },
   "errSha256": "固件下载不完整，再试一次",
-  "errTransportMismatch": "固件通道与录音设备不匹配，无法刷入，请刷新固件列表后重试",
+  "errTransportMismatch": "当前固件包不适用于这台设备，请刷新后重试",
   "errZip": "固件包打不开：{detail}",
   "@errZip": {
     "placeholders": {
@@ -1051,7 +1051,7 @@
   "@audioDownloadingOnly": {"placeholders": {"mb": {}}},
   "audioTooLong": "对话太长，超过 3 小时的不能导出音频",
   "audioFailed": "没能导出音频，稍后再试",
-  "findRecorders": "查找周边LR录音豆",
+  "findRecorders": "查找附近其他设备",
   "findRecordersSub": "列出附近设备，点响定位并设置别名",
   "findRecordersHelp": "列出附近扫描到的LR录音豆。当前已连接或未绑定的设备可点「响一下」蜂鸣并红绿爆闪；已被他人绑定的设备不能从外部点响。支持设置别名方便区分。",
   "findBoundOther": "已被其他设备绑定，无法点响",
@@ -1063,19 +1063,19 @@
   "findConnecting": "触发中…",
   "findCurrentBound": "当前绑定",
   "findConnectedHere": "当前已连接",
-  "findRecorderAction": "寻找LR录音豆",
+  "findRecorderAction": "让设备响一下",
   "findRecorderSub": "蜂鸣并红绿爆闪，按豆子按键也可立即静音",
   "aliasEdit": "设置别名",
   "aliasHint": "例如：04号-黑色自用（留空则清除）",
   "aliasClear": "清除",
   "aliasSaved": "已更新别名",
-  "errFindUnsupported": "这台设备的固件暂不支持寻找功能，请先升级固件",
+  "errFindUnsupported": "这台设备的固件暂不支持响铃，请先升级固件",
   "errFindNotFound": "附近未找到该设备，请靠近后重试",
   "errFindConnectFailed": "无法连接该设备，可能已连着其他手机或距离较远",
   "errFindTimeout": "连接超时，请靠近设备后重试",
   "errFindWriteFailed": "发送指令失败，请重试",
   "errFindBluetoothOff": "请先打开手机蓝牙",
-  "beanBleSlowTitle": "蓝牙受限，约 0.67×",
+  "beanBleSlowTitle": "当前蓝牙传输较慢",
   "beanBleSlowBody": "常见于 Apple Watch 或无线 CarPlay 同时连接。可尝试将 Apple Watch 开飞行模式 10 秒后关闭，或改用有线 CarPlay。",
   "beanBleSlowRecordingTip": "停录后可用 Wi‑Fi 快传补齐积压。",
   "beanBleSlowWifiCta": "Wi‑Fi 快传",
@@ -1104,9 +1104,9 @@
   "audioRetentionSaved": "已更新原音留存策略",
   "audioRetentionFailed": "更新原音留存策略失败，请稍后重试",
   "clearVoiceprintsTitle": "清除声纹库",
-  "clearVoiceprintsSub": "删除所有已学习的声纹特征与声音切片；人物档案、联系人与文字转写会完整保留。",
+  "clearVoiceprintsSub": "删除所有已学习的说话人声音特征；人物档案、联系人与文字转写会完整保留。",
   "clearVoiceprintsConfirmTitle": "清除全部声纹？",
-  "clearVoiceprintsConfirmBody": "将立即永久删除当前账号下所有声纹向量与声音切片，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。",
+  "clearVoiceprintsConfirmBody": "将立即永久删除当前账号下所有已学习的说话人声音特征，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。",
   "clearVoiceprintsAction": "确认清除",
   "clearVoiceprintsDone": "声纹库已清空",
   "clearVoiceprintsFailed": "清除声纹失败，请稍后重试",
@@ -1160,7 +1160,7 @@
   "connectAi": "接入 AI",
   "connectAiSub": "ChatGPT、Claude Code 等",
   "phoneRecording": "手机录音参数",
-  "phoneRecordingSub": "设备名、切片长度",
+  "phoneRecordingSub": "设备名、录音分段时长",
   "otherDevices": "其他设备与日志",
   "otherDevicesSub": "以前用过的设备、电量和日志",
   "termsOfService": "服务条款",
@@ -1195,7 +1195,7 @@
   "cardForeignHelp": "卡上有分区或文件系统，录音设备却用不了（比如在 Mac 上抹成了 GUID 分区表，或者文件系统坏了），卡上可能还有内容。请把卡接到电脑上，先备份，再格式化成 FAT32 或 exFAT（用 MBR 分区方案，或者不分区）；在那之前只能实时上传",
   "syncHelp": "录音设备连上手机后，在后台自动取回它离线录下的音频，不耽误实时上传。补完前，服务端定稿先停在积压处，初稿和实时分析照常。",
   "beanSyncMore": "取回录音豆录下而这台手机还没有的部分：正在录的文件边录边补，已经录完的文件在豆子停录后补传。",
-  "manageHelp": "「寻找LR录音豆」让它蜂鸣并红绿闪灯，按一下它的按键就静音。别名只存在这台手机上。",
+  "manageHelp": "「让设备响一下」会让它蜂鸣并红绿闪灯，按一下它的按键就静音。别名只存在这台手机上。",
   "beanWifiHelp": "录音豆没在录音时可用：让它开热点，手机连上去快速取回还没有的录音，取完回到蓝牙。手机会问要不要加入它的网络；期间留在这个页面",
   "diagnostics": "设备诊断",
   "diagnosticsSub": "实时监听，排查底噪和断流",

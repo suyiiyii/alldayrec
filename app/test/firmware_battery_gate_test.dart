@@ -473,12 +473,12 @@ void main() {
       final zh = await ctxFor(tester, const Locale('zh'));
       expect(
         platformText(zh, PlatformException(code: 'transportMismatch')),
-        contains('固件通道与录音设备不匹配'),
+        contains('当前固件包不适用于这台设备'),
       );
       final en = await ctxFor(tester, const Locale('en'));
       expect(
         platformText(en, PlatformException(code: 'transportMismatch')),
-        contains('update transport'),
+        contains('does not match this recorder'),
       );
     });
 
@@ -563,7 +563,7 @@ void main() {
         await tester.tap(find.text('升级到最新版本'));
         await tester.pumpAndSettle();
         // Adafruit unknownBoot warning must be skipped for mcumgr_smp
-        expect(find.textContaining('无法读取引导程序版本'), findsNothing);
+        expect(find.textContaining('无法读取设备版本'), findsNothing);
         await tester.tap(find.text('开始升级'));
         await tester.pumpAndSettle();
       }, () => client);

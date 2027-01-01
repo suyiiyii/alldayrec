@@ -123,11 +123,11 @@ enum Ble {
     let text: String, fields: [String: Any]
     switch error as? TenantAuthError {
     case .rejected(let status, let failed)?:
-      text = status == 8 ? "这个录音设备属于另一个账号，没有连接" : "录音设备拒绝了归属验证（状态 \(status)，步骤 \(failed)）"
+      text = status == 8 ? "这个录音设备属于另一个账号，没有连接" : "录音设备拒绝了账号验证（状态 \(status)，步骤 \(failed)）"
       fields = ["status": status, "failedType": failed]
-    case .noCertificate?: (text, fields) = ("手机上没有当前账号的设备证书，也没能从服务器取到：联网后再连一次", ["reason": "no_certificate"])
+    case .noCertificate?: (text, fields) = ("账号授权已过期，请联网并重新登录后再试", ["reason": "no_certificate"])
     case .notConfirmed?: (text, fields) = ("录音设备等待重新绑定，没有得到确认", ["reason": "not_confirmed"])
-    case nil: (text, fields) = ("归属验证没有完成", ["reason": "incomplete"])
+    case nil: (text, fields) = ("账号验证没有完成", ["reason": "incomplete"])
     }
     DeviceLog.app(tag(name), "tenant_auth", text, level: "warn", fields: fields)
   }
@@ -1244,7 +1244,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         try requireOwnership(a?.properties.contains([.indicate, .write]) == true && b?.properties.contains(.write) == true)
         try subscribe(p, Ble.auth)
         pairingFailed = true  // set first: a refusal ends with the recorder dropping the link (gone())
-        try step(adding ? "pairingDialog" : "encrypting", "验证归属并建立加密连接") {
+        try step(adding ? "pairingDialog" : "encrypting", "验证账号并建立加密连接") {
           let result = try prove(p, access), outcome = Int(result[1])
           try access.commit(result)
           let what = ["录音设备认出了这个账号", "录音设备已归这个账号", "录音设备重新配对，原有录音都在", "录音设备换到这个账号，旧录音已清除"]

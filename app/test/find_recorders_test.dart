@@ -99,6 +99,10 @@ void main() {
     expect(find.text('LR-R2C-0D04'), findsOneWidget);
     expect(find.text('D3200-0C03'), findsNothing);
 
+    // Distance in words, without the raw signal value.
+    expect(find.textContaining('就在旁边'), findsOneWidget);
+    expect(find.textContaining('dBm'), findsNothing);
+
     // Bound-to-other device (LR-R2C-0D04) explains why it cannot be rung and disables its Ring button.
     expect(find.textContaining('已被其他设备绑定，无法点响'), findsOneWidget);
     final ringButtons = tester.widgetList<FilledButton>(find.byType(FilledButton)).toList();
@@ -142,7 +146,7 @@ void main() {
     await tester.tap(find.text('响一下').first);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.textContaining('固件暂不支持寻找功能'), findsOneWidget);
+    expect(find.textContaining('固件暂不支持响铃'), findsOneWidget);
   });
 
   testWidgets('FindRecordersPage blocks disconnected bound LR with clear status text', (tester) async {

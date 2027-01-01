@@ -71,7 +71,7 @@ void main() {
       supportedLocales: AppLocalizations.supportedLocales,
       home: Scaffold(body: BeanSlowBanner(status: _beanStatus(recording: true), onWifi: () {})),
     ));
-    expect(find.text('蓝牙受限，约 0.67×'), findsOneWidget);
+    expect(find.text('当前蓝牙传输较慢'), findsOneWidget);
     expect(find.textContaining('Apple Watch'), findsOneWidget);
     expect(find.textContaining('无线 CarPlay'), findsOneWidget);
     expect(find.textContaining('飞行模式 10 秒'), findsOneWidget);
@@ -82,7 +82,7 @@ void main() {
     // Dismissing hides the banner for this episode
     await tester.tap(find.text('知道了'));
     await tester.pump();
-    expect(find.text('蓝牙受限，约 0.67×'), findsNothing);
+    expect(find.text('当前蓝牙传输较慢'), findsNothing);
 
     // New episode in English while stopped with backlog shows one-tap Wi-Fi CTA
     var wifiTapped = 0;
@@ -99,7 +99,7 @@ void main() {
       supportedLocales: AppLocalizations.supportedLocales,
       home: Scaffold(body: BeanSlowBanner(status: stoppedEp2, onWifi: () => wifiTapped++)),
     ));
-    expect(find.text('Bluetooth limited (~0.67×)'), findsOneWidget);
+    expect(find.text('Bluetooth transfer is slow'), findsOneWidget);
     expect(find.textContaining('Apple Watch'), findsOneWidget);
     expect(find.textContaining('Airplane Mode for 10 s'), findsOneWidget);
     expect(find.text('Wi‑Fi fast transfer'), findsOneWidget);
@@ -107,7 +107,7 @@ void main() {
     await tester.tap(find.text('Wi‑Fi fast transfer'));
     await tester.pump();
     expect(wifiTapped, 1);
-    expect(find.text('Bluetooth limited (~0.67×)'), findsNothing);
+    expect(find.text('Bluetooth transfer is slow'), findsNothing);
   });
 
   testWidgets('RecorderPage triggers beanWifi from slow banner CTA and suppresses repeat notice in same episode', (tester) async {
@@ -136,20 +136,20 @@ void main() {
     ));
     await tester.pumpAndSettle();
 
-    await tester.scrollUntilVisible(find.text('查找周边LR录音豆'), 200);  // only here since it left 我的
-    await tester.scrollUntilVisible(find.text('蓝牙受限，约 0.67×'), -200);
-    expect(find.text('蓝牙受限，约 0.67×'), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('查找附近其他设备'), 200);  // only here since it left 我的
+    await tester.scrollUntilVisible(find.text('当前蓝牙传输较慢'), -200);
+    expect(find.text('当前蓝牙传输较慢'), findsOneWidget);
     final cta = find.descendant(of: find.byType(BeanSlowBanner), matching: find.text('Wi‑Fi 快传'));
     expect(cta, findsOneWidget);
 
     await tester.tap(cta);
     await tester.pumpAndSettle();
     expect(calls, contains('beanWifi'));
-    expect(find.text('蓝牙受限，约 0.67×'), findsNothing);
+    expect(find.text('当前蓝牙传输较慢'), findsNothing);
 
     // Polling status again with the exact same episode does not re-show the banner
     await tester.pump(const Duration(seconds: 2));
-    expect(find.text('蓝牙受限，约 0.67×'), findsNothing);
+    expect(find.text('当前蓝牙传输较慢'), findsNothing);
   });
 
   testWidgets('BeanSlowBanner fits 390 px width without overflow and shares dismissal across pages', (tester) async {
@@ -180,12 +180,12 @@ void main() {
     ));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('蓝牙受限，约 0.67×'), findsNWidgets(2));
+    expect(find.text('当前蓝牙传输较慢'), findsNWidgets(2));
 
     // Dismissing one banner immediately dismisses all views for the same episode
     await tester.tap(find.text('知道了').first);
     await tester.pumpAndSettle();
-    expect(find.text('蓝牙受限，约 0.67×'), findsNothing);
+    expect(find.text('当前蓝牙传输较慢'), findsNothing);
   });
 
   test('BeanSlowReconnectCooldown merges native and local cooldown windows', () {
