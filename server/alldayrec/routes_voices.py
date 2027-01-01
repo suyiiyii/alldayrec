@@ -239,6 +239,8 @@ def log_check(st, c, answer):
     st["log"] = (st.get("log") or [])[-199:] + [{
         "at": dt.datetime.now().isoformat(timespec="seconds"), "kind": c["kind"],
         "score": c["score"], "shown_at": c.get("shown_at"), "answer": answer}]
+    if answer == "not_a_person":
+        st["log"][-1].update(ignored=st["undo"]["ignored"], start=c["clip"]["start"])
 
 
 def expire_check(st, today):
@@ -283,18 +285,28 @@ async def check_round():
 
     questions = []
     for c in await anyio.to_thread.run_sync(voices, limiter=threads.DB):
-        if c["conv"] in asked or (c["kind"] == "a" and any(q["kind"] == "a" for q in questions)):
+        candidate = f"{c['conv']}|{c['label']}"
+        if c["conv"] in asked or candidate in asked or (c["kind"] == "a" and any(q["kind"] == "a" for q in questions)):
             continue
-        if sample := await check_clip(c):
+        try:
+            sample = await check_clip(c)
+        except (audio_window.Unavailable, compute.InferDegraded):
+            continue  # temporary decoder, storage or inference failure
+        if not sample:
+            asked[candidate] = now.isoformat()
+        else:
             asked[c["conv"]] = now.isoformat()
             questions.append({**c, **sample, "id": secrets.token_hex(8), "at": local_now.isoformat()})
             if len(questions) == selfvoice.CHECK_LIMIT:
                 break
-    if not questions:
+    if not questions and asked == st.get("asked", {}):
         return
     with db.tx() as t:
         if (generation != voiceprints.clear_generation(t) or not voiceprints.policy_allows_others()
                 or (db.kv("voicecheck", t) or {}) != st or account_time.clock(t).now().date() != local_now.date()):
+            return
+        if not questions:
+            db.put_kv("voicecheck", {**st, "asked": asked}, t)
             return
         st.update(card={**questions[0], "rest": questions[1:]}, asked=asked, day=today, answered=False)
         db.put_kv("voicecheck", st, t)
@@ -322,14 +334,11 @@ async def check_clip(c: dict) -> dict | None:
         placed = {}
         try:
             x = await audio_window.cut(r["start"], r["end"], "pcm", r["source"], placed)
-        except audio_window.Unavailable:
+        except audio_window.NoRecording:
             continue
         if not placed.get("complete") or not voiceprints.policy_allows_others() or not voiceprints.may_extract_at(r["start"]):
             continue
-        try:
-            e = selfvoice.unit(await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER))
-        except compute.InferDegraded:
-            return None
+        e = selfvoice.unit(await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER))
         if (float(e @ selfvoice.unit(v[0])) >= bank.OWN_MIN
                 and not voiceprints.is_ignored_voice(c["conv"], c["label"], e)):
             return {"speech_s": v[1], "clip": {"start": r["start"], "end": r["end"], "device": r["source"], "text": r.get("text")},
@@ -419,14 +428,14 @@ def apply_check(t, st, c, answer, row):
             "question": {k: v for k, v in c.items() if k != "rest"},
             "skips": st.get("skips", 0), "answered": st.get("answered", False)}
     e = np.asarray(c["sample"], dtype=np.float32)
+    if c["kind"] == "c" and answer in ("no", "not_a_person"):
+        label, before = people.unnamed(cid, label)
+        undo["rename"] = people.keep_undo([before])
     if answer == "not_a_person":
         undo["ignored"] = voiceprints.record_ignored(t, embedding=e, source_conv_id=cid, label=label)
         if undo["ignored"] is None:
             raise HTTPException(403, "voiceprints blocked")
     elif answer == "no":
-        if c["kind"] == "c":
-            label, before = people.unnamed(cid, label)
-            undo["rename"] = people.keep_undo([before])
         pin = (f"{cid}|{label}", name)
         if t.execute("INSERT OR IGNORE INTO apart VALUES (?, ?)", pin).rowcount:
             undo["pin"] = pin

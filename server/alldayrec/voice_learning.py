@@ -156,6 +156,9 @@ def forget_me(key: str | None = None, voice: str | None = None):
         if not gone and orig == m:
             return
         bank = owner_bank()
+        # A legacy aggregate cannot be split. Remove it when any of its sources is withdrawn.
+        changed = gone | {k for k in orig if orig[k] != m[k]}
+        voiceprints.drop_migrated_owner(t, changed)
         kept = {k: vs for k, vs in m.items() if k not in gone}
         db.put_kv("me_centroids", kept, t)
         removed_convs.difference_update(x.split("|", 1)[0] for vs in kept.values() for x in vs)

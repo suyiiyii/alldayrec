@@ -725,11 +725,44 @@ def _reconcile_affected_speakers(
     return sync_names, owner_recomputed
 
 
+def migrated_owner_keys():
+    """The legacy import stored one normalized f16 row per file key without a source.
+    Pair these one to one by the exact migration bytes, never by speaker similarity.
+    """
+    from alldayrec.bank import saved_owner
+
+    ids = {}
+    for vid, blob in db.conn().execute(
+        "SELECT id, embedding_f16 FROM voiceprint_vault WHERE role='owner' "
+        "AND model_version=? AND source_conv_id IS NULL ORDER BY id DESC", (MODEL_VERSION,)
+    ):
+        ids.setdefault(blob, []).append(vid)
+    matches = {}
+    if ids:
+        for key, vector in saved_owner().items():
+            try:
+                same = ids.get(pack_f16(vector))
+            except ValueError:
+                continue
+            if same:
+                matches[same.pop()] = (key, vector)
+    return matches
+
+
+def drop_migrated_owner(t, keys):
+    if not keys:
+        return 0
+    ids = [(vid,) for vid, (key, _) in migrated_owner_keys().items() if key in keys]
+    return t.executemany("DELETE FROM voiceprint_vault WHERE id=?", ids).rowcount if ids else 0
+
+
 def owner_centroids(rows):
     """Project live source votes back onto the keys used by learn_me and undo."""
     sources = {r["source_conv_id"]: r["embedding"] for r in rows if r["embedding"] is not None}
     bank, mapping, covered = {}, {}, set()
-    for key, refs in (db.kv("me_centroids") or {}).items():
+    original = db.kv("me_centroids") or {}
+    migrated = migrated_owner_keys() if any(r["source_conv_id"] is None for r in rows) else {}
+    for key, refs in original.items():
         live = [ref for ref in refs if ref.split("|", 1)[0] in sources]
         if live:
             ids = [ref.split("|", 1)[0] for ref in live]
@@ -738,7 +771,12 @@ def owner_centroids(rows):
             bank[key] = _unit_f32(sum(sources[c] for c in ids))
     for row in rows:  # imports without an original key
         cid = row["source_conv_id"]
-        if cid not in covered and row["embedding"] is not None:
+        if row["id"] in migrated:
+            key, vector = migrated[row["id"]]
+            bank[key] = vector
+            if key in original:
+                mapping[key] = original[key]
+        elif cid not in covered and row["embedding"] is not None:
             key = f"vault-{row['id']}"
             bank[key] = row["embedding"]
             if cid:
@@ -796,7 +834,12 @@ def retract_conversation(conv_id: str) -> dict:
                 affected_owner = True
             elif role == "other" and name:
                 affected_other.add(name)
-        retracted_vault = t.execute(
+        # A migrated aggregate has no separable per-conversation vectors.
+        keys = {k for k, refs in (db.kv("me_centroids", t) or {}).items()
+                if any(ref.split("|", 1)[0] in ids for ref in refs)}
+        retracted_vault = drop_migrated_owner(t, keys)
+        affected_owner |= bool(retracted_vault)
+        retracted_vault += t.execute(
             f"DELETE FROM voiceprint_vault WHERE source_conv_id IN ({ph})",
             ids,
         ).rowcount
@@ -1088,6 +1131,27 @@ def clear_voiceprints(*, retry_only=False) -> dict:
 
 # ---------------------------------------------------------------------------
 
+def ignored_voices(rows, checks):
+    """Prefer the heard sentence. Older entries can show another line from that speaker.
+    Read current text only, never persist a separate transcript in the vault.
+    """
+    heard = {e["ignored"]: e["start"] for e in checks.get("log", []) if "ignored" in e}
+    for row in rows:
+        item = {"id": row["id"], "at": row["created_at"]}
+        cid = row["source_conv_id"]
+        if cid and (conv := db.conversation(cid)):
+            label = (row["name"] or "").partition("|")[2]
+            start = heard.get(row["id"])
+            line = db.conn().execute(
+                "SELECT substr(text,1,64) FROM sentences WHERE source IS ? AND speaker=? "
+                "AND start BETWEEN ? AND ? AND text!='' ORDER BY start LIMIT 1",
+                (conv.get("device"), label, start or conv["start"], start or conv["end"]),
+            ).fetchone()
+            if line:
+                item["excerpt"] = line[0]
+        yield item
+
+
 def voice_learning_state(
     headers: Mapping[str, str] | None = None,
     *,
@@ -1144,7 +1208,7 @@ def voice_learning_state(
         "contacts_count": contacts_count,
         "pending_clips_count": pending,
         "check_frequency": "paused" if skips >= 6 else "weekly" if skips >= 3 else "daily",
-        "ignored": [{"id": r["id"], "at": r["created_at"]} for r in ignored_rows],
+        "ignored": list(ignored_voices(ignored_rows, checks)),
         "policy_url": decision.policy_url,
     }
 

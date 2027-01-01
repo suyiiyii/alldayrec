@@ -56,6 +56,11 @@ def owner_bank(decision=None) -> dict[str, np.ndarray]:
         return {}
     if db.kv("voiceprints_owner_rebuild") or voiceprints.expired_sources("owner"):
         return voiceprints.owner_centroids(voiceprints.list_vault("owner"))[0]
+    return saved_owner()
+
+
+def saved_owner():
+    """Read the original keys for vault reconciliation, even during a pending rebuild."""
     with T().owner_lock:
         if owner_npz().is_symlink() or not owner_npz().exists():
             return {}

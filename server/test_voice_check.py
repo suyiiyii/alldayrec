@@ -363,7 +363,8 @@ def test_partial_missing_and_inconsistent_recordings(store, monkeypatch):
     async def missing(*args):
         raise audio_window.Unavailable()
     monkeypatch.setattr(audio_window, "cut", missing)
-    assert not anyio.run(routes_voices.check_clip, dict(conv=cid, label="P"))
+    with pytest.raises(audio_window.Unavailable):
+        anyio.run(routes_voices.check_clip, dict(conv=cid, label="P"))
 
 
 def test_undo_first_of_batch_then_delete_next_source(store):
@@ -431,3 +432,79 @@ def test_account_day_and_ignored_undo(store):
     assert voiceprints.is_ignored_voice(cid, "P", P)
     answer("undo", key)
     assert not voiceprints.is_ignored_voice(cid, "P", P) and card()["conv"] == cid
+
+
+@pytest.mark.parametrize("action", ["key", "voice", "delete"])
+def test_migrated_owner_survives_new_undo_then_retracts(tmp_path, action):
+    from alldayrec import voice_learning, voiceprints
+    db.open_db(tmp_path / "migration.db")
+    old = near(ME, 0.83).astype(np.float32)
+    bank.save_owner({"me-old": old, "manual": P})
+    original = {"me-old": ["old|我"]}
+    db.put_kv("me_centroids", original)
+    db._migrate_contacts_and_vault(True)
+    assert [v["source_conv_id"] for v in voiceprints.list_vault("owner")] == [None, None]
+    before = {"conv": "new"}
+    voice_learning.learn_me("我", [(E[2], 15)], [before])
+    voice_learning.forget_me(key=before["me"])
+    assert db.kv("me_centroids") == original
+    voiceprints._sync_owner_from_vault_or_clear()
+    assert db.kv("me_centroids") == original
+    assert set(bank.owner_bank()) == {"me-old", "manual"}
+    assert np.array_equal(bank.owner_bank()["me-old"], old)
+    if action == "delete":
+        voiceprints.retract_conversation("old")
+    elif action == "voice":
+        voice_learning.forget_me(voice="old|我")
+    else:
+        voice_learning.forget_me(key="me-old")
+    assert not db.kv("me_centroids")
+    assert set(bank.owner_bank()) == {"manual"}
+    row, = voiceprints.list_vault("owner")
+    assert np.array_equal(row["embedding"], P)
+
+
+def test_ignore_unnames_media_and_undo_restores_it(store):
+    from alldayrec import voiceprints
+    cid = conv(1, "P", P)
+    anyio.run(routes_voices.check_round)
+    assert card()["kind"] == "c"
+    db.conn().execute("UPDATE sentences SET text='another line' WHERE start != ?", (card()["clip"]["start"],))
+    key = answer("not_a_person")["undo"]
+    assert db.conversation(cid)["participants"] == ["S1"]
+    assert voiceprints.list_vault("ignored")[0]["name"] == f"{cid}|S1"
+    assert voiceprints.voice_learning_state()["ignored"][0]["excerpt"] == "一句说得够长的话"
+    answer("undo", key)
+    assert db.conversation(cid)["participants"] == ["P"]
+    assert not voiceprints.list_vault("ignored") and card()["kind"] == "c"
+
+
+@pytest.mark.parametrize("reason", ["incomplete", "mismatch", "missing", "temporary", "degraded"])
+def test_check_round_retries_only_transient_failures(store, monkeypatch, reason):
+    from alldayrec import compute
+    conv(1, "P", P)
+    calls = []
+    async def cut(*args):
+        calls.append(1)
+        if reason == "temporary":
+            raise audio_window.Unavailable()
+        if reason == "missing":
+            raise audio_window.NoRecording()
+        args[-1]["complete"] = reason != "incomplete"
+        return ME
+    def embed(x):
+        if reason == "degraded":
+            raise compute.InferDegraded("embed", "timeout")
+        return x
+    with monkeypatch.context() as m:
+        m.setattr(audio_window, "cut", cut)
+        m.setitem(core.state, "embed", embed)
+        anyio.run(routes_voices.check_round)
+        assert calls and not card()
+        calls.clear()
+        anyio.run(routes_voices.check_round)
+        retry = reason in ("temporary", "degraded")
+        assert bool(calls) == retry
+    conv(2, "P", P)
+    anyio.run(routes_voices.check_round)
+    assert card()["remaining"] == int(retry)
