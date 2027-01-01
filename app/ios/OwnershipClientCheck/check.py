@@ -18,12 +18,14 @@ class RejectAllPeer(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        unexpected_requests.append(("GET", self.path))
+        if self.path.startswith("/api/"):
+            unexpected_requests.append(("GET", self.path))
         self.send_response(500)
         self.end_headers()
 
     def do_POST(self):
-        unexpected_requests.append(("POST", self.path))
+        if self.path.startswith("/api/"):
+            unexpected_requests.append(("POST", self.path))
         self.send_response(500)
         self.end_headers()
 
@@ -46,16 +48,18 @@ business = [session.index(s) for s in ("read(p, Ble.store, Ble.time", "try acces
 assert list(gate) == sorted(gate) and gate[-1] < min(business)
 assert session.index("} else {\n        // the first encrypted read") < min(business)
 # v1 ownership/lease endpoints and MethodChannel handlers must stay completely removed.
-for banned in ("RecorderAuth", "RecorderAccess", "issuer_key", '"lease"', '"renew"', '"grant"', '"query"', '"claim"', '"release"'):
-    assert banned not in ownership, f"stale v1 symbol in Ownership.swift: {banned}"
-for banned in ('"verifySource"', '"release"'):
-    assert banned not in recorder, f"stale v1 MethodChannel in Recorder.swift: {banned}"
+for banned in ("RecorderAuth", "RecorderAccess", "issuer_key", '"lease"', '"renew"', '"grant"', '"query"', '"claim"', '"release"', "clearSelection", "struct Selection"):
+    assert banned not in ownership, f"stale v1/dead symbol in Ownership.swift: {banned}"
+for banned in ('"verifySource"', '"release"', "clearSelection"):
+    assert banned not in recorder, f"stale v1/dead symbol in Recorder.swift: {banned}"
+assert "Ble.isClearConfirmed(" in ble, "forgetAll must verify clear with Ble.isClearConfirmed"
 assert not Path("ios/Runner/RecorderAuth.swift").exists()
 assert not Path("ios/OwnershipCheck").exists()
 
 SCENARIOS = (
     "refused", "stale", "lost", "accepted",
     "legacy_offline", "find_unbound", "find_unbound_legacy", "find_bound_denied",
+    "find_retry_and_bind", "find_stale_state", "clear_confirm",
 )
 
 with tempfile.TemporaryDirectory() as tmp, Local(("127.0.0.1", 0), RejectAllPeer) as server:

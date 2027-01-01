@@ -38,6 +38,12 @@ enum Ble {
     UInt8(max(0, min(findUnboundMaxS, seconds)))
   }
 
+  /// After FORGET all, confirm the recorder advertises a known unbound state (BOUND bit cleared) within 30 s.
+  /// Unknown state (-1) is never treated as a confirmed clear.
+  static func isClearConfirmed(state: Int, elapsed: TimeInterval) -> Bool {
+    state >= 0 && (state & boundFlag) == 0 && elapsed <= 30
+  }
+
   /// A unit's full name (LR-P1-XXXX: board and address).
   static func isFull(_ n: String?) -> Bool { Store.fullName(n) }
 
@@ -156,35 +162,69 @@ final class Inbox<T> {
 /// The add-recorder page's list: the recorders around and the state each advertises; D3200 recorder beans too
 /// (BeanLink.swift), with the flags byte they advertise (a bean has no binding of ours to say: state 0).
 final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-  private struct Seen { let name: String, fullNameConfirmed: Bool, rssi: Int, state: Int, mv: Int, card: Int, busy: Bool, at: Date; var flags = -1 }
+  static let findStateMaxAge: TimeInterval = 10
+  static var opTimeout: TimeInterval = 8
+  static var teardownTimeout: TimeInterval = 2.5
+
+  private struct Seen {
+    let name: String, fullNameConfirmed: Bool, rssi: Int, state: Int, stateAt: Date?, mv: Int, card: Int, busy: Bool, at: Date
+    var flags = -1
+  }
+  private enum Phase { case connecting, writing, disconnecting, done }
   private final class Identify {
-    let id: UUID, p: CBPeripheral, sec: UInt8, target: String?, t0: Date, done: (String?) -> Void
-    var timer: DispatchWorkItem?, finished = false
-    init(id: UUID, p: CBPeripheral, sec: UInt8, target: String?, t0: Date, done: @escaping (String?) -> Void) {
-      self.id = id; self.p = p; self.sec = sec; self.target = target; self.t0 = t0; self.done = done
+    let token = UUID()
+    let id: UUID, p: CBPeripheral, sec: UInt8, explicitName: String?, target: String?, t0: Date
+    let lease: BleDeviceGate.Lease
+    let done: (String?) -> Void
+    var phase: Phase = .connecting
+    var pendingError: String?
+    var opTimer: DispatchWorkItem?
+    var disconnectTimer: DispatchWorkItem?
+    var cancelRequested = false
+    var cancelAfterConnect = false
+    init(id: UUID, p: CBPeripheral, sec: UInt8, explicitName: String?, target: String?, t0: Date,
+         lease: BleDeviceGate.Lease, done: @escaping (String?) -> Void) {
+      self.id = id; self.p = p; self.sec = sec; self.explicitName = explicitName; self.target = target
+      self.t0 = t0; self.lease = lease; self.done = done
     }
   }
+  private let clock: () -> Date
   private var seen: [UUID: Seen] = [:]  // on q
   private var peripherals: [UUID: CBPeripheral] = [:]  // on q
-  private var active: Identify?  // on q
+  private var sessions: [UUID: Identify] = [:]  // on q: at most one FIND session per peripheral UUID
+  private var lateCancels: Set<UUID> = []  // on q: deduplicate cancels for stale didConnect after teardown
   private let q = DispatchQueue(label: "nearby", autoreleaseFrequency: .workItem)
   private var central: CBCentralManager?
 
-  override init() {
+  init(clock: @escaping () -> Date = Date.init) {
+    self.clock = clock
     super.init()
     central = CBCentralManager(delegate: self, queue: q)
   }
 
   func centralManagerDidUpdateState(_ c: CBCentralManager) {
-    if c.state == .poweredOn { c.scanForPeripherals(withServices: [Ble.store, BeanLink.service], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]) }
+    switch c.state {
+    case .poweredOn:
+      c.scanForPeripherals(withServices: [Ble.store, BeanLink.service], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+    case .poweredOff, .resetting, .unauthorized:
+      for req in Array(sessions.values) {
+        let err = req.phase == .disconnecting ? req.pendingError : "bluetoothOff"
+        complete(req, error: err)
+      }
+      lateCancels.removeAll()
+    default:
+      break
+    }
   }
 
   func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData a: [String: Any], rssi: NSNumber) {
+    let now = clock()
     let old = seen[p.identifier]
     if (a[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID])?.contains(BeanLink.service) == true {
       guard let m = (a[CBAdvertisementDataManufacturerDataKey] as? Data).map({ [UInt8]($0) }), let name = Bean.name(m) else { return }
-      seen[p.identifier] = Seen(name: name, fullNameConfirmed: true, rssi: rssi.intValue == 127 ? old?.rssi ?? -100 : rssi.intValue, state: 0, mv: -1, card: -1,
-                                busy: a[CBAdvertisementDataIsConnectable] as? Bool == false, at: Date(), flags: Bean.flags(m))
+      seen[p.identifier] = Seen(name: name, fullNameConfirmed: true, rssi: rssi.intValue == 127 ? old?.rssi ?? -100 : rssi.intValue,
+                                state: 0, stateAt: nil, mv: -1, card: -1,
+                                busy: a[CBAdvertisementDataIsConnectable] as? Bool == false, at: now, flags: Bean.flags(m))
       return
     }
     // the full name once seen is kept: a recorder busy with another phone seldom gets its scan response across
@@ -197,95 +237,232 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     let busy = (a[CBAdvertisementDataIsConnectable] as? Bool).map { !$0 } ?? old?.busy ?? false
     let mv = Ble.extra(a, 1), card = Ble.extra(a, 2)
     peripherals[p.identifier] = p
-    seen[p.identifier] = Seen(name: name, fullNameConfirmed: confirmed != nil, rssi: rssi.intValue == 127 ? old?.rssi ?? -100 : rssi.intValue, state: st >= 0 ? st : old?.state ?? -1,
-                              mv: mv >= 0 ? mv * 20 : old?.mv ?? -1, card: card >= 0 ? card : old?.card ?? -1, busy: busy, at: Date())
+    // Keep stateAt tied strictly to the last valid non-negative state byte; frames without state never renew it.
+    let nextState = st >= 0 ? st : old?.state ?? -1
+    let nextStateAt = st >= 0 ? now : old?.stateAt
+    seen[p.identifier] = Seen(name: name, fullNameConfirmed: confirmed != nil,
+                              rssi: rssi.intValue == 127 ? old?.rssi ?? -100 : rssi.intValue,
+                              state: nextState, stateAt: nextStateAt,
+                              mv: mv >= 0 ? mv * 20 : old?.mv ?? -1, card: card >= 0 ? card : old?.card ?? -1,
+                              busy: busy, at: now)
   }
 
   func unique(_ name: String, _ addr: String, clear: Bool = false) throws -> RecorderScan {
     try RecorderScan.unique(list(), name, addr, rotation: clear)
   }
 
-  private func finish(_ err: String?) {
-    guard let req = active, !req.finished else { return }
-    req.finished = true
-    req.timer?.cancel()
-    req.timer = nil
-    active = nil
+  /// Validates the latest observed state byte and freshness (`stateAt` < 10 s) for `uuid` on `q`.
+  /// Returns nil if eligible for unpaired FIND, or the error code ("findNotFound" / "permission_denied").
+  private func validateUnpairedFind(_ uuid: UUID, explicitName: String?) -> String? {
+    let now = clock()
+    let trimmed = explicitName?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasExplicit = trimmed?.isEmpty == false
+    if let trimmed, hasExplicit, Bean.isBean(trimmed) { return "permission_denied" }
+    guard let entry = seen[uuid], now.timeIntervalSince(entry.at) < Self.findStateMaxAge else {
+      return "findNotFound"
+    }
+    if Bean.isBean(entry.name) || !entry.name.hasPrefix("LR-") { return "permission_denied" }
+    if hasExplicit && !trimmed!.hasPrefix("LR-") { return "permission_denied" }
+    if entry.state >= 0 && (entry.state & (Ble.boundFlag | Ble.claimedFlag)) != 0 {
+      return "permission_denied"
+    }
+    guard let stateAt = entry.stateAt, entry.state >= 0 else { return "permission_denied" }
+    if now.timeIntervalSince(stateAt) >= Self.findStateMaxAge { return "findNotFound" }
+    guard Ble.canUnpairedFind(name: entry.name, state: entry.state),
+          !hasExplicit || Ble.canUnpairedFind(name: trimmed, state: entry.state) else {
+      return "permission_denied"
+    }
+    return nil
+  }
+
+  /// Single-completion terminal step on `q`: cleans timers, detaches delegate, releases the per-UUID gate,
+  /// logs the outcome, and delivers `done` exactly once.
+  private func complete(_ req: Identify, error: String?) {
+    guard req.phase != .done else { return }
+    req.phase = .done
+    req.opTimer?.cancel(); req.opTimer = nil
+    req.disconnectTimer?.cancel(); req.disconnectTimer = nil
+    if sessions[req.id] === req { sessions[req.id] = nil }
     req.p.delegate = nil
-    central?.cancelPeripheralConnection(req.p)
+    lateCancels.remove(req.id)
+    req.lease.release()
     let ms = max(0, Int(-req.t0.timeIntervalSinceNow * 1000))
-    DispatchQueue.main.async { req.done(err) }
-    Ble.logFind(path: "nearby", target: req.target, seconds: Int(req.sec), ms: ms, error: err)
+    DispatchQueue.main.async { req.done(error) }
+    Ble.logFind(path: "nearby", target: req.target, seconds: Int(req.sec), ms: ms, error: error)
+  }
+
+  /// Enters explicit `.disconnecting` state, requests peripheral cancellation at most once, and waits for
+  /// `didDisconnectPeripheral` (or the safety teardown timeout) before completing and releasing the per-UUID gate.
+  private func beginTeardown(_ req: Identify, error: String?, alreadyDisconnected: Bool = false) {
+    guard req.phase != .done else { return }
+    if req.phase == .disconnecting {
+      if alreadyDisconnected { complete(req, error: req.pendingError) }
+      return
+    }
+    req.phase = .disconnecting
+    req.pendingError = error
+    req.opTimer?.cancel(); req.opTimer = nil
+    guard !alreadyDisconnected, req.p.state != .disconnected, let c = central, c.state == .poweredOn else {
+      complete(req, error: error)
+      return
+    }
+    if !req.cancelRequested {
+      req.cancelRequested = true
+      c.cancelPeripheralConnection(req.p)
+    }
+    let t = DispatchWorkItem { [weak self, weak req] in
+      guard let self, let req else { return }
+      self.complete(req, error: req.pendingError)
+    }
+    req.disconnectTimer = t
+    q.asyncAfter(deadline: .now() + Self.teardownTimeout, execute: t)
+  }
+
+  private func cancelFind(_ id: UUID, token: UUID) {
+    q.async { [self] in
+      guard let req = sessions[id], req.token == token else { return }
+      if req.phase == .connecting || req.phase == .writing {
+        beginTeardown(req, error: "cancelled")
+      }
+    }
   }
 
   /// Brief unencrypted GATT write to LR_FIND (7c3e0005) on an unbound nearby LR recorder, then disconnect cleanly.
-  /// Never triggers system pairing, never calls ownership auth or the server, and refuses bound/claimed or non-LR devices.
+  /// Serialized per peripheral UUID via `BleDeviceGate`; waits for real disconnect before releasing the device.
   func identify(_ address: String, seconds: Int, name: String? = nil, done: @escaping (String?) -> Void) {
-    q.async { [self] in
-      let t0 = Date()
-      let sec = Ble.clampUnpairedFindSeconds(seconds)
+    let t0 = Date()
+    let sec = Ble.clampUnpairedFindSeconds(seconds)
+    let explicitName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasExplicit = explicitName?.isEmpty == false
+    let fail = { (code: String, target: String?) in
+      let ms = max(0, Int(-t0.timeIntervalSinceNow * 1000))
+      DispatchQueue.main.async { done(code) }
+      Ble.logFind(path: "nearby", target: target, seconds: Int(sec), ms: ms, error: code)
+    }
+    // Fast-path validation on q before taking the per-UUID gate (never block q waiting on the gate).
+    let preflight: (uuid: UUID?, target: String?, error: String?) = q.sync {
       let uuid = UUID(uuidString: address)
-      let entry = uuid.flatMap { seen[$0] }.flatMap { -$0.at.timeIntervalSinceNow < 10 ? $0 : nil }
-      let explicitName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
-      let hasExplicitName = explicitName?.isEmpty == false
-      let target = (hasExplicitName ? explicitName : nil) ?? entry?.name
-      let fail = { (code: String) in
-        let ms = max(0, Int(-t0.timeIntervalSinceNow * 1000))
-        DispatchQueue.main.async { done(code) }
-        Ble.logFind(path: "nearby", target: target, seconds: Int(sec), ms: ms, error: code)
+      let target = (hasExplicit ? explicitName : nil) ?? uuid.flatMap { seen[$0]?.name }
+      guard let c = central, c.state == .poweredOn else { return (nil, target, "bluetoothOff") }
+      if let explicitName, hasExplicit, Bean.isBean(explicitName) { return (nil, target, "permission_denied") }
+      guard let uuid else { return (nil, target, "findNotFound") }
+      if let err = validateUnpairedFind(uuid, explicitName: explicitName) { return (nil, target, err) }
+      guard peripherals[uuid] != nil || !c.retrievePeripherals(withIdentifiers: [uuid]).isEmpty else {
+        return (nil, target, "findNotFound")
       }
-      guard let c = central, c.state == .poweredOn else { return fail("bluetoothOff") }
-      if let explicitName, hasExplicitName, Bean.isBean(explicitName) { return fail("permission_denied") }
-      guard let uuid, let entry else { return fail("findNotFound") }
-      guard Ble.canUnpairedFind(name: entry.name, state: entry.state),
-            !hasExplicitName || Ble.canUnpairedFind(name: explicitName, state: entry.state) else {
-        return fail("permission_denied")
+      return (uuid, target, nil)
+    }
+    if let err = preflight.error { return fail(err, preflight.target) }
+    guard let uuid = preflight.uuid else { return fail("findNotFound", preflight.target) }
+
+    Thread.detachNewThread { [weak self] in
+      guard let owner = self else { return fail("cancelled", preflight.target) }
+      // Serialize per UUID; cancel any prior FIND on the same UUID and wait until it truly disconnects.
+      // Never proceed concurrently on timeout.
+      guard let lease = BleDeviceGate.acquire(uuid, kind: .find, cancelFind: true) else {
+        return fail("findTimeout", preflight.target)
       }
-      guard let p = peripherals[uuid] ?? c.retrievePeripherals(withIdentifiers: [uuid]).first else { return fail("findNotFound") }
-      finish("cancelled")
-      let req = Identify(id: uuid, p: p, sec: sec, target: target ?? p.name, t0: t0, done: done)
-      let t = DispatchWorkItem { [weak self] in self?.finish("findTimeout") }
-      req.timer = t
-      active = req
-      p.delegate = self
-      q.asyncAfter(deadline: .now() + 8, execute: t)
-      c.connect(p, options: nil)
+      owner.q.async { [weak owner] in
+        guard let owner else { lease.release(); return fail("cancelled", preflight.target) }
+        let target = (hasExplicit ? explicitName : nil) ?? owner.seen[uuid]?.name
+        guard let c = owner.central, c.state == .poweredOn else { lease.release(); return fail("bluetoothOff", target) }
+        if let err = owner.validateUnpairedFind(uuid, explicitName: explicitName) {
+          lease.release()
+          return fail(err, target)
+        }
+        guard let p = owner.peripherals[uuid] ?? c.retrievePeripherals(withIdentifiers: [uuid]).first else {
+          lease.release()
+          return fail("findNotFound", target)
+        }
+        let req = Identify(id: uuid, p: p, sec: sec, explicitName: explicitName, target: target ?? p.name,
+                           t0: t0, lease: lease, done: done)
+        owner.sessions[uuid] = req
+        owner.lateCancels.remove(uuid)
+        let opTimer = DispatchWorkItem { [weak owner, weak req] in
+          guard let owner, let req else { return }
+          owner.beginTeardown(req, error: "findTimeout")
+        }
+        req.opTimer = opTimer
+        p.delegate = owner
+        owner.q.asyncAfter(deadline: .now() + Self.opTimeout, execute: opTimer)
+        if lease.setCancelFind({ [weak owner] in owner?.cancelFind(uuid, token: req.token) }) {
+          owner.complete(req, error: "cancelled")
+        } else {
+          c.connect(p, options: nil)
+        }
+      }
     }
   }
 
   func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
-    guard active?.id == p.identifier else { c.cancelPeripheralConnection(p); return }
-    p.discoverServices([Ble.store])
+    guard let req = sessions[p.identifier] else {
+      if p.state != .disconnected && lateCancels.insert(p.identifier).inserted {
+        c.cancelPeripheralConnection(p)
+      }
+      return
+    }
+    switch req.phase {
+    case .connecting:
+      req.phase = .writing
+      p.discoverServices([Ble.store])
+    case .disconnecting:
+      if !req.cancelAfterConnect {
+        req.cancelAfterConnect = true
+        c.cancelPeripheralConnection(p)
+      }
+    case .writing, .done:
+      break
+    }
   }
 
   func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-    if active?.id == p.identifier { finish("findConnectFailed") }
+    guard let req = sessions[p.identifier] else { lateCancels.remove(p.identifier); return }
+    beginTeardown(req, error: req.phase == .disconnecting ? req.pendingError : "findConnectFailed", alreadyDisconnected: true)
   }
 
   func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-    if active?.id == p.identifier { finish("findConnectFailed") }
+    guard let req = sessions[p.identifier] else { lateCancels.remove(p.identifier); return }
+    beginTeardown(req, error: req.phase == .disconnecting ? req.pendingError : "findConnectFailed", alreadyDisconnected: true)
   }
 
   func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
-    guard active?.id == p.identifier else { return }
-    guard error == nil, let s = p.services?.first(where: { $0.uuid == Ble.store }) else { finish("findUnsupported"); return }
+    guard let req = sessions[p.identifier], req.phase == .writing else { return }
+    guard error == nil, let s = p.services?.first(where: { $0.uuid == Ble.store }) else {
+      beginTeardown(req, error: "findUnsupported")
+      return
+    }
     p.discoverCharacteristics([Ble.find], for: s)
   }
 
   func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-    guard let req = active, req.id == p.identifier else { return }
-    guard error == nil, let ch = service.characteristics?.first(where: { $0.uuid == Ble.find }) else { finish("findUnsupported"); return }
+    guard let req = sessions[p.identifier], req.phase == .writing else { return }
+    guard error == nil, let ch = service.characteristics?.first(where: { $0.uuid == Ble.find }) else {
+      beginTeardown(req, error: "findUnsupported")
+      return
+    }
+    // Re-verify latest state byte & freshness right before writing FIND (prevents stale or newly-bound writes).
+    if let err = validateUnpairedFind(req.id, explicitName: req.explicitName) {
+      beginTeardown(req, error: err)
+      return
+    }
     p.writeValue(Data([req.sec]), for: ch, type: .withResponse)
   }
 
   func peripheral(_ p: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-    guard active?.id == p.identifier else { return }
-    finish(error == nil ? nil : "findWriteFailed")
+    guard let req = sessions[p.identifier], req.phase == .writing else { return }
+    beginTeardown(req, error: error == nil ? nil : "findWriteFailed")
   }
 
   func stop() {
     q.sync {
-      finish("cancelled")
+      for req in Array(sessions.values) {
+        if !req.cancelRequested && req.p.state != .disconnected {
+          req.cancelRequested = true
+          central?.cancelPeripheralConnection(req.p)
+        }
+        complete(req, error: req.phase == .disconnecting ? req.pendingError : "cancelled")
+      }
+      lateCancels.removeAll()
       if central?.state == .poweredOn { central?.stopScan() }
       central = nil
       peripherals.removeAll()
@@ -296,7 +473,8 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// full name is known (its scan response; pieces go up under it): within a second for one not busy with a phone.
   func list() -> [[String: Any]] {
     q.sync {
-      seen.filter { -$0.value.at.timeIntervalSinceNow < 5 }
+      let now = clock()
+      return seen.filter { now.timeIntervalSince($0.value.at) < 5 }
         .sorted { $0.value.rssi > $1.value.rssi }
         .map { ["name": $0.value.name, "fullNameConfirmed": $0.value.fullNameConfirmed, "address": $0.key.uuidString, "rssi": $0.value.rssi, "state": $0.value.state, "mv": $0.value.mv,
                 "card": $0.value.card, "busy": $0.value.busy, "flags": $0.value.flags] }
@@ -352,6 +530,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private var repairExpireWork: DispatchWorkItem?  // on q
 
   @Shared private var permit: Ownership? = nil
+  @Shared private var linkGate: BleDeviceGate.Lease? = nil
   @Shared private(set) var clearing = false
   private var restored: [CBPeripheral] = []
   private var checking = false
@@ -366,7 +545,15 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   func trial(_ access: Ownership) throws {
     let result = Inbox<Bool>()
     trial = result; permit = access
-    defer { stop() }
+    defer {
+      let waitDisconnect: Bool = q.sync {
+        guard central?.state == .poweredOn, let p = peripheral, p.state != .disconnected else { return false }
+        central?.cancelPeripheralConnection(p)
+        return true
+      }
+      if waitDisconnect { _ = disconnected.poll(Nearby.teardownTimeout) }
+      stop()
+    }
     q.sync { central = CBCentralManager(delegate: self, queue: q) }
     try requireOwnership(result.poll(240) == true)  // a v2 recorder of another account may erase first
   }
@@ -430,6 +617,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       peripheral = nil
       central?.delegate = nil
       central = nil
+      linkGate?.release(); linkGate = nil
     }
     if trial == nil { permit?.close() }
   }
@@ -618,6 +806,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       conn = nil
       abort()
       peripheral = nil
+      linkGate?.release(); linkGate = nil
       state = ["code": "bluetoothOff"]
     case .unauthorized:
       clearRepairProbe(connected: false)
@@ -724,10 +913,20 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         matched = true
         let a = try Ownership(prefs, name, p.identifier.uuidString, flags, explicit: repair)
         try a.open()
+        guard let gate = BleDeviceGate.acquire(p.identifier, kind: .link, cancelFind: true) else {
+          a.close()
+          throw OwnershipError.denied
+        }
         q.async { [self] in
           checking = false
           guard on, a.valid, prefs.string(forKey: "bleName") == name, !prefs.bool(forKey: "bleKicked"),
-                repair ? repairForeground : prefs.string(forKey: "bleId") == a.address else { a.close(); return }
+                repair ? repairForeground : prefs.string(forKey: "bleId") == a.address else {
+            gate.release()
+            a.close()
+            return
+          }
+          linkGate?.release()
+          linkGate = gate
           permit = a
           connect(p, auto: false)
         }
@@ -753,8 +952,11 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   }
 
   private func connect(_ p: CBPeripheral, auto: Bool) {
-    guard on, let c = central, c.state == .poweredOn else { return }
-    guard let access = permit, access.valid && access.address == p.identifier.uuidString else { return }
+    guard on, let c = central, c.state == .poweredOn,
+          let access = permit, access.valid && access.address == p.identifier.uuidString else {
+      linkGate?.release(); linkGate = nil
+      return
+    }
     disconnected = Inbox<Bool>()
     let away: [String: Any] = ["code": "away", "lastSeen": lastSeen ?? NSNull()]
     state = staleNote ?? (auto ? away : ["code": "connecting"])
@@ -794,6 +996,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     guard p === peripheral else { return }  // an old link, already given up
     disconnected.put(true)
     if clearing {
+      linkGate?.release(); linkGate = nil
       // Wake waiters behind any already delivered receipt. Keep the permit until commit.
       auth.put(Data()); ctrl.put([]); abort()
       return
@@ -802,6 +1005,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       trial.put(false)
       auth.put(Data()); abort(); return
     }
+    linkGate?.release(); linkGate = nil
     permit?.close()
     auth.put(Data())
     conn = nil  // its session ends at its next step
@@ -1271,7 +1475,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         let ack = try reply(p, [5, 1], 0x85)
         try requireOwnership(ack?.count == 5 && disconnected.poll(6) == true)
         let state = try Ownership.scan(access.name, access.address, clear: true).flags
-        try requireOwnership((state < 0 || state & Ble.boundFlag == 0) && Self.mono() - start <= 30)
+        try requireOwnership(Ble.isClearConfirmed(state: state, elapsed: Self.mono() - start))
         done.put(true)
       } catch {
         done.put(false)

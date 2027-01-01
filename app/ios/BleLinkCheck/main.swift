@@ -1,6 +1,6 @@
 // Run by OwnershipClientCheck/check.py: the app's own BleLink, Nearby and Ownership against a fake recorder (CertCheck)
 // on a fake radio (CoreBluetooth.swift). One scenario a process: v2 link lifecycle, legacy offline direct connect,
-// and unpaired FIND (7c3e0005) allow/deny rules.
+// unpaired FIND (7c3e0005) allow/deny/freshness/serialization rules, and clear confirmation.
 import CoreBluetooth
 
 final class UserDefaults {
@@ -59,6 +59,202 @@ func wait(_ s: Double, _ until: () -> Bool) -> Bool {
 
 let scenario = CommandLine.arguments[1], prefs = Recorder.defaults, server = Recorder.queue.target!.server
 Ownership.transport = { _, _, path, _ in preconditionFailure("unexpected server call: \(path)") }
+
+// P2-1: clear confirmation strictly requires a known non-negative state with BOUND == 0 within 30 s.
+if scenario == "clear_confirm" {
+  precondition(!Ble.isClearConfirmed(state: -1, elapsed: 1))
+  precondition(!Ble.isClearConfirmed(state: 0x01, elapsed: 1))
+  precondition(!Ble.isClearConfirmed(state: 0x21, elapsed: 1))
+  precondition(!Ble.isClearConfirmed(state: 0x61, elapsed: 1))
+  precondition(Ble.isClearConfirmed(state: 0x00, elapsed: 1))
+  precondition(Ble.isClearConfirmed(state: 0x20, elapsed: 5))
+  precondition(Ble.isClearConfirmed(state: 0x60, elapsed: 30))
+  precondition(!Ble.isClearConfirmed(state: 0x20, elapsed: 30.1))
+  exit(0)
+}
+
+// P1-2: stateAt is tracked separately from entry.at (missing-state frames never renew stateAt) and re-verified before FIND write.
+if scenario == "find_stale_state" {
+  let name = "LR-R2C-57A1"
+  let findChr = CBCharacteristic(Ble.find, .write)
+  let validAdv: [String: Any] = [CBAdvertisementDataLocalNameKey: name,
+                                 CBAdvertisementDataManufacturerDataKey: Data([0xFF, 0xFF, 0x20]),
+                                 CBAdvertisementDataIsConnectable: true]
+  let bareAdv: [String: Any] = [CBAdvertisementDataLocalNameKey: name,
+                                CBAdvertisementDataIsConnectable: true]
+  let boundAdv: [String: Any] = [CBAdvertisementDataLocalNameKey: name,
+                                 CBAdvertisementDataManufacturerDataKey: Data([0xFF, 0xFF, 0x61]),
+                                 CBAdvertisementDataIsConnectable: true]
+  let recorder = CBPeripheral(name, validAdv, [CBService(Ble.store, [findChr])])
+  CBPeripheral.only = recorder
+  var written = [Data]()
+  recorder.onWrite = { p, c, d in
+    written.append(d)
+    p.delegate?.peripheral(p, didWriteValueFor: c, error: nil)
+  }
+
+  let clockLock = NSLock()
+  var fakeNow = Date(timeIntervalSince1970: 1_900_000_000)
+  let nearby = Nearby(clock: { clockLock.withLock { fakeNow } })
+  defer { nearby.stop() }
+  precondition(wait(2) { !nearby.list().isEmpty }, "nearby scan missed initial valid state")
+  let nearbyCentral = CBCentralManager.last!
+
+  // 1) Bare frame without state byte at +6s and +11s refreshes entry.at but MUST NOT renew stateAt (t=0).
+  clockLock.withLock { fakeNow = fakeNow.addingTimeInterval(6) }
+  nearbyCentral.emitDiscover(recorder, advertisementData: bareAdv)
+  clockLock.withLock { fakeNow = fakeNow.addingTimeInterval(5) }  // t = +11s; entry.at is 5s ago, stateAt is 11s ago
+  nearbyCentral.emitDiscover(recorder, advertisementData: bareAdv)
+  var done1 = false, err1: String? = "unset"
+  nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err1 = e; done1 = true }
+  precondition(wait(3) { done1 } && err1 == "findNotFound", "expected stale stateAt refusal, got \(String(describing: err1))")
+  precondition(recorder.connects == 0 && written.isEmpty)
+
+  // 2) Fresh state at t=+11s starts connect; before FIND write, clock advances +11s + bare frame -> pre-write re-check refuses.
+  nearbyCentral.emitDiscover(recorder, advertisementData: validAdv)
+  recorder.onDiscoverCharacteristics = { _, _ in
+    clockLock.withLock { fakeNow = fakeNow.addingTimeInterval(11) }
+    nearby.centralManager(nearbyCentral, didDiscover: recorder, advertisementData: bareAdv, rssi: -50)
+  }
+  var done2 = false, err2: String? = "unset"
+  nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err2 = e; done2 = true }
+  precondition(wait(3) { done2 } && err2 == "findNotFound", "expected pre-write stale refusal, got \(String(describing: err2))")
+  precondition(written.isEmpty && wait(2) { recorder.state == .disconnected })
+
+  // 3) Fresh state starts connect; before FIND write, device flips to BOUND|CLAIMED (0x61) -> pre-write returns permission_denied.
+  nearbyCentral.emitDiscover(recorder, advertisementData: validAdv)
+  recorder.onDiscoverCharacteristics = { _, _ in
+    nearby.centralManager(nearbyCentral, didDiscover: recorder, advertisementData: boundAdv, rssi: -50)
+  }
+  var done3 = false, err3: String? = "unset"
+  nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err3 = e; done3 = true }
+  precondition(wait(3) { done3 } && err3 == "permission_denied", "expected pre-write permission_denied, got \(String(describing: err3))")
+  precondition(written.isEmpty && wait(2) { recorder.state == .disconnected })
+  exit(0)
+}
+
+// P1-1: per-UUID serialization across immediate FIND retry, immediate bind, timeout refusal (never concurrent),
+// non-interference across distinct UUIDs, and single-cancel on late didConnect.
+if scenario == "find_retry_and_bind" {
+  let nameA = "LR-P1-A001", nameB = "LR-P1-B002"
+  let findA = CBCharacteristic(Ble.find, .write)
+  let timeA = CBCharacteristic(Ble.time, [.read, .write])
+  let ctrlA = CBCharacteristic(Ble.ctrl, [.write, .notify])
+  let dataA = CBCharacteristic(Ble.data, .notify)
+  let liveA = CBCharacteristic(Ble.live, .notify)
+  let advA: [String: Any] = [CBAdvertisementDataLocalNameKey: nameA,
+                             CBAdvertisementDataManufacturerDataKey: Data([0xFF, 0xFF, 0x00]),
+                             CBAdvertisementDataIsConnectable: true]
+  let recorderA = CBPeripheral(nameA, advA, [CBService(Ble.store, [timeA, ctrlA, dataA, liveA, findA])])
+  recorderA.disconnectDelay = 0.12  // simulate real async CoreBluetooth disconnect
+
+  let findB = CBCharacteristic(Ble.find, .write)
+  let advB: [String: Any] = [CBAdvertisementDataLocalNameKey: nameB,
+                             CBAdvertisementDataManufacturerDataKey: Data([0xFF, 0xFF, 0x00]),
+                             CBAdvertisementDataIsConnectable: true]
+  let recorderB = CBPeripheral(nameB, advB, [CBService(Ble.store, [findB])])
+
+  CBPeripheral.all = [recorderA, recorderB]
+  var writtenA = [Data](), writtenB = [Data]()
+  var retryTriggered = false
+  var err1: String? = "unset", calls1 = 0
+  var err2: String? = "unset", calls2 = 0
+
+  let nearby = Nearby()
+  defer { nearby.stop() }
+  precondition(wait(2) { nearby.list().count == 2 }, "nearby missed both peripherals")
+  let nearbyCentral = CBCentralManager.last!
+
+  // 1) Immediate retry while FIND #1 is entering disconnecting (before didDisconnectPeripheral fires):
+  // FIND #1 completes once with nil; FIND #2 waits for real disconnect and succeeds without findConnectFailed.
+  recorderA.onWrite = { p, c, d in
+    if c === findA {
+      writtenA.append(d)
+      p.delegate?.peripheral(p, didWriteValueFor: c, error: nil)
+      if !retryTriggered {
+        retryTriggered = true
+        DispatchQueue.global().async {
+          nearby.identify(recorderA.identifier.uuidString, seconds: 5, name: nameA) { e in
+            err2 = e; calls2 += 1
+          }
+        }
+      }
+    }
+  }
+  nearby.identify(recorderA.identifier.uuidString, seconds: 5, name: nameA) { e in
+    err1 = e; calls1 += 1
+  }
+  precondition(wait(5) { calls1 == 1 && calls2 == 1 }, "retry did not finish: c1=\(calls1) c2=\(calls2)")
+  precondition(err1 == nil && err2 == nil, "retry errors: \(String(describing: err1)) / \(String(describing: err2))")
+  precondition(writtenA == [Data([5]), Data([5])] && recorderA.maxConcurrentConnects == 1 && recorderA.cancels == 2)
+  precondition(wait(2) { recorderA.state == .disconnected })
+
+  // 2) Immediate bind right as FIND #3 enters disconnecting on the SAME UUID:
+  // Ownership.perform waits for FIND #3's real disconnect, then binds cleanly without overlap.
+  var bindTriggered = false
+  var err3: String? = "unset", calls3 = 0
+  let bindDone = DispatchSemaphore(value: 0)
+  var bindOk = false
+  var timeReads = 0
+  recorderA.onRead = { p, c in
+    if c === timeA {
+      timeReads += 1
+      c.value = Data(count: 16)
+      p.delegate?.peripheral(p, didUpdateValueFor: c, error: nil)
+    }
+  }
+  recorderA.onWrite = { p, c, d in
+    if c === findA {
+      writtenA.append(d)
+      p.delegate?.peripheral(p, didWriteValueFor: c, error: nil)
+      if !bindTriggered {
+        bindTriggered = true
+        Thread.detachNewThread {
+          bindOk = (try? Ownership.perform(prefs, nameA, recorderA.identifier.uuidString, scan: nearby, select: true)) != nil
+          bindDone.signal()
+        }
+      }
+    }
+  }
+  nearby.identify(recorderA.identifier.uuidString, seconds: 5, name: nameA) { e in
+    err3 = e; calls3 += 1
+  }
+  precondition(wait(5) { calls3 == 1 }, "FIND #3 did not finish")
+  precondition(bindDone.wait(timeout: .now() + 5) == .success && bindOk, "immediate bind failed")
+  precondition(err3 == nil && timeReads == 1 && recorderA.maxConcurrentConnects == 1)
+  precondition(prefs.string(forKey: "bleName") == nameA && prefs.string(forKey: "bleId") == recorderA.identifier.uuidString)
+
+  // 3) Gate timeout MUST refuse (never proceed concurrently), while a different UUID (recorderB) runs undisturbed.
+  BleDeviceGate.defaultTimeout = 0.2
+  let held = BleDeviceGate.acquire(recorderA.identifier, kind: .link, cancelFind: false)!
+  let connectsBefore = recorderA.connects
+  var errTimeout: String? = "unset", callsTimeout = 0
+  nearby.identify(recorderA.identifier.uuidString, seconds: 5, name: nameA) { e in
+    errTimeout = e; callsTimeout += 1
+  }
+  precondition(wait(2) { callsTimeout == 1 } && errTimeout == "findTimeout", "expected findTimeout, got \(String(describing: errTimeout))")
+  precondition(recorderA.connects == connectsBefore, "timed-out FIND must not connect concurrently")
+  precondition((try? Ownership.perform(prefs, nameA, recorderA.identifier.uuidString, scan: nearby, select: true)) == nil)
+  precondition(recorderA.connects == connectsBefore, "timed-out bind must not connect concurrently")
+
+  recorderB.onWrite = { p, c, d in
+    if c === findB { writtenB.append(d); p.delegate?.peripheral(p, didWriteValueFor: c, error: nil) }
+  }
+  var errB: String? = "unset", callsB = 0
+  nearby.identify(recorderB.identifier.uuidString, seconds: 5, name: nameB) { e in errB = e; callsB += 1 }
+  precondition(wait(3) { callsB == 1 } && errB == nil && writtenB == [Data([5])], "other UUID must not be blocked")
+  held.release()
+  BleDeviceGate.defaultTimeout = 10
+
+  // 4) Stale late didConnect with no active session cancels at most once (no repeated cancels).
+  let cancelsBeforeLate = recorderA.cancels
+  recorderA.disconnectDelay = 0.5
+  nearbyCentral.emitConnect(recorderA)
+  nearbyCentral.emitConnect(recorderA)
+  precondition(wait(1) { recorderA.cancels == cancelsBeforeLate + 1 }, "late didConnect should cancel once, got \(recorderA.cancels - cancelsBeforeLate)")
+  recorderA.drop()
+  exit(0)
+}
 
 // Helper scenarios testing Nearby.identify (unpaired FIND 7c3e0005)
 if scenario == "find_unbound" || scenario == "find_unbound_legacy" || scenario == "find_bound_denied" {

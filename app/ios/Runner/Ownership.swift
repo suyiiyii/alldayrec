@@ -6,6 +6,119 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
                   newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
+/// Per-UUID serializer for short-lived FIND, bind/trial, and BleLink reconnects.
+/// Guarantees operations on the same peripheral UUID never overlap or receive each other's
+/// teardown callbacks, while operations on different UUIDs never interfere.
+enum BleDeviceGate {
+  enum Kind { case find, link }
+  static var defaultTimeout: TimeInterval = 10
+
+  final class Lease {
+    let id: UUID
+    fileprivate let token: UUID
+    private let lock = NSLock()
+    private var released = false
+    fileprivate init(id: UUID, token: UUID) { self.id = id; self.token = token }
+    @discardableResult func setCancelFind(_ cancel: @escaping () -> Void) -> Bool {
+      BleDeviceGate.setCancelFind(id: id, token: token, cancel: cancel)
+    }
+    func release() {
+      let first: Bool = lock.withLock {
+        if released { return false }
+        released = true
+        return true
+      }
+      if first { BleDeviceGate.release(id: id, token: token) }
+    }
+    deinit { release() }
+  }
+
+  private final class Waiter {
+    let token = UUID()
+    let kind: Kind
+    let cancelFind: Bool
+    let sem = DispatchSemaphore(value: 0)
+    var granted = false
+    var timedOut = false
+    init(kind: Kind, cancelFind: Bool) { self.kind = kind; self.cancelFind = cancelFind }
+  }
+
+  private final class Slot {
+    var holder: UUID
+    var kind: Kind
+    var onCancelFind: (() -> Void)?
+    var cancelPending = false
+    var waiters: [Waiter] = []
+    init(holder: UUID, kind: Kind) { self.holder = holder; self.kind = kind }
+  }
+
+  private static let lock = NSLock()
+  private static var slots: [UUID: Slot] = [:]
+
+  /// Blocks the calling thread (never call on a CoreBluetooth callback queue) until this UUID is free.
+  /// Returns nil on timeout: callers MUST fail and never proceed concurrently.
+  static func acquire(_ id: UUID, kind: Kind, cancelFind: Bool, timeout: TimeInterval = defaultTimeout) -> Lease? {
+    let waiter = Waiter(kind: kind, cancelFind: cancelFind)
+    var cancelToRun: (() -> Void)? = nil
+    let immediate: Lease? = lock.withLock {
+      if let slot = slots[id] {
+        slot.waiters.append(waiter)
+        if cancelFind && slot.kind == .find {
+          if let fn = slot.onCancelFind {
+            slot.onCancelFind = nil
+            cancelToRun = fn
+          } else {
+            slot.cancelPending = true
+          }
+        }
+        return nil
+      }
+      slots[id] = Slot(holder: waiter.token, kind: kind)
+      return Lease(id: id, token: waiter.token)
+    }
+    if let immediate { return immediate }
+    cancelToRun?()
+    _ = waiter.sem.wait(timeout: .now() + max(0, timeout))
+    return lock.withLock {
+      if waiter.granted { return Lease(id: id, token: waiter.token) }
+      waiter.timedOut = true
+      if let slot = slots[id] { slot.waiters.removeAll { $0 === waiter } }
+      return nil
+    }
+  }
+
+  private static func setCancelFind(id: UUID, token: UUID, cancel: @escaping () -> Void) -> Bool {
+    let runNow: Bool = lock.withLock {
+      guard let slot = slots[id], slot.holder == token, slot.kind == .find else { return false }
+      if slot.cancelPending {
+        slot.cancelPending = false
+        return true
+      }
+      slot.onCancelFind = cancel
+      return false
+    }
+    return runNow
+  }
+
+  private static func release(id: UUID, token: UUID) {
+    lock.withLock {
+      guard let slot = slots[id], slot.holder == token else { return }
+      while let next = slot.waiters.first {
+        slot.waiters.removeFirst()
+        if next.timedOut { continue }
+        slot.holder = next.token
+        slot.kind = next.kind
+        slot.onCancelFind = nil
+        slot.cancelPending = next.kind == .find && slot.waiters.contains { !$0.timedOut && $0.cancelFind }
+        next.granted = true
+        next.sem.signal()
+        return
+      }
+      slots[id] = nil
+    }
+  }
+}
+
 struct RecorderScan {
   let address: String, flags: Int
   static func unique(_ rows: [[String: Any]], _ name: String, _ address: String, rotation: Bool) throws -> RecorderScan {
@@ -35,17 +148,10 @@ final class Ownership {
     guard let value, !value.isEmpty else { login = nil; return }
     if login?.queue !== queue || login?.bearer != value { login = Login(queue, value) }
   }
-  private struct Selection {
-    let queue: UploadQueue, name: String, address: String, until: Double
-  }
-  @Shared private static var selection: Selection? = nil
   static func maySwitch(_ p: UserDefaults) -> Bool {
-    if let name = p.string(forKey: "bleName"), !name.isEmpty { return true }
-    guard let s = selection else { return false }
-    return s.queue === Recorder.queue && s.until > Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9
-      && p.string(forKey: "bleName") == s.name && p.string(forKey: "bleId") == s.address
+    guard let name = p.string(forKey: "bleName") else { return false }
+    return !name.isEmpty
   }
-  static func clearSelection() { selection = nil }
 
   private static let certificateEndpoint = "/api/recorder-ownership/certificate"
   private let bearer: String?  // nil: a managed account not yet signed in again (offline): cached certificate only
@@ -144,6 +250,16 @@ final class Ownership {
                           sliceS: { 5 }, report: { _, _ in }, candidate: name)
       try bean.trial(a)
     } else {
+      let gate: BleDeviceGate.Lease?
+      if let uuid = UUID(uuidString: seen.address) {
+        guard let acquired = BleDeviceGate.acquire(uuid, kind: .link, cancelFind: true) else {
+          throw OwnershipError.denied
+        }
+        gate = acquired
+      } else {
+        gate = nil
+      }
+      defer { gate?.release() }
       let link = BleLink(chunks: a.queue.chunks, undated: a.queue.support, mirrors: a.queue.support,
                          sliceS: { 5 }, report: { _, _ in })
       try link.trial(a)
@@ -151,9 +267,6 @@ final class Ownership {
     if select || (Bean.isBean(name) && a.active) {
       if p.string(forKey: "bleName") != name { for k in ["bleModel", "bleFw", "bleOtaTransport"] { p.removeObject(forKey: k) } }
       try a.select()
-    }
-    if a.active {
-      selection = Selection(queue: a.queue, name: name, address: a.address, until: a.now + 30)
     }
   }
 

@@ -79,7 +79,9 @@ for invalid in [["address": "another"], ["busy": true], ["fullNameConfirmed": fa
 scan.rows = [row]
 try Ownership.perform(prefs, bean, "old", scan: scan, select: true)
 precondition(Ownership.maySwitch(prefs) && prefs.string(forKey: "bleId") == "fresh")
-Ownership.clearSelection()
+prefs.removeObject(forKey: "bleName")
+precondition(!Ownership.maySwitch(prefs))
+prefs.set(bean, forKey: "bleName")
 precondition(Ownership.maySwitch(prefs))  // bound device stays switchable from mic -> ble without v1 verifySource
 let reconnect = try Ownership(prefs, bean, "next", 0)
 try reconnect.open()

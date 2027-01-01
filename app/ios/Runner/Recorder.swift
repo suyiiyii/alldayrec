@@ -391,7 +391,6 @@ enum Recorder {
             }
             if link != nil || bean != nil { stop() }
             for k in ["bleName", "bleId", "bleModel", "bleFw", "bleOtaTransport"] { p.removeObject(forKey: k) }
-            Ownership.clearSelection()
             p.set("mic", forKey: "source")
             if clear { result(verified ? "verified" : "legacy") } else { result(true) }
           }
@@ -484,7 +483,6 @@ enum Recorder {
             if a["restore"] as? Bool == true { return result(nil) }
             return result(FlutterError(code: "permission_denied", message: nil, details: nil))
           }
-          Ownership.clearSelection()
           defaults.set(src, forKey: "source")
           syncWidgetRecordingState(feedback: nil)
         }
