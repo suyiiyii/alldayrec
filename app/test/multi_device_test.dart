@@ -9,11 +9,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:live_record/add_recorder_page.dart';
+import 'package:live_record/find_recorders_page.dart';
 import 'package:live_record/home.dart';
+import 'package:live_record/home_widget.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/native_bridge.dart';
 import 'package:live_record/recorder_page.dart';
 import 'package:live_record/recorder_status.dart';
+import 'package:live_record/recording_shortcut.dart';
+import 'package:live_record/settings.dart';
 
 Future<void> _noop(String _) async {}
 
@@ -85,7 +89,7 @@ void main() {
     expect(find.text('LR-R2C-1111'), findsOneWidget);
     expect(find.text('D3200-2222'), findsOneWidget);
     expect(find.text('88%'), findsOneWidget);
-    expect(find.text('未启用'), findsOneWidget);
+    expect(find.text('已关闭'), findsOneWidget);
     expect(find.text('添加录音设备'), findsOneWidget);
     for (final jargon in ['本机待传队列', '板端', '归属', '切片', 'BLE 并发槽']) {
       expect(find.textContaining(jargon), findsNothing);
@@ -117,7 +121,7 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
     await tester.pumpAndSettle();
     expect(find.text('已添加的设备（3/3）'), findsOneWidget);
-    expect(find.text('已添加 3/3 台录音设备（已达上限）'), findsOneWidget);
+    expect(find.text('最多同时添加 3 台录音设备，请先移除一台再添加'), findsOneWidget);
     final addButton = tester.widget<FilledButton>(find.widgetWithText(FilledButton, '添加录音设备'));
     expect(addButton.onPressed, isNull);
 
@@ -271,15 +275,15 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
     }
 
-    // StatusChip shows 2-source badge when 2 hardware devices are active
-    expect(find.descendant(of: find.byType(ActionChip), matching: find.text('2 路')), findsOneWidget);
+    // StatusChip shows 2-recording badge when 2 hardware devices are genuinely recording
+    expect(find.descendant(of: find.byType(ActionChip), matching: find.text('2 个在录')), findsOneWidget);
 
     await tester.tap(find.byType(ActionChip));
     await tester.pumpAndSettle();
 
-    expect(find.text('2 个来源同时录音中'), findsOneWidget);
+    expect(find.text('2 个设备正在录音'), findsOneWidget);
     expect(find.text('手机麦克风'), findsOneWidget);
-    expect(find.text('可与录音硬件同时开启，互不影响'), findsOneWidget);
+    expect(find.text('可与录音设备同时开启，互不影响'), findsOneWidget);
 
     // Turning on phone mic calls startMic without calling stop/stopDevice
     await tester.tap(find.widgetWithText(SwitchListTile, '手机麦克风'));
@@ -406,5 +410,341 @@ void main() {
     expect(beanWifiAskedText(en, 'busy'), contains('Another recorder'));
     expect(zh.deviceLimitReached(3), contains('3'));
     expect(en.deviceLimitReached(3), contains('3'));
+  });
+
+  testWidgets('UX-P1-1: searching, away, paused, idle D3200, and disabled devices never count as recording', (tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final mixedStatus = {
+      'running': true,
+      'source': 'ble',
+      'connected': true,
+      'mic': {'running': false},
+      'devices': [
+        // Searching / disconnected LR
+        {'name': 'LR-R2C-1111', 'kind': 'lr', 'enabled': true, 'running': true, 'connected': false, 'hw': {}},
+        // Connected but paused LR
+        {'name': 'LR-P3-2222', 'kind': 'lr', 'enabled': true, 'running': true, 'connected': true, 'pausedUntil': now + 600000, 'hw': {'name': 'LR-P3-2222'}},
+        // Connected D3200 that is NOT recording (idle)
+        {'name': 'D3200-3333', 'kind': 'bean', 'enabled': true, 'running': true, 'connected': true, 'hw': {'name': 'D3200-3333', 'recording': false}},
+      ],
+    };
+    expect(activeSourceCount(mixedStatus), 0);
+
+    // One mic + one paused LR + one idle D3200 => only 1 actively recording (never "2 devices recording"!)
+    final micPlusIdle = {...mixedStatus, 'source': 'both', 'mic': {'running': true}};
+    expect(activeSourceCount(micPlusIdle), 1);
+
+    // One mic + one connected unpaused LR => 2 actively recording
+    final twoActive = {
+      'running': true,
+      'source': 'both',
+      'connected': true,
+      'mic': {'running': true},
+      'devices': [
+        {'name': 'LR-R2C-1111', 'kind': 'lr', 'enabled': true, 'running': true, 'connected': true, 'pausedUntil': 0, 'hw': {'name': 'LR-R2C-1111'}},
+        {'name': 'D3200-3333', 'kind': 'bean', 'enabled': true, 'running': true, 'connected': true, 'hw': {'name': 'D3200-3333', 'recording': false}},
+      ],
+    };
+    expect(activeSourceCount(twoActive), 2);
+
+    // P1-2 / UX-P1-2: when only phone mic is running (no hardware connected), chip shows Recording, never amber Bluetooth "Starting"
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('zh'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Builder(builder: (context) {
+        final spec = chipSpec(context, {
+          'running': true,
+          'source': 'mic',
+          'connected': false,
+          'mic': {'running': true},
+          'devices': [],
+        }, ble: true);
+        expect(spec.line, '正在录音');
+        expect(spec.icon, Icons.mic_rounded);
+        return const SizedBox();
+      }),
+    ));
+  });
+
+  testWidgets('P1-5: kicked device at 3/3 cap keeps Bind enabled in AddRecorderPage for in-place re-bind', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final calls = <MethodCall>[];
+    final bound = [
+      {'name': 'LR-R2C-1111', 'model': 'LR-R2C', 'kicked': true},
+      {'name': 'D3200-2222', 'model': 'D3200', 'kicked': false},
+      {'name': 'LR-P3-3333', 'model': 'LR-P3', 'kicked': false},
+    ];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      switch (call.method) {
+        case 'permissions':
+          return {'bluetooth': true, 'bluetoothOn': true, 'notifications': true, 'battery': true};
+        case 'recorder':
+          return {'name': 'LR-R2C-1111', 'devices': bound};
+        case 'nearby':
+          return [
+            {'name': 'LR-R2C-1111', 'address': 'a1', 'fullNameConfirmed': true, 'rssi': -48, 'state': 0x20, 'mv': 3900, 'card': 0, 'busy': false, 'flags': -1},
+            {'name': 'LR-P3-4444', 'address': 'a4', 'fullNameConfirmed': true, 'rssi': -60, 'state': 0x20, 'mv': 3900, 'card': 0, 'busy': false, 'flags': -1},
+          ];
+        default:
+          return null;
+      }
+    });
+
+    await tester.pumpWidget(const MaterialApp(
+      locale: Locale('zh'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: AddRecorderPage(),
+    ));
+    await tester.pump();
+    await tester.pump();
+
+    // Kicked device LR-R2C-1111 has an enabled Bind button; brand-new 4th device LR-P3-4444 is disabled by cap
+    final buttons = tester.widgetList<FilledButton>(find.widgetWithText(FilledButton, '绑定')).toList();
+    expect(buttons, hasLength(2));
+    expect(buttons[0].onPressed, isNotNull);
+    expect(buttons[1].onPressed, isNull);
+
+    await tester.tap(find.widgetWithText(FilledButton, '绑定').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('绑定')));
+    await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'bind').single.arguments, {'name': 'LR-R2C-1111', 'address': 'a1', 'confirmed': true});
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  test('P1-3: shortcuts and widget source resolver support concurrent both and multi-device mic', () {
+    final both = {
+      'running': true,
+      'source': 'both',
+      'mic': {'running': true},
+      'devices': [{'name': 'D3200-2222', 'connected': true, 'running': true}],
+    };
+    expect(recordingAction('stop', 'mic', both), RecordingAction.stopMic);
+    expect(recordingAction('toggle', 'ble', both), RecordingAction.stopMic);
+    expect(recordingAction('start', 'mic', both), RecordingAction.unchanged);
+
+    final bleOnlyWithMicBlock = {
+      'running': true,
+      'source': 'ble',
+      'mic': {'running': false},
+      'devices': [{'name': 'LR-R2C-1111', 'connected': true, 'running': true}],
+    };
+    expect(recordingAction('toggle', 'mic', bleOnlyWithMicBlock), RecordingAction.startMic);
+
+    expect(resolveWidgetSource(configuredSource: 'mic', snapshotSource: 'mic', activeSource: 'both'), 'mic');
+    expect(resolveWidgetSource(configuredSource: 'ble', snapshotSource: 'ble', activeSource: 'both'), 'ble');
+  });
+
+  testWidgets('P1-2 & P2: Home shows user aliases in multi-device sheet and removes last device cleanly to mic', (tester) async {
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    SharedPreferences.setMockInitialValues({
+      'server': 'http://127.0.0.1:1',
+      'token': 'test',
+      'source': 'ble',
+      'recorder_aliases': '{"LR-R2C-1111":"工位录音豆"}',
+    });
+
+    var currentDevices = <Map<String, Object?>>[
+      {
+        'name': 'LR-R2C-1111',
+        'model': 'LR-R2C',
+        'enabled': true,
+        'running': true,
+        'connected': true,
+        'hw': {'name': 'LR-R2C-1111', 'model': 'LR-R2C', 'battery': 90, 'charge': 'battery'},
+        'sync': {'phase': 'live', 'owed_s': 0, 'stuck_s': 0, 'done_kb': 0, 'total_kb': 0},
+      },
+      {
+        'name': 'D3200-2222',
+        'model': 'D3200',
+        'enabled': true,
+        'running': true,
+        'connected': true,
+        'hw': {'name': 'D3200-2222', 'model': 'D3200', 'battery': 75, 'recording': true},
+        'sync': {'phase': 'live', 'owed_s': 0, 'stuck_s': 0, 'done_kb': 0, 'total_kb': 0},
+      },
+    ];
+    final calls = <MethodCall>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      switch (call.method) {
+        case 'recorder':
+          return {'name': currentDevices.isEmpty ? null : currentDevices.first['name'], 'devices': currentDevices};
+        case 'status':
+          return {
+            'running': currentDevices.isNotEmpty,
+            'source': currentDevices.isEmpty ? null : 'ble',
+            'connected': currentDevices.isNotEmpty,
+            'hw': currentDevices.isEmpty ? null : currentDevices.first['hw'],
+            'mic': {'running': false},
+            'devices': currentDevices,
+          };
+        case 'deviceName':
+          return 'Test phone';
+        case 'version':
+          return '1.10.0+1';
+        case 'permissions':
+          return {'mic': true, 'bluetooth': true, 'bluetoothOn': true, 'notifications': true, 'battery': true};
+        default:
+          return null;
+      }
+    });
+
+    await tester.pumpWidget(const MaterialApp(
+      locale: Locale('zh'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Home(),
+    ));
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+
+    await tester.tap(find.byType(ActionChip));
+    await tester.pumpAndSettle();
+    // P2: Home multi-device sheet displays alias "工位录音豆"
+    expect(find.text('工位录音豆'), findsOneWidget);
+    Navigator.of(tester.element(find.text('工位录音豆'))).pop();
+    await tester.pumpAndSettle();
+
+    // P1-2: When last device is gone (`devices: []`), Home no longer treats stale settings.source='ble' as BLE
+    currentDevices = [];
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.byIcon(Icons.mic_off_rounded), findsOneWidget);
+    expect(calls.where((c) => c.method == 'start'), isEmpty);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('P2: FindRecordersPage recognizes all bound LR devices including the 2nd unit', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await RecorderAliases.set('LR-P3-2222', '会议室豆');
+    final devices = [
+      {'name': 'LR-R2C-1111', 'model': 'LR-R2C', 'enabled': true, 'running': true, 'connected': true},
+      {'name': 'LR-P3-2222', 'model': 'LR-P3', 'enabled': true, 'running': true, 'connected': true},
+    ];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'permissions':
+          return {'bluetooth': true, 'bluetoothOn': true};
+        case 'recorder':
+          return {'name': 'LR-R2C-1111', 'devices': devices};
+        case 'status':
+          return {'running': true, 'connected': true, 'devices': devices};
+        case 'nearby':
+          return [
+            {'name': 'LR-P3-2222', 'address': 'b2', 'rssi': -55, 'state': 0x43, 'mv': 3900, 'card': 0, 'busy': true},
+          ];
+        default:
+          return null;
+      }
+    });
+
+    await tester.pumpWidget(const MaterialApp(
+      locale: Locale('zh'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Scaffold(body: FindRecordersPage()),
+    ));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('LR-R2C-1111'), findsOneWidget);
+    expect(find.text('会议室豆'), findsOneWidget);
+    expect(find.text('当前绑定'), findsNWidgets(2));
+    expect(find.textContaining('已被其他手机绑定'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  testWidgets('P1-1: saving same account settings while source==both never stops phone mic or hardware', (tester) async {
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    SharedPreferences.setMockInitialValues({
+      'server': 'http://127.0.0.1:1',
+      'token': 'test',
+      'source': 'ble',
+    });
+
+    final calls = <MethodCall>[];
+    final devices = [
+      {
+        'name': 'LR-R2C-1111',
+        'model': 'LR-R2C',
+        'enabled': true,
+        'running': true,
+        'connected': true,
+        'hw': {'name': 'LR-R2C-1111', 'model': 'LR-R2C', 'battery': 88},
+        'sync': {'phase': 'live', 'owed_s': 0, 'stuck_s': 0, 'done_kb': 0, 'total_kb': 0},
+      },
+    ];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      switch (call.method) {
+        case 'recorder':
+          return {'name': 'LR-R2C-1111', 'devices': devices};
+        case 'status':
+          return {
+            'running': true,
+            'source': 'both',
+            'connected': true,
+            'hw': devices.first['hw'],
+            'mic': {'running': true},
+            'devices': devices,
+          };
+        case 'localNetwork':
+          return true;
+        case 'deviceName':
+          return 'Test phone';
+        case 'version':
+          return '1.10.0+1';
+        case 'permissions':
+          return {'mic': true, 'bluetooth': true, 'bluetoothOn': true, 'notifications': true, 'battery': true};
+        default:
+          return null;
+      }
+    });
+
+    await tester.pumpWidget(const MaterialApp(
+      locale: Locale('zh'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Home(),
+    ));
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+
+    // Open Me -> Account -> Connection -> Save (re-saving same server while source == 'both')
+    await tester.tap(find.widgetWithText(NavigationDestination, '我的'));
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 150));
+    }
+    await tester.tap(find.byKey(const Key('account_card')));
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 150));
+    }
+    // AccountPage shows self-hosted ConnectionForm directly; tap its Save/Connect button
+    final saveBtn = find.byType(FilledButton).first;
+    await tester.ensureVisible(saveBtn);
+    await tester.tap(saveBtn);
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+
+    expect(calls.where((c) => c.method == 'stop' || c.method == 'stopMic' || c.method == 'stopDevice'), isEmpty);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 3));
   });
 }

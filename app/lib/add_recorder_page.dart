@@ -90,6 +90,7 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
   Map perms = {};
   List<Map> found = [];
   Set<String> boundNames = {};
+  Set<String> kickedNames = {};
   Map<String, String> aliases = {};
   final Set<String> ringing = {};
   final Map<String, DateTime> ringingUntil = {};
@@ -125,13 +126,18 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
     }
     final f = await Recorder.nearby();
     final rec = await Recorder.recorder();
-    final bound = <String>{
-      for (final d in boundDeviceList(const {}, rec))
-        if (d['name'] is String && (d['name'] as String).isNotEmpty) d['name'] as String,
-    };
+    final bound = <String>{};
+    final kicked = <String>{};
+    for (final d in boundDeviceList(const {}, rec)) {
+      final n = d['name'];
+      if (n is String && n.isNotEmpty) {
+        bound.add(n);
+        if (d['kicked'] == true) kicked.add(n);
+      }
+    }
     final now = DateTime.now();
     ringingUntil.removeWhere((_, until) => !until.isAfter(now));
-    if (mounted) setState(() { perms = p; found = mergeNearby(found, f); boundNames = bound; });
+    if (mounted) setState(() { perms = p; found = mergeNearby(found, f); boundNames = bound; kickedNames = kicked; });
   }
 
   bool binding = false;
@@ -264,7 +270,9 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
       padding: WidgetStateProperty.all(const EdgeInsets.symmetric(horizontal: 10)),
       visualDensity: VisualDensity.compact,
     );
-    final alreadyBound = boundNames.contains(name);
+    // A kicked device may be re-bound in-place even at the 3-device cap; only healthy bound devices show "Added".
+    final alreadyBound = boundNames.contains(name) && !kickedNames.contains(name);
+    final blockedByCap = atLimit && !kickedNames.contains(name);
     final (String what, Widget? bindAction) = alreadyBound
         ? (l.alreadyAdded, null)
         : d['ambiguous'] == true
@@ -274,9 +282,9 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
         : busy
             ? (l.busyOtherPhone, null)
             : bound
-                ? (l.boundOtherPhone, TextButton(style: compactStyle, onPressed: binding || atLimit ? null : () => _bind(d), child: Text(l.bind)))
+                ? (l.boundOtherPhone, TextButton(style: compactStyle, onPressed: binding || blockedByCap ? null : () => _bind(d), child: Text(l.bind)))
                 : (beanText(l, d).isNotEmpty ? '' : state < 0 ? l.oldFirmware : l.notBound,  // a bean: its vendor binding state
-                    FilledButton(style: compactStyle, onPressed: binding || atLimit ? null : () => _bind(d), child: Text(l.bind)));
+                    FilledButton(style: compactStyle, onPressed: binding || blockedByCap ? null : () => _bind(d), child: Text(l.bind)));
     final showRing = canRingNearbyUnbound(d);
     final now = DateTime.now();
     final until = ringingUntil[address];

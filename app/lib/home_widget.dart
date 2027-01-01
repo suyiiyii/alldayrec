@@ -81,19 +81,24 @@ String? resolveWidgetSource({
 }) {
   String? norm(String? raw) {
     final s = raw?.trim();
-    return (s == 'mic' || s == 'ble') ? s : null;
+    return (s == 'mic' || s == 'ble' || s == 'both') ? s : null;
   }
 
   final cfg = norm(configuredSource);
   final snap = norm(snapshotSource);
   final act = norm(activeSource);
+  // Multi-source active ('both': phone mic + hardware running together) is compatible with either target;
+  // prefer the configured/snapshot target (defaulting to 'mic' when toggling phone mic).
+  final effAct = act == 'both' ? (cfg ?? snap ?? 'mic') : act;
+  final effSnap = snap == 'both' ? (cfg ?? effAct ?? 'mic') : snap;
+  final effCfg = cfg == 'both' ? (effSnap ?? effAct ?? 'mic') : cfg;
   final present = <String>{};
-  if (cfg != null) present.add(cfg);
-  if (snap != null) present.add(snap);
-  if (act != null) present.add(act);
+  if (effCfg != null) present.add(effCfg);
+  if (effSnap != null) present.add(effSnap);
+  if (effAct != null) present.add(effAct);
   if (present.length != 1) return null;
   final only = present.first;
-  if (only == 'mic' && cfg != 'mic') return null;
+  if (only == 'mic' && effCfg != 'mic') return null;
   return only;
 }
 

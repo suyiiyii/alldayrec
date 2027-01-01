@@ -2394,14 +2394,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String multiSourcesRecording(Object count) {
-    return '$count sources recording';
+    return '$count devices recording';
   }
 
   @override
   String activeSourcesCount(Object count) {
-    return '$count active';
+    return '$count recording';
   }
 
   @override
-  String get phoneMicToggleSub => 'Can run alongside hardware recorders';
+  String get phoneMicToggleSub => 'Can run alongside your recorders';
 }

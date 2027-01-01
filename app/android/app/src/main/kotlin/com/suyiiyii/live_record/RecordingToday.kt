@@ -34,7 +34,7 @@ class TodayLedger(
     fun restoreDeleted(saved: Map<String, Double>) {
         legacyDeletedSeconds.clear()
         for ((k, v) in saved) {
-            if (k.length == 10 && v > 0.0 && deletedIntervals[k].isNullOrEmpty()) {
+            if (k.length == 10 && v > 0.0) {
                 legacyDeletedSeconds[k] = v
             }
         }
@@ -48,10 +48,16 @@ class TodayLedger(
                 val merged = mergeIntervals(list)
                 if (merged.isNotEmpty()) {
                     deletedIntervals[k] = merged
-                    legacyDeletedSeconds.remove(k)
                 }
             }
         }
+    }
+
+    @Synchronized
+    fun snapshotLegacyDeleted(): Map<String, Double> {
+        val out = HashMap<String, Double>()
+        for ((k, v) in legacyDeletedSeconds) if (v > 0.0) out[k] = v
+        return out
     }
 
     @Synchronized
@@ -291,6 +297,7 @@ class TodayLedger(
 object RecordingToday {
     private const val PREF_DELETED = "todayDeletedJson"
     private const val PREF_DELETED_INTERVALS = "todayDeletedIntervalsJson"
+    private const val PREF_LEGACY_BASE = "todayLegacyBaseJson"
     private val lock = Any()
     private val ledger = TodayLedger()
     private var activeDirPath: String? = null
@@ -402,10 +409,13 @@ object RecordingToday {
                 ledger.restoreDeletedIntervals(map)
             }
         }
-        val raw = runCatching { prefs.getString(PREF_DELETED, null) }.getOrNull()
-        if (!raw.isNullOrBlank()) {
+        val hasLegacyBase = runCatching { prefs.contains(PREF_LEGACY_BASE) }.getOrDefault(false)
+        val rawLegacy = runCatching {
+            prefs.getString(if (hasLegacyBase) PREF_LEGACY_BASE else PREF_DELETED, null)
+        }.getOrNull()
+        if (!rawLegacy.isNullOrBlank()) {
             runCatching {
-                val obj = JSONObject(raw)
+                val obj = JSONObject(rawLegacy)
                 val map = HashMap<String, Double>()
                 val keys = obj.keys()
                 while (keys.hasNext()) {
@@ -415,6 +425,12 @@ object RecordingToday {
                 }
                 ledger.restoreDeleted(map)
             }
+        }
+        if (!hasLegacyBase) {
+            // Freeze pre-upgrade same-day seconds into PREF_LEGACY_BASE so adding new intervals never wipes or double-counts them.
+            val legacyObj = JSONObject()
+            for ((k, v) in ledger.snapshotLegacyDeleted()) legacyObj.put(k, v)
+            runCatching { prefs.edit()?.putString(PREF_LEGACY_BASE, legacyObj.toString())?.apply() }
         }
     }
 
@@ -441,10 +457,15 @@ object RecordingToday {
             }
             intObj.put(k, arr)
         }
+        val legacyObj = JSONObject()
+        for ((k, v) in ledger.snapshotLegacyDeleted()) {
+            legacyObj.put(k, v)
+        }
         runCatching {
             prefs.edit()
                 ?.putString(PREF_DELETED, durObj.toString())
                 ?.putString(PREF_DELETED_INTERVALS, intObj.toString())
+                ?.putString(PREF_LEGACY_BASE, legacyObj.toString())
                 ?.apply()
         }
     }

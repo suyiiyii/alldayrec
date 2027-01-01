@@ -599,9 +599,13 @@ class MainActivity : FlutterActivity() {
                     val matchedBound = boundDevices.firstOrNull {
                         (name != null && it.name == name) || (addr != null && it.address == addr)
                     } ?: if (addr == null && name == null) boundDevices.firstOrNull() else null
-                    val boundName = matchedBound?.name ?: p.getString("bleName", null)
+                    val boundName = matchedBound?.name ?: if (name == null && addr == null) p.getString("bleName", null) else null
                     val isBound = matchedBound != null
-                    val activeLink = matchedBound?.let { RecorderService.bleLinks[it.name] } ?: RecorderService.link
+                    val activeLink = when {
+                        matchedBound != null -> RecorderService.bleLinks[matchedBound.name]
+                        name == null && addr == null -> RecorderService.link
+                        else -> null
+                    }
                     val scan = nearby
                     val canFallback = addr != null && scan != null
                     val events = DeviceLog.channel()
@@ -657,7 +661,7 @@ class MainActivity : FlutterActivity() {
                 }
                 "deviceCommand" -> {
                     val device = call.argument<String>("device").orEmpty()
-                    val link = RecorderService.bleLinks[device] ?: RecorderService.link
+                    val link = if (device.isNotBlank()) RecorderService.bleLinks[device] else RecorderService.link
                     val op = call.argument<Any>("op") as? Int
                     val payload = call.argument<ByteArray>("payload")
                     val expect = call.argument<Boolean>("expect") ?: true
@@ -675,7 +679,7 @@ class MainActivity : FlutterActivity() {
                 }
                 "boardAction" -> {
                     val device = call.argument<String>("device").orEmpty()
-                    val link = RecorderService.bleLinks[device] ?: RecorderService.link
+                    val link = if (device.isNotBlank()) RecorderService.bleLinks[device] else RecorderService.link
                     val action = call.argument<String>("action").orEmpty()
                     if (link == null) result.error("device_not_connected", null, null)
                     else Thread {
@@ -745,10 +749,19 @@ class MainActivity : FlutterActivity() {
                         catch (_: ActivityNotFoundException) {}  // the page's note says what to do
                         return@setMethodCallHandler result.success("wifiOff")
                     }
+                    val recording = b.hw["recording"] == true
+                    if (!recording) {
+                        val lease = BeanWifiMutex.acquire(b.name, lease = b.wifiLease)
+                        if (lease == null) {
+                            DeviceLog.app(b.name, "bean_wifi_ask", "要 Wi-Fi 快传（手动）：另一台设备正在快传", "warn",
+                                mapOf("holder" to BeanWifiMutex.holder()))
+                            return@setMethodCallHandler result.success("busy")
+                        }
+                        b.wifiLease = lease
+                    }
                     b.wifiWanted = true  // while the bean records BeanSync logs bean_wifi_skip and goes on over BLE
                     b.wifiStep = mapOf("step" to "asked")  // until BeanSync's loop takes it: a BLE transfer under way stops first
                     val vpn = AndroidNet.vpn(this)  // a VPN may keep the bean's sockets off the hotspot: say so at the tap
-                    val recording = b.hw["recording"] == true
                     DeviceLog.app(b.name, "bean_wifi_ask", "要 Wi-Fi 快传（手动）" + (if (vpn) "；开着 VPN" else "") + (if (recording) "；豆子在录音" else ""),
                         fields = mapOf("vpn" to vpn, "recording" to recording))
                     result.success(if (recording) "recording" else if (vpn) "vpn" else "ok")
@@ -888,10 +901,11 @@ class MainActivity : FlutterActivity() {
                         if (!Ownership.takeDfu(devName)) result.error("permission_denied", null, null)
                         else {
                             try {
+                                Dfu.activeDeviceName = devName
                                 SmpDfu.launchWithOwnershipHandoff(
                                     setState = { Dfu.state = it },
-                                    setBusy = { Dfu.busy = it },
-                                    finishDfu = { Ownership.finishDfu() },
+                                    setBusy = { Dfu.busy = it; if (!it) Dfu.activeDeviceName = null },
+                                    finishDfu = { Dfu.activeDeviceName = null; Ownership.finishDfu() },
                                     relink = { if (RecordingAccount.epoch(this) == session) RecorderService.relink(this, devName) },
                                 ) { cleanupOnce ->
                                     val events = DeviceLog.channel()

@@ -52,8 +52,8 @@ class _FindRecordersPageState extends State<FindRecordersPage> {
   Map perms = {};
   List<Map> found = [];
   Map<String, String> aliases = {};
-  String? boundName;
-  bool boundConnected = false;
+  Set<String> boundNames = {};
+  Set<String> connectedBoundNames = {};
   final Set<String> triggering = {};
   final Map<String, DateTime> ringingUntil = {};
   Timer? timer;
@@ -93,13 +93,27 @@ class _FindRecordersPageState extends State<FindRecordersPage> {
       for (final d in nearbyRaw)
         if (d is Map && isOwnRecorderName(d['name'] as String?)) d,
     ];
+    final devices = boundDeviceList(st, rec);
+    final nextBound = <String>{};
+    final nextConnected = <String>{};
+    for (final d in devices) {
+      final n = d['name'] as String?;
+      if (n == null || n.isEmpty) continue;
+      nextBound.add(n);
+      if (d['running'] == true && d['connected'] == true) nextConnected.add(n);
+    }
+    if (nextBound.isEmpty && rec['name'] is String && (rec['name'] as String).isNotEmpty) {
+      final n = rec['name'] as String;
+      nextBound.add(n);
+      if (st['running'] == true && st['connected'] == true) nextConnected.add(n);
+    }
     final now = DateTime.now();
     ringingUntil.removeWhere((_, until) => !until.isAfter(now));
     if (!mounted) return;
     setState(() {
       perms = p;
-      boundName = rec['name'] as String?;
-      boundConnected = st['running'] == true && st['connected'] == true;
+      boundNames = nextBound;
+      connectedBoundNames = nextConnected;
       found = mergeNearby(found, ownOnly);
     });
   }
@@ -148,20 +162,22 @@ class _FindRecordersPageState extends State<FindRecordersPage> {
     final t = Theme.of(context), cs = t.colorScheme, l = AppLocalizations.of(context);
     final small = t.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant);
 
-    // Ensure the currently connected bound LR-* recorder appears even before a scan response arrives.
+    // Ensure every currently connected bound LR-* recorder appears even before a scan response arrives.
     final rows = <Map>[...found];
-    if (boundConnected && isOwnRecorderName(boundName) && !rows.any((r) => r['name'] == boundName)) {
-      rows.insert(0, {
-        'name': boundName,
-        'address': null,
-        'rssi': -50,
-        'state': 3,
-        'mv': -1,
-        'card': -1,
-        'busy': false,
-        'gone': false,
-        'nearest': false,
-      });
+    for (final bn in connectedBoundNames.toList().reversed) {
+      if (isOwnRecorderName(bn) && !rows.any((r) => r['name'] == bn)) {
+        rows.insert(0, {
+          'name': bn,
+          'address': null,
+          'rssi': -50,
+          'state': 3,
+          'mv': -1,
+          'card': -1,
+          'busy': false,
+          'gone': false,
+          'nearest': false,
+        });
+      }
     }
 
     return ListView(
@@ -198,8 +214,8 @@ class _FindRecordersPageState extends State<FindRecordersPage> {
     final state = (d['state'] as int?) ?? -1;
     final rssi = (d['rssi'] as int?) ?? -100;
     final gone = d['gone'] == true;
-    final isBound = name == boundName;
-    final isBoundLive = isBound && boundConnected;
+    final isBound = boundNames.contains(name);
+    final isBoundLive = connectedBoundNames.contains(name);
     final busyOther = !isBoundLive && (d['busy'] == true || (state >= 0 && state & 2 != 0));
     final boundOrClaimed = state >= 0 && (state & 0x41) != 0;
     final canUnpaired = !gone && !busyOther && state >= 0 && (state & 0x41) == 0;

@@ -307,7 +307,7 @@ class _RecorderPageState extends State<RecorderPage> {
         if (atLimit)
           Padding(
             padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
-            child: Text(l.deviceLimitBanner(devices.length, Recorder.maxBoundDevices), style: small),
+            child: Text(l.deviceLimitReached(Recorder.maxBoundDevices), style: small),
           ),
         const SizedBox(height: 12),
         FilledButton.icon(

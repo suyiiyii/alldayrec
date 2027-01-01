@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -250,5 +251,96 @@ class MultiDeviceConcurrencyTest {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
             RecorderService.resolveFgsType(micActive = false, bleActive = false, hasMicPermission = true, hasBlePermission = true),
         )
+    }
+
+    @Test
+    fun staleBeanLiveMarkerFromFourHoursAgoNeverPreemptsCurrentPhoneMicLivePiece() {
+        val dir = tmp.newFolder("p14")
+        val now = 1_800_000_000_000L
+        val fourHoursAgo = now - 4L * 3_600_000L
+        val at = "@"
+        // D3200 has an old liveFrom from 4h+ ago (BeanSync never clears it) and just synced a 4h-old backlog piece.
+        val beanBacklog = File(dir, "${fourHoursAgo}${at}D3200-AAAA.ogg").apply { writeBytes(byteArrayOf(1)) }
+        val micLive = File(dir, "${now - 5_000L}_g6.ogg").apply { writeBytes(byteArrayOf(1)) }
+
+        val ordered = Uploader.prioritizeQueue(
+            q = listOf(beanBacklog, micLive),
+            holdOf = { null },
+            liveFromOf = { if (it == "D3200-AAAA") fourHoursAgo - 60_000L else null },
+            nowMs = now,
+        )
+        assertEquals(listOf(micLive, beanBacklog), ordered)
+    }
+
+    @Test
+    fun notificationHeadlineNeverShowsPausedWhilePhoneMicOrAnotherDeviceRecords() {
+        val now = 1_800_000_000_000L
+        val str: (Int, Array<out Any?>) -> String = { id, args -> "$id:${args.joinToString(",")}" }
+        // Primary LR is paused, but phone mic is actively recording -> must NOT show paused headline.
+        val withMic = mapOf(
+            "running" to true,
+            "connected" to true,
+            "pausedUntil" to (now + 300_000L),
+            "mic" to mapOf("running" to true),
+            "devices" to listOf(
+                mapOf("name" to "LR-P1-1111", "kind" to "lr", "connected" to true, "pausedUntil" to (now + 300_000L)),
+            ),
+        )
+        assertNull(RecorderService.headline(withMic, now, str))
+
+        // No mic, LR-1 paused, but D3200-2 connected & recording -> must NOT show paused headline.
+        val withOtherHw = mapOf(
+            "running" to true,
+            "connected" to true,
+            "pausedUntil" to (now + 300_000L),
+            "mic" to mapOf("running" to false),
+            "devices" to listOf(
+                mapOf("name" to "LR-P1-1111", "kind" to "lr", "connected" to true, "pausedUntil" to (now + 300_000L)),
+                mapOf("name" to "D3200-2222", "kind" to "bean", "connected" to true, "pausedUntil" to 0L, "hw" to mapOf("recording" to true)),
+            ),
+        )
+        assertNull(RecorderService.headline(withOtherHw, now, str))
+
+        // All active sources paused (mic off, only LR-1 connected & paused) -> shows paused headline.
+        val allPaused = mapOf(
+            "running" to true,
+            "connected" to true,
+            "pausedUntil" to (now + 300_000L),
+            "mic" to mapOf("running" to false),
+            "devices" to listOf(
+                mapOf("name" to "LR-P1-1111", "kind" to "lr", "connected" to true, "pausedUntil" to (now + 300_000L)),
+            ),
+        )
+        assertTrue(RecorderService.headline(allPaused, now, str)!!.startsWith("${R.string.notice_paused_title}:5"))
+    }
+
+    @Test
+    fun beanWifiMutexUsesUniqueLeasesAndWidgetSourceSupportsBoth() {
+        BeanWifiMutex.reset()
+        val lease1 = BeanWifiMutex.acquire("D3200-1111")
+        assertNotNull(lease1)
+        assertEquals(lease1, BeanWifiMutex.acquire("D3200-1111", lease = lease1))
+        assertNull(BeanWifiMutex.acquire("D3200-2222"))
+        // Wrong lease cannot release
+        BeanWifiMutex.release("D3200-1111", lease = "stale-lease")
+        assertEquals("D3200-1111", BeanWifiMutex.holder())
+        BeanWifiMutex.release("D3200-1111", lease = lease1)
+        assertNull(BeanWifiMutex.holder())
+
+        // P1-3: activeSource="both" resolves cleanly without returning sourceUnknown
+        assertEquals("mic", WidgetTogglePlanner.resolveSource(prefsSource = "mic", snapshotSource = "mic", activeSource = "both"))
+        assertEquals("ble", WidgetTogglePlanner.resolveSource(prefsSource = "ble", snapshotSource = "ble", activeSource = "both"))
+    }
+
+    @Test
+    fun todayLedgerPreservesPreUpgradeSameDaySecondsAlongsideNewIntervals() {
+        val base = 1_767_312_000_000L
+        val dayKey = "2026-01-02"
+        val ledger = TodayLedger(dayFormatter = { dayKey }, dayStartResolver = { base })
+        ledger.restoreDeleted(mapOf(dayKey to 1800.0))
+        ledger.restoreDeletedIntervals(mapOf(dayKey to listOf(longArrayOf(base, base + 60_000L))))
+        // 1800s pre-upgrade base + 60s new interval = 1860s (never dropped to 60s)
+        assertEquals(1860, ledger.secondsForDay(dayKey))
+        assertEquals(1800.0, ledger.snapshotLegacyDeleted()[dayKey]!!, 0.001)
     }
 }

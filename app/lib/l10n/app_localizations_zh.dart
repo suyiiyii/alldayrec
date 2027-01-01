@@ -2250,7 +2250,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get alreadyAdded => '已添加';
 
   @override
-  String get deviceDisabled => '未启用';
+  String get deviceDisabled => '已关闭';
 
   @override
   String get deviceEnableSwitch => '连接这台设备';
@@ -2260,14 +2260,14 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String multiSourcesRecording(Object count) {
-    return '$count 个来源同时录音中';
+    return '$count 个设备正在录音';
   }
 
   @override
   String activeSourcesCount(Object count) {
-    return '$count 路';
+    return '$count 个在录';
   }
 
   @override
-  String get phoneMicToggleSub => '可与录音硬件同时开启，互不影响';
+  String get phoneMicToggleSub => '可与录音设备同时开启，互不影响';
 }

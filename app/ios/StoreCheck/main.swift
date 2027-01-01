@@ -2027,6 +2027,29 @@ do {
   let noCred = MicKillRecovery.launchPlan(micEnabled: true, enabledBleDevices: ["D3200-AAAA"], hasCredentials: false, foreground: true)
   check(noCred.restoreBleDevices, [], "signed-out launch restores no BLE devices")
   check(noCred.micAction, .clearStale, "signed-out launch clears stale mic state")
+
+  // P1-4: Stale 4h-old liveFrom marker + 4h-old D3200 offline backlog must NEVER preempt current phone mic live piece
+  let fourHoursAgo = now - 4 * 3_600_000
+  let beanBacklog = URL(fileURLWithPath: "/q/\(fourHoursAgo)" + "@" + "D3200-AAAA.ogg")
+  let micNow = URL(fileURLWithPath: "/q/\(now - 5_000)_g6_16000.ogg")
+  let p14 = Store.prioritizeQueue(
+    [beanBacklog, micNow],
+    holdOf: { _ in nil },
+    liveFromOf: { $0 == "D3200-AAAA" ? fourHoursAgo - 60_000 : nil },
+    nowMs: now
+  ).map(\.lastPathComponent)
+  check(p14, [micNow.lastPathComponent, beanBacklog.lastPathComponent], "stale 4h liveFrom never lets D3200 backlog preempt phone mic live")
+
+  // P2: BeanWifiMutex lease prevents stale release
+  BeanWifiMutex.reset()
+  let lease = BeanWifiMutex.acquire("D3200-AAAA")
+  check(lease != nil, true, "lease acquire succeeds")
+  check(BeanWifiMutex.acquire("D3200-AAAA", lease: lease), lease, "same lease re-acquires idempotently")
+  check(BeanWifiMutex.acquire("D3200-BBBB"), nil, "second bean blocked")
+  BeanWifiMutex.release("D3200-AAAA", lease: "wrong-lease")
+  check(BeanWifiMutex.holder(), "D3200-AAAA", "stale lease cannot release")
+  BeanWifiMutex.release("D3200-AAAA", lease: lease)
+  check(BeanWifiMutex.holder(), nil, "matching lease releases")
 }
 
 print("storecheck ok")

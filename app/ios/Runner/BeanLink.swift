@@ -69,9 +69,17 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
   /// Wi-Fi fast transfer asked for (Recorder's beanWifi, the device page): BeanSync's next pass takes it
   @Shared var wifiWanted = false { didSet { if wifiWanted { slowWake.signal() } } }
+  @Shared var wifiLease: String? = nil
   /// Manual slow-BLE teardown reconnect asked for (Recorder's beanSlowReconnect): BeanSync's next pass takes it
   @Shared private var slowReconnectWanted = false
   @Shared private var wifi: BeanWifi?  // while there is one, BeanSync's bytes go over it
+
+  private func releaseWifiLock() {
+    let lease = wifiLease
+    wifiLease = nil
+    if let lease { BeanWifiMutex.release(name, lease: lease) }
+    if BeanWifiMutex.holder() == nil { Awake.hold("bean", false) }
+  }
   private var wifiHeard = false  // on q: an advertisement of the bean logged in this fast transfer (bean_wifi_ble)
   @Shared private var back = false  // the app in the background (away())
   private var wifiTask = UIBackgroundTaskIdentifier.invalid  // on main: wentBack()'s, until find() asks for the bean again
@@ -186,7 +194,19 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
 
   func stop() {
     on = false
-    wifiLeave()
+    // Offload hotspot teardown (text("FINISH") + getConfiguredSSIDs wait up to 15 s) off the caller/main thread.
+    let activeWifi = wifi
+    wifi = nil
+    let lease = wifiLease
+    wifiLease = nil
+    let devName = name
+    if activeWifi != nil || lease != nil {
+      DispatchQueue.global(qos: .userInitiated).async {
+        activeWifi?.close()
+        if let lease { BeanWifiMutex.release(devName, lease: lease) }
+        if BeanWifiMutex.holder() == nil { Awake.hold("bean", false) }
+      }
+    }
     access?.close()
     slowWake.signal()
     DispatchQueue.main.async { [self] in observers.forEach { NotificationCenter.default.removeObserver($0) }; observers = [] }
@@ -541,11 +561,12 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8], config: BeanHotspotConfig) throws {
     try checkAccess()
-    guard BeanWifiMutex.tryAcquire(name) else {
+    guard let lease = BeanWifiMutex.acquire(name, lease: wifiLease) else {
       let other = BeanWifiMutex.holder()
       log("bean_wifi_busy", "另一台录音设备（\(other ?? "?")）正在 Wi-Fi 快传，先继续蓝牙传输", "warn", ["holder": other ?? NSNull()], nil)
       throw Bean.Fail("another bean holds Wi-Fi fast transfer (\(other ?? "?"))", note: "beanWifiOtherBusy")
     }
+    wifiLease = lease
     q.sync { wifiHeard = false }
     let w = BeanWifi(device: name, ssid: ssid, password: password, hotspotConfig: config)
     w.onStep = { [weak self] step, n in self?.sync.wifiAt(["step": step, "try": n]) }
@@ -553,9 +574,10 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     do { try w.open(endpoint) } catch { wifiLeave(); throw error }
   }
   func wifiLeave() {
-    defer { BeanWifiMutex.release(name) }
-    wifi?.close()
+    let activeWifi = wifi
     wifi = nil
+    defer { releaseWifiLock() }
+    activeWifi?.close()
   }
   func wifiReconnect() throws {
     try checkAccess()

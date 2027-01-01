@@ -660,7 +660,7 @@
   "deviceDisabled": "Off",
   "deviceEnableSwitch": "Connect this recorder",
   "beanWifiOtherBusy": "Another recorder is using Wi‑Fi fast transfer. Wait until it finishes and try again.",
-  "multiSourcesRecording": "{count} sources recording",
-  "activeSourcesCount": "{count} active",
-  "phoneMicToggleSub": "Can run alongside hardware recorders"
+  "multiSourcesRecording": "{count} devices recording",
+  "activeSourcesCount": "{count} recording",
+  "phoneMicToggleSub": "Can run alongside your recorders"
 }

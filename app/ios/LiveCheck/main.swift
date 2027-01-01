@@ -1577,6 +1577,17 @@ do {
   var restored = TodayLedger()
   restored.restore(deletedIntervals: persisted)
   check(Int(restored.seconds(day: dayKey).rounded()), 15, "restored deleted intervals preserve union total")
+
+  // P2: Upgrade-day preservation — pre-upgrade legacy seconds survive alongside new intervals
+  var upgraded = TodayLedger()
+  upgraded.restore(deleted: [dayKey: 1800.0])
+  upgraded.restore(deletedIntervals: [dayKey: [[base, base + 60_000]]])
+  check(Int(upgraded.seconds(day: dayKey).rounded()), 1860, "upgrade-day preserves legacy base + new interval")
+  check(upgraded.persistedLegacyDeleted()[dayKey], 1800.0, "legacy base kept distinct for restarts")
+
+  // P1-3: WidgetToggleEvaluator.resolveSource supports concurrent 'both' without sourceUnknown
+  check(WidgetToggleEvaluator.resolveSource(prefsSource: "mic", snapshotSource: "mic", activeSource: "both"), "mic", "both resolves to mic")
+  check(WidgetToggleEvaluator.resolveSource(prefsSource: "ble", snapshotSource: "ble", activeSource: "both"), "ble", "both resolves to ble")
 }
 
 print("livecheck ok")

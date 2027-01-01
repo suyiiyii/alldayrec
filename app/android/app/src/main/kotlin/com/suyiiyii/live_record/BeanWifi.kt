@@ -35,20 +35,42 @@ import kotlin.concurrent.thread
  *  disturbing the active transfer, phone mic, or other BLE links. */
 object BeanWifiMutex {
     private var owner: String? = null
+    private var ownerLease: String? = null
+
+    /** Acquires the hotspot mutex for [device] and returns a unique lease id (or null if held by another device).
+     *  If [lease] matches the current lease for [device], reuses it idempotently (click-to-lock -> join). */
+    @Synchronized
+    fun acquire(device: String, lease: String? = null): String? {
+        if (device.isBlank()) return null
+        if (owner == null) {
+            val id = java.util.UUID.randomUUID().toString()
+            owner = device
+            ownerLease = id
+            return id
+        }
+        if (owner == device && (lease != null && lease == ownerLease)) {
+            return ownerLease
+        }
+        return null
+    }
 
     @Synchronized
     fun tryAcquire(device: String): Boolean {
         if (device.isBlank()) return false
-        if (owner == null || owner == device) {
+        if (owner == null) {
             owner = device
+            ownerLease = java.util.UUID.randomUUID().toString()
             return true
         }
-        return false
+        return owner == device
     }
 
     @Synchronized
-    fun release(device: String) {
-        if (owner == device) owner = null
+    fun release(device: String, lease: String? = null) {
+        if (owner != device) return
+        if (lease != null && ownerLease != lease) return
+        owner = null
+        ownerLease = null
     }
 
     @Synchronized
@@ -60,6 +82,7 @@ object BeanWifiMutex {
     @Synchronized
     fun reset() {
         owner = null
+        ownerLease = null
     }
 }
 

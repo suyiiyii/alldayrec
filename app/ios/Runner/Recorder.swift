@@ -363,9 +363,9 @@ enum Recorder {
         let boundDevices = BoundDeviceStore.list(defaults)
         let matched = boundDevices.first { (name != nil && $0.name == name) || (addr != nil && $0.address == addr) }
           ?? (addr == nil && name == nil ? boundDevices.first : nil)
-        let boundName = matched?.name ?? defaults.string(forKey: "bleName")
+        let boundName = matched?.name ?? (addr == nil && name == nil ? defaults.string(forKey: "bleName") : nil)
         let isBound = matched != nil
-        let activeLink = matched.flatMap { bleLinks[$0.name] } ?? link
+        let activeLink: BleLink? = matched != nil ? bleLinks[matched!.name] : (addr == nil && name == nil ? link : nil)
         let scan = nearby
         if isBound, let l = activeLink {
           let canFallback = addr != nil && scan != nil
@@ -419,7 +419,7 @@ enum Recorder {
         guard let name = a["name"] as? String, let address = a["address"] as? String else {
           return result(FlutterError(code: "repairNotFound", message: nil, details: nil))
         }
-        guard let l = bleLinks[name] ?? link else {
+        guard let l = bleLinks[name] else {
           return result(FlutterError(code: "notStarted", message: nil, details: nil))
         }
         if let err = l.repair(id: address, name: name) {
@@ -442,7 +442,7 @@ enum Recorder {
         guard let device = a["device"] as? String, Ble.isFull(device), !Bean.isBean(device) else {
           return result(FlutterError(code: "device_not_supported", message: nil, details: nil))
         }
-        guard let board = bleLinks[device] ?? link else { return result(FlutterError(code: "device_not_connected", message: nil, details: nil)) }
+        guard let board = bleLinks[device] else { return result(FlutterError(code: "device_not_connected", message: nil, details: nil)) }
         let expect = a["expect"] as? Bool ?? true, timeout = a["timeout"] as? Int ?? 10000
         Thread.detachNewThread {
           let (error, reply) = board.command(device, op, payload, expect, timeout)
@@ -453,7 +453,7 @@ enum Recorder {
         }
       case "boardAction":
         let device = a["device"] as? String ?? "", action = a["action"] as? String ?? ""
-        guard let board = bleLinks[device] ?? link else { return result(FlutterError(code: "device_not_connected", message: nil, details: nil)) }
+        guard let board = device.isEmpty ? link : bleLinks[device] else { return result(FlutterError(code: "device_not_connected", message: nil, details: nil)) }
         Thread.detachNewThread {
           let response = board.boardAction(device, action, a)
           DispatchQueue.main.async { result(response) }
@@ -486,17 +486,27 @@ enum Recorder {
       case "listen":  // the recorder's sound played on this phone as it comes (Listen.swift), or not; off when the app leaves the front
         let on = a["on"] as? Bool ?? false
         let target = a["device"] as? String
-        guard let l = target.flatMap({ !$0.isEmpty ? bleLinks[$0] : nil }) ?? link else {
+        let l: BleLink? = (target != nil && !target!.isEmpty) ? bleLinks[target!] : link
+        guard let l else {
           return result(on ? FlutterError(code: "notStarted", message: nil, details: nil) : nil)
         }
         do { try l.listen(on); result(nil) } catch { result(FlutterError(code: "listen", message: error.localizedDescription, details: nil)) }
       case "beanWifi":  // the bean's Wi-Fi fast transfer, by hand (#431): its session takes it before the next transfer
         let target = a["device"] as? String
-        guard let b = target.flatMap({ !$0.isEmpty ? beanLinks[$0] : nil }) ?? bean else {
+        let b: BeanLink? = (target != nil && !target!.isEmpty) ? beanLinks[target!] : bean
+        guard let b else {
           return result(FlutterError(code: "notStarted", message: nil, details: nil))
         }
         guard b.connected else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
-        if BeanWifiMutex.isBusyFor(b.name) {
+        let recording = b.hw["recording"] as? Bool == true
+        if !recording {
+          guard let lease = BeanWifiMutex.acquire(b.name, lease: b.wifiLease) else {
+            DeviceLog.app(b.name, "bean_wifi_ask", "要 Wi-Fi 快传（手动）：另一台设备正在快传", level: "warn",
+                          fields: ["holder": BeanWifiMutex.holder() ?? NSNull()])
+            return result("busy")
+          }
+          b.wifiLease = lease
+        } else if BeanWifiMutex.isBusyFor(b.name) {
           DeviceLog.app(b.name, "bean_wifi_ask", "要 Wi-Fi 快传（手动）：另一台设备正在快传", level: "warn",
                         fields: ["holder": BeanWifiMutex.holder() ?? NSNull()])
           return result("busy")
@@ -504,19 +514,20 @@ enum Recorder {
         b.wifiWanted = true  // while the bean records BeanSync logs bean_wifi_skip and goes on over BLE
         b.wifiStep = ["step": "asked"]  // until BeanSync's loop takes it: a BLE transfer under way stops first
         let vpn = BeanWifi.vpn()  // Shadowrocket's tunnel can take the socket (11-08): say so at the tap
-        let recording = b.hw["recording"] as? Bool == true
         DeviceLog.app(b.name, "bean_wifi_ask", "要 Wi-Fi 快传（手动）" + (vpn ? "；开着 VPN" : "") + (recording ? "；豆子在录音" : ""),
                       fields: ["vpn": vpn, "recording": recording])
         result(recording ? "recording" : vpn ? "vpn" : "ok")
       case "beanSlowReconnect":  // manual BLE 0.67x slow-mode teardown + 15–25 s delayed reconnect
         let target = a["device"] as? String
-        guard let b = target.flatMap({ !$0.isEmpty ? beanLinks[$0] : nil }) ?? bean else {
+        let b: BeanLink? = (target != nil && !target!.isEmpty) ? beanLinks[target!] : bean
+        guard let b else {
           return result(FlutterError(code: "notStarted", message: nil, details: nil))
         }
         result(b.askSlowReconnect())
       case "beanControl":
         let target = a["device"] as? String
-        guard let b = target.flatMap({ !$0.isEmpty ? beanLinks[$0] : nil }) ?? bean, b.connected else {
+        let b: BeanLink? = (target != nil && !target!.isEmpty) ? beanLinks[target!] : bean
+        guard let b, b.connected else {
           return result(FlutterError(code: "notConnected", message: nil, details: nil))
         }
         let action: BeanSync.Action
@@ -777,13 +788,22 @@ enum Recorder {
             "captureUpload": CaptureUploadStore.statusReport(defaults, activeCapture: activeCaptureParams)]
   }
 
-  /// 暂停 a connected recorder for `s` seconds (0: go on now): targets `device` when specified, else the primary
-  /// connected LR board or bean; false: none connected to pause.
+  /// 暂停 a connected recorder for `s` seconds (0: go on now): targets `device` when specified, else the exact
+  /// primary connected device matching `status()` (avoiding cross-device pause when both a bean and an LR exist).
   @discardableResult static func pause(_ s: Int, device: String? = nil) -> Bool {
     if let device, !device.isEmpty {
       if let l = bleLinks[device] { return (try? l.pause(s)) != nil }
       if let b = beanLinks[device] { return b.control(s == 0 ? .resume : .pause(s)) }
       return false
+    }
+    let bound = BoundDeviceStore.list(defaults)
+    for dev in bound {
+      if let l = bleLinks[dev.name], l.authorized && l.state["code"] as? String == "connected" {
+        return (try? l.pause(s)) != nil
+      }
+      if let b = beanLinks[dev.name], b.connected {
+        return b.control(s == 0 ? .resume : .pause(s))
+      }
     }
     if let l = link { return (try? l.pause(s)) != nil }
     if let b = bean { return b.control(s == 0 ? .resume : .pause(s)) }
@@ -1046,7 +1066,7 @@ enum Recorder {
     if let l = bleLinks.removeValue(forKey: name) { l.stop(); stopped = true }
     if let b = beanLinks.removeValue(forKey: name) { b.stop(); stopped = true }
     if stopped { defaults.set(now(), forKey: "end:\(tag)") }
-    if beanLinks.isEmpty { Awake.hold("bean", false) }
+    if BeanWifiMutex.holder() == nil || beanLinks.isEmpty { Awake.hold("bean", false) }
     defaults.set(anyActive, forKey: "active")
     syncWidgetRecordingState(feedback: nil)
     scheduleDrainAfterStop()
@@ -1066,7 +1086,7 @@ enum Recorder {
       beanLinks.removeValue(forKey: name)?.stop()
       defaults.set(ts, forKey: "end:\(Ble.tag(name))")
     }
-    if beanLinks.isEmpty { Awake.hold("bean", false) }
+    if BeanWifiMutex.holder() == nil || beanLinks.isEmpty { Awake.hold("bean", false) }
 
     if !wanted.isEmpty {
       upload()
@@ -1075,6 +1095,8 @@ enum Recorder {
       let support = queue.support
       let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
       for dev in bound where dev.enabled {
+        // Never reconnect a device currently undergoing DFU / SMP OTA when mic or another device toggles.
+        if Dfu.busy && (Dfu.activeDeviceName == nil || Dfu.activeDeviceName == dev.name) { continue }
         if dev.isBean {
           guard beanLinks[dev.name] == nil else { continue }
           defaults.removeObject(forKey: "end:\(Ble.tag(dev.name))")
@@ -1646,13 +1668,15 @@ enum Glance {
     clearLiveSummary(advanceFloor: false, completion: completion)
   }
 
+  private static var lastPauseTarget: String?
+
   static func run() {  // at launch, on main
     guard timer == nil else { return }
     GlanceSessionStore.save(currentSessionScope())
     Store.pieceCreated = { RecordingToday.pieceFinished($0) }
     RecordingToday.bootstrap(queue: Recorder.dir, archive: Recorder.archiveURL(), prefs: Recorder.defaults, now: Recorder.now())
     RecordingActions.pause = { s in
-      _ = await MainActor.run { Recorder.pause(s) }
+      _ = await MainActor.run { Recorder.pause(s, device: lastPauseTarget) }
       await performTick(urgent: true)
     }
     RecordingActions.mark = {
@@ -1913,8 +1937,19 @@ enum Glance {
       return candidate.hasLiveSummary ? candidate : nil
     }()
     let activeOwner = Recorder.hasCredentials ? Recorder.queue.key : nil
+    let devices = (s["devices"] as? [[String: Any]]) ?? []
+    let primaryDev = devices.first { $0["connected"] as? Bool == true } ?? devices.first { $0["running"] as? Bool == true }
+    lastPauseTarget = primaryDev?["name"] as? String
+    let anyUnpausedHwRecording = devices.contains { d in
+      let conn = d["connected"] as? Bool == true
+      let devPaused = (d["pausedUntil"] as? NSNumber)?.int64Value ?? 0 > now
+      let devHw = d["hw"] as? [String: Any]
+      let isBean = (d["kind"] as? String) == BoundDeviceStore.kindBean || (d["name"] as? String)?.hasPrefix("D3200-") == true
+      return conn && !devPaused && (!isBean || devHw?["recording"] as? Bool == true)
+    }
+    let effectivePausedUntil: Int64 = (source == "both" || anyUnpausedHwRecording) ? 0 : pausedUntil
     guard let mode = GlanceModel.mode(running: s["running"] as? Bool == true, source: source, connected: connected,
-                                      hwRecording: hw["recording"] as? Bool, pausedUntil: pausedUntil, now: now) else {
+                                      hwRecording: hw["recording"] as? Bool, pausedUntil: effectivePausedUntil, now: now) else {
       if let liveTalk = parsedTalk, liveTalk.hasLiveSummary {
         return RecordingAttributes.ContentState(mode: .recording, source: source, talk: liveTalk,
                                                 ownerKey: activeOwner, sessionGen: sessionGeneration)

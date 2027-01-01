@@ -4019,7 +4019,7 @@ abstract class AppLocalizations {
   /// No description provided for @deviceDisabled.
   ///
   /// In zh, this message translates to:
-  /// **'未启用'**
+  /// **'已关闭'**
   String get deviceDisabled;
 
   /// No description provided for @deviceEnableSwitch.
@@ -4037,19 +4037,19 @@ abstract class AppLocalizations {
   /// No description provided for @multiSourcesRecording.
   ///
   /// In zh, this message translates to:
-  /// **'{count} 个来源同时录音中'**
+  /// **'{count} 个设备正在录音'**
   String multiSourcesRecording(Object count);
 
   /// No description provided for @activeSourcesCount.
   ///
   /// In zh, this message translates to:
-  /// **'{count} 路'**
+  /// **'{count} 个在录'**
   String activeSourcesCount(Object count);
 
   /// No description provided for @phoneMicToggleSub.
   ///
   /// In zh, this message translates to:
-  /// **'可与录音硬件同时开启，互不影响'**
+  /// **'可与录音设备同时开启，互不影响'**
   String get phoneMicToggleSub;
 }
 

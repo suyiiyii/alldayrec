@@ -310,16 +310,50 @@ Map micStatusMap(Map status) {
   };
 }
 
-/// Counts active concurrent recording/connected sources (phone mic + running hardware links).
+/// Whether one hardware device map is genuinely recording right now: connected, not paused, and for D3200
+/// actively recording (`hw.recording == true`). Searching/disconnected/paused/idle/disabled devices never count.
+bool isDeviceActivelyRecording(Map d) {
+  if (d['enabled'] == false || d['running'] != true || d['connected'] != true) return false;
+  if (pauseLeftMin(d) > 0) return false;
+  final name = (d['name'] as String?) ?? '';
+  final isBean = d['kind'] == 'bean' || name.startsWith('D3200-');
+  final hw = (d['hw'] as Map?) ?? const {};
+  if (isBean) return hw['recording'] == true;
+  return true;
+}
+
+/// Counts sources that are genuinely recording right now (phone mic actively recording + connected, unpaused,
+/// actively recording hardware devices). Never counts searching, away, paused, idle D3200, or disabled devices.
 int activeSourceCount(Map status) {
-  final micOn = micStatusMap(status)['running'] == true;
+  final mic = micStatusMap(status);
+  final micRecording = mic['running'] == true && mic['retrying'] != true;
   final devs = status['devices'];
   if (devs is List) {
-    final hwOn = devs.whereType<Map>().where((d) => d['running'] == true).length;
-    return (micOn ? 1 : 0) + hwOn;
+    final hwRecording = devs.whereType<Map>().where(isDeviceActivelyRecording).length;
+    return (micRecording ? 1 : 0) + hwRecording;
   }
-  if (status['source'] == 'both') return 2;
-  return status['running'] == true ? 1 : 0;
+  if (status['source'] == 'both') {
+    final hwRecording = isDeviceActivelyRecording({
+      'running': status['running'],
+      'connected': status['connected'],
+      'pausedUntil': status['pausedUntil'],
+      'name': (status['hw'] as Map?)?['name'] ?? status['tag'],
+      'hw': status['hw'],
+    });
+    return (micRecording ? 1 : 0) + (hwRecording ? 1 : 0);
+  }
+  if (status['source'] == 'ble') {
+    return isDeviceActivelyRecording({
+      'running': status['running'],
+      'connected': status['connected'],
+      'pausedUntil': status['pausedUntil'],
+      'name': (status['hw'] as Map?)?['name'] ?? status['tag'],
+      'hw': status['hw'],
+    })
+        ? 1
+        : 0;
+  }
+  return micRecording ? 1 : 0;
 }
 
 ({IconData icon, Color color, IconData? battery, String? number, Color numberColor, bool spin, String line}) chipSpec(
@@ -337,6 +371,7 @@ int activeSourceCount(Map status) {
       line: l.multiSourcesRecording(activeCount),
     );
   }
+  final micOn = micStatusMap(s)['running'] == true;
   final hw = (s['hw'] as Map?) ?? {}, b = (hw['battery'] as num?)?.toInt(), pct = b == null ? null : '$b%';
   final charge = hwCharge(hw), chargeAnomaly = charge == 'usb_idle';
   final connected = s['connected'] == true, y = syncSpec(s);
@@ -349,11 +384,12 @@ int activeSourceCount(Map status) {
               ? Icons.battery_charging_full_rounded
               : batteryIcon(b);
   final low = b != null && b <= 20 ? cs.error : chargeAnomaly ? amber : cs.onSurfaceVariant;  // as batteryColor
-  if (!ble) {
+  // If no hardware is connected/syncing and phone mic is actively recording, never misreport Bluetooth "starting".
+  if (!ble || (micOn && !connected && y.phase != 'wifi' && y.totalKb == 0)) {
     return stopping
         ? (icon: Icons.mic_rounded, color: amber, battery: null, number: null, numberColor: low, spin: false,
             line: '${l.stopping} · ${l.waitingLastPieces(s['pending'] ?? 0)}')
-        : s['running'] == true
+        : (micOn || (!ble && s['running'] == true))
             ? (icon: Icons.mic_rounded, color: recordingRed, battery: null, number: null, numberColor: low, spin: false, line: l.recordingNow)
             : (icon: Icons.mic_off_rounded, color: cs.outline, battery: null, number: null, numberColor: low, spin: false, line: l.notRecording);
   }

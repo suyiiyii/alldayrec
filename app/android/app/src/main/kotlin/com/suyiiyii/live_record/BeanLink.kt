@@ -258,7 +258,14 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     internal fun trial(d: BluetoothDevice, a: Ownership) = connect(d, a)
     /** Wi-Fi fast transfer asked for (MainActivity's beanWifi, the device page): BeanSync's next pass takes it */
     @Volatile var wifiWanted = false
+    @Volatile var wifiLease: String? = null
     @Volatile private var wifi: BeanWifi? = null  // while there is one, BeanSync's bytes go over it
+
+    fun releaseWifiLock() {
+        val lease = wifiLease
+        wifiLease = null
+        if (lease != null) BeanWifiMutex.release(name, lease)
+    }
     private val adapter = ctx.getSystemService(BluetoothManager::class.java).adapter
     @Volatile private var on = true
     @Volatile private var gatt: BluetoothGatt? = null
@@ -341,11 +348,13 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         override fun wifiJoin(ssid: String, password: String, endpoint: ByteArray, timeoutMs: Long, packetGapMs: Int) {
             // the BLE link goes meanwhile (the bean drops it): its GONE waits in `notes` for the way back, which ends the session
             checkAccess()
-            if (!BeanWifiMutex.tryAcquire(name)) {
+            val lease = BeanWifiMutex.acquire(name, lease = wifiLease)
+            if (lease == null) {
                 val other = BeanWifiMutex.holder()
                 log("bean_wifi_busy", "另一台录音设备（${other ?: "?"}）正在 Wi-Fi 快传，先继续蓝牙传输", "warn", mapOf("holder" to other), null)
                 throw Bean.Fail("another bean holds Wi-Fi fast transfer ($other)", "beanWifiOtherBusy")
             }
+            wifiLease = lease
             val w = BeanWifi(ssid, password, AndroidNet(ctx) { k, t, l, f -> log(k, t, l, f, null) },
                 packetGapMs = packetGapMs) { k, t, l, f -> log(k, t, l, f, null) }
             w.onStep = { step, n -> sync.wifiAt(mapOf("step" to step, "try" to n)) }
@@ -355,7 +364,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         override fun wifiLeave() {
             try { wifi?.close() } finally {
                 wifi = null
-                BeanWifiMutex.release(name)
+                releaseWifiLock()
             }
         }
         override fun wifiReconnect() { checkAccess(); (wifi ?: throw IOException("no Wi-Fi socket")).reconnect() }
@@ -402,7 +411,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         gatt?.disconnect()
         wifi?.close()
         wifi = null
-        BeanWifiMutex.release(name)
+        releaseWifiLock()
         access?.close()
     }
 

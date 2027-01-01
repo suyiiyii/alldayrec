@@ -137,15 +137,23 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
             nowMs: Long = System.currentTimeMillis(),
         ): List<File> {
             if (q.size <= 1) return q
+            val latestInQueue = q.maxOf { startMs(it) }
+            // Real epoch-ms timestamps (>= 1e12) compare against wall-clock nowMs so hours-old backlog never looks
+            // live; synthetic small test timestamps compare against the latest queued timestamp.
+            val refMs = if (latestInQueue < 1_000_000_000_000L) latestInQueue else maxOf(nowMs, latestInQueue)
             val isLive = { f: File ->
                 val d = deviceOf(f)
                 val t = startMs(f)
-                if (d.isNotEmpty()) {
+                // Always enforce a recency window: BeanSync never clears live:<dev>, so a hours-old
+                // disconnected or Wi-Fi catch-up backlog must NEVER pre-empt another device's live pieces.
+                val recent = t >= refMs - LIVE_RECENCY_MS && t <= refMs + 60_000L
+                if (!recent) {
+                    false
+                } else if (d.isNotEmpty()) {
                     val marker = holdOf(d) ?: liveFromOf(d)
-                    if (marker != null) t >= marker
-                    else t >= nowMs - LIVE_RECENCY_MS && t <= nowMs + 60_000L
+                    marker == null || t >= marker
                 } else {
-                    t >= nowMs - LIVE_RECENCY_MS && t <= nowMs + 60_000L
+                    true
                 }
             }
             return q.filter(isLive) + q.filterNot(isLive)

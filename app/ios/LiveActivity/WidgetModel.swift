@@ -469,17 +469,22 @@ enum WidgetToggleEvaluator {
   ) -> String? {
     func norm(_ raw: String?) -> String? {
       let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      return (s == "mic" || s == "ble") ? s : nil
+      return (s == "mic" || s == "ble" || s == "both") ? s : nil
     }
     let p = norm(prefsSource)
     let snap = norm(snapshotSource)
     let act = norm(activeSource)
+    // Multi-source active ("both": phone mic + hardware running together) is compatible with either target;
+    // prefer the persisted/snapshot target (defaulting to "mic" when toggling phone mic).
+    let effAct = act == "both" ? (p ?? snap ?? "mic") : act
+    let effSnap = snap == "both" ? (p ?? effAct ?? "mic") : snap
+    let effP = p == "both" ? (effSnap ?? effAct ?? "mic") : p
     var present = Set<String>()
-    if let p { present.insert(p) }
-    if let snap { present.insert(snap) }
-    if let act { present.insert(act) }
+    if let effP { present.insert(effP) }
+    if let effSnap { present.insert(effSnap) }
+    if let effAct { present.insert(effAct) }
     guard present.count == 1, let only = present.first else { return nil }
-    if only == "mic" && p != "mic" { return nil }
+    if only == "mic" && effP != "mic" { return nil }
     return only
   }
 

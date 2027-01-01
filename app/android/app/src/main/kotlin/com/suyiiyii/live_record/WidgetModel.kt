@@ -365,19 +365,24 @@ object WidgetTogglePlanner {
     ): String? {
         fun norm(raw: String?): String? {
             val s = raw?.trim().orEmpty()
-            return if (s == "mic" || s == "ble") s else null
+            return if (s == "mic" || s == "ble" || s == "both") s else null
         }
         val p = norm(prefsSource)
         val snap = norm(snapshotSource)
         val act = norm(activeSource)
+        // Multi-source active ("both": phone mic + hardware running together) is compatible with either target;
+        // prefer the persisted/snapshot target (defaulting to "mic" when toggling phone mic).
+        val effAct = if (act == "both") (p ?: snap ?: "mic") else act
+        val effSnap = if (snap == "both") (p ?: effAct ?: "mic") else snap
+        val effP = if (p == "both") (effSnap ?: effAct ?: "mic") else p
         val present = buildSet {
-            if (p != null) add(p)
-            if (snap != null) add(snap)
-            if (act != null) add(act)
+            if (effP != null) add(effP)
+            if (effSnap != null) add(effSnap)
+            if (effAct != null) add(effAct)
         }
         if (present.size != 1) return null
         val only = present.first()
-        if (only == "mic" && p != "mic") return null
+        if (only == "mic" && effP != "mic") return null
         return only
     }
 

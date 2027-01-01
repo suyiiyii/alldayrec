@@ -167,10 +167,21 @@ class RecorderService : Service() {
             }
         }
 
-        /** What goes first, over the notice()'s title: a pause (已暂停录音 · 还剩 4 分钟) or the recorder's low battery. */
+        /** What goes first, over the notice()'s title: a pause (已暂停录音 · 还剩 4 分钟) only when ALL active sources
+         *  are paused (never while phone mic or another connected hardware is actively recording), or low battery. */
         fun headline(s: Map<String, Any?>, now: Long, str: (Int, Array<out Any?>) -> String, lowBatteryPct: Int = LOW_BATTERY): String? {
             val paused = (s["pausedUntil"] as Long? ?: 0L) - now
-            if (s["running"] == true && paused > 0) return str(R.string.notice_paused_title, arrayOf((paused + 59_999) / 60_000))
+            val micRunning = (s["mic"] as Map<*, *>?)?.get("running") == true
+            val devices = (s["devices"] as List<*>?)?.filterIsInstance<Map<*, *>>().orEmpty()
+            val anyUnpausedHwRecording = devices.any { d ->
+                val conn = d["connected"] == true
+                val devPaused = ((d["pausedUntil"] as? Number)?.toLong() ?: 0L) > now
+                val hw = d["hw"] as? Map<*, *>
+                val isBean = d["kind"] == BoundDeviceStore.KIND_BEAN || ((d["name"] as? String)?.startsWith("D3200-") == true)
+                conn && !devPaused && (!isBean || hw?.get("recording") == true)
+            }
+            val allActivePaused = !micRunning && !anyUnpausedHwRecording
+            if (s["running"] == true && paused > 0 && allActivePaused) return str(R.string.notice_paused_title, arrayOf((paused + 59_999) / 60_000))
             val battery = (s["hw"] as Map<*, *>?)?.get("battery") as Number?
             if (s["running"] == true && s["connected"] == true && battery != null && battery.toInt() <= lowBatteryPct)
                 return str(R.string.notice_battery_low, arrayOf(battery))
@@ -656,8 +667,10 @@ class RecorderService : Service() {
         if (startedAt == 0L) startedAt = System.currentTimeMillis()
 
         // Start any enabled device that does not yet have an active link.
+        // Skip any device currently undergoing DFU / SMP OTA so opening mic or toggling another device never interrupts OTA.
         // Never touch Slicer.tag (onName is a no-op so phone mic pieces stay un-tagged).
         for (dev in wantedEnabled.values) {
+            if (Dfu.busy && (Dfu.activeDeviceName == null || Dfu.activeDeviceName == dev.name)) continue
             if (dev.isBean) {
                 if (!beanLinks.containsKey(dev.name)) {
                     prefs.edit().remove("end:${Ble.tag(dev.name)}").remove("end:${dev.name}").apply()
@@ -874,9 +887,18 @@ class RecorderService : Service() {
         }
 
         // Stage 2: Android 14+ dynamically combines MICROPHONE | CONNECTED_DEVICE by permissions & active streams.
-        val fgError = promoteForegroundForState(wantMic = wantMic, wantBle = wantBle)
+        // On background recovery, if MICROPHONE|CONNECTED_DEVICE is refused by Android 14+ background-mic policy,
+        // gracefully fall back to CONNECTED_DEVICE alone so bound hardware still reconnects while mic awaits foreground.
+        var effectiveMic = wantMic
+        var fgError = promoteForegroundForState(wantMic = effectiveMic, wantBle = wantBle)
+        if (fgError != null && effectiveMic && wantBle) {
+            Log.w("live-record", "Stage 2 combined FGS refused (${fgError.message}); falling back to CONNECTED_DEVICE only")
+            DeviceLog.app(DeviceLog.mine(), "mic_bg_fallback", "后台恢复麦克风被系统拒绝，已先恢复硬件连接，打开 App 后可继续手机麦", "warn")
+            effectiveMic = false
+            fgError = promoteForegroundForState(wantMic = false, wantBle = true)
+        }
         if (fgError != null) {
-            Log.w("live-record", "Stage 2 startForeground refused (mic=$wantMic ble=$wantBle): ${fgError.message}")
+            Log.w("live-record", "Stage 2 startForeground refused (mic=$effectiveMic ble=$wantBle): ${fgError.message}")
             if (!anyActive()) {
                 prefs.edit().putBoolean("active", false).apply()
                 AllDayRecWidgetUpdater.syncNativeState(this, feedback = getString(R.string.widget_feedback_open_app_to_start))
@@ -887,7 +909,7 @@ class RecorderService : Service() {
         }
 
         val uploads = ensureUploader(prefs, dir)
-        if (wantMic && hasMicPermission()) startMicLocked(prefs, dir, uploads)
+        if (effectiveMic && hasMicPermission()) startMicLocked(prefs, dir, uploads)
         syncDevicesLocked(prefs, dir, uploads)
         updateActiveFlags(prefs)
         refresh()
@@ -1025,6 +1047,7 @@ class RecorderService : Service() {
         val spec: LiveSummaryNotificationSpec,
         val paused: Boolean,
         val pausable: Boolean,
+        val pauseTarget: String?,
         val pauseS: Int,
         val marked: String?,
         val uploadingOnly: Boolean,
@@ -1082,11 +1105,19 @@ class RecorderService : Service() {
         val marked = markedAt.takeIf { now - it < 60_000 }?.let {
             getString(R.string.notice_marked, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(it)))
         }
+        val devices = (s["devices"] as List<*>?)?.filterIsInstance<Map<*, *>>().orEmpty()
+        val primaryDev = devices.firstOrNull { it["connected"] == true } ?: devices.firstOrNull { it["running"] == true }
+        val pauseTarget = primaryDev?.get("name") as? String
+        val targetPaused = ((primaryDev?.get("pausedUntil") as? Number)?.toLong() ?: (s["pausedUntil"] as? Long ?: 0L)) > now
+        val targetBean = pauseTarget?.let { beanLinks[it] }
+        val targetConnected = primaryDev?.get("connected") == true || (primaryDev == null && s["connected"] == true)
+        val targetPausable = anyActive() && targetConnected &&
+            (targetBean == null || targetBean.hw["recording"] == true || targetPaused)
         return Shown(
             spec = spec,
-            paused = (s["pausedUntil"] as Long? ?: 0L) > now,
-            pausable = anyActive() && s["connected"] == true &&
-                (bean == null || bean?.hw?.get("recording") == true || (s["pausedUntil"] as Long? ?: 0L) > now),
+            paused = targetPaused,
+            pausable = targetPausable,
+            pauseTarget = pauseTarget,
             pauseS = cu.pauseS,
             marked = marked,
             uploadingOnly = !anyActive(),
@@ -1167,7 +1198,7 @@ class RecorderService : Service() {
                     val isZh = Locale.getDefault().language.startsWith("zh")
                     val pauseLabel = if (n.paused) getString(R.string.action_resume)
                         else pauseActionLabel(n.pauseS, getString(R.string.action_pause), isZh)
-                    addAction(actionText(pauseLabel, "pause", if (n.paused) 0 else n.pauseS))
+                    addAction(actionText(pauseLabel, "pause", if (n.paused) 0 else n.pauseS, n.pauseTarget))
                 }
                 if (!n.uploadingOnly) {
                     addAction(actionText(getString(R.string.action_mark), "mark", 0))
@@ -1175,9 +1206,18 @@ class RecorderService : Service() {
             }.build()
     }
 
-    private fun actionText(label: String, what: String, s: Int) = Notification.Action.Builder(null, label,
-        PendingIntent.getService(this, what.hashCode() + s + RecordingAccount.epoch(this).hashCode(), RecordingAccount.intent(this).setAction(what).putExtra("s", s),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)).build()
+    private fun actionText(label: String, what: String, s: Int, device: String? = null) = Notification.Action.Builder(
+        null,
+        label,
+        PendingIntent.getService(
+            this,
+            what.hashCode() + s + (device?.hashCode() ?: 0) + RecordingAccount.epoch(this).hashCode(),
+            RecordingAccount.intent(this).setAction(what).putExtra("s", s).apply {
+                if (!device.isNullOrBlank()) putExtra("device", device)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        ),
+    ).build()
 
     private fun disconnect() {
         draining = null

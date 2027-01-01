@@ -603,8 +603,16 @@ final class BeanWifi {
     return b
   }
 
+  private let closeLock = NSLock()
+  private var closed = false
+
   /// FINISH (the SDK's goodbye), the socket closed and the hotspot forgotten: iOS goes back to the Wi-Fi it had.
+  /// Idempotent and safe to invoke off the main thread without duplicating hotspot removal or logs.
   func close() {
+    closeLock.lock()
+    if closed { closeLock.unlock(); return }
+    closed = true
+    closeLock.unlock()
     try? text("FINISH")
     ws?.cancel(); ws = nil
     udp?.stop(); udp = nil

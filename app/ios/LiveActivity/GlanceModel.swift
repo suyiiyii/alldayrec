@@ -1274,7 +1274,7 @@ struct TodayLedger: Equatable {
 
   mutating func restore(deleted values: [String: Double]) {
     var filtered: [String: Double] = [:]
-    for (k, v) in values where v > 0 && (deletedIntervals[k]?.isEmpty ?? true) {
+    for (k, v) in values where v > 0 {
       filtered[k] = v
     }
     deleted = filtered
@@ -1287,10 +1287,13 @@ struct TodayLedger: Equatable {
       let merged = Self.mergeIntervals(ivs)
       if !merged.isEmpty {
         restored[k] = merged
-        deleted.removeValue(forKey: k)
       }
     }
     deletedIntervals = restored
+  }
+
+  func persistedLegacyDeleted() -> [String: Double] {
+    deleted.filter { $0.value > 0 }
   }
 
   func persistedDeletedIntervals() -> [String: [[Int64]]] {

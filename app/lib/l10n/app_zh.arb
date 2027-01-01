@@ -1228,20 +1228,20 @@
     }
   },
   "alreadyAdded": "已添加",
-  "deviceDisabled": "未启用",
+  "deviceDisabled": "已关闭",
   "deviceEnableSwitch": "连接这台设备",
   "beanWifiOtherBusy": "另一台录音设备正在 Wi‑Fi 快传，请等它传完再试",
-  "multiSourcesRecording": "{count} 个来源同时录音中",
+  "multiSourcesRecording": "{count} 个设备正在录音",
   "@multiSourcesRecording": {
     "placeholders": {
       "count": {}
     }
   },
-  "activeSourcesCount": "{count} 路",
+  "activeSourcesCount": "{count} 个在录",
   "@activeSourcesCount": {
     "placeholders": {
       "count": {}
     }
   },
-  "phoneMicToggleSub": "可与录音硬件同时开启，互不影响"
+  "phoneMicToggleSub": "可与录音设备同时开启，互不影响"
 }

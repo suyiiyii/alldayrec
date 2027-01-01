@@ -51,8 +51,9 @@ enum RecordingToday {
         }
       }
     }
+    let hasLegacyBase = prefs.object(forKey: "glanceLegacyBase") != nil
     var persisted: [String: Double] = [:]
-    if let d = prefs.dictionary(forKey: "glanceDeleted") {
+    if let d = prefs.dictionary(forKey: hasLegacyBase ? "glanceLegacyBase" : "glanceDeleted") {
       for (k, v) in d { if let n = v as? NSNumber { persisted[k] = n.doubleValue } }
     }
     // One-time migration from the old single-day base (glanceDayBase / glanceDayBaseS).
@@ -61,6 +62,10 @@ enum RecordingToday {
       if v > 0 { persisted[old, default: 0] += v }
       prefs.removeObject(forKey: "glanceDayBase")
       prefs.removeObject(forKey: "glanceDayBaseS")
+    }
+    if !hasLegacyBase {
+      // Freeze pre-upgrade same-day seconds into glanceLegacyBase so new intervals never wipe or double-count them.
+      prefs.set(persisted, forKey: "glanceLegacyBase")
     }
     lock.lock()
     guard activeQueue == queue else { lock.unlock(); return }
@@ -131,10 +136,12 @@ enum RecordingToday {
       ledger.pruneDeleted()
       let snapshot = ledger.persistedDeletedTotals()
       let intervalSnap = ledger.persistedDeletedIntervals()
+      let legacySnap = ledger.persistedLegacyDeleted()
       let prefs = userDefaults
       lock.unlock()
       prefs?.set(snapshot, forKey: "glanceDeleted")
       prefs?.set(intervalSnap, forKey: "glanceDeletedIntervals")
+      prefs?.set(legacySnap, forKey: "glanceLegacyBase")
     }
   }
 }

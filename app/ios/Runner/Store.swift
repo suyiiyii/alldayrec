@@ -1210,22 +1210,45 @@ struct MicInterruptNotice: Equatable {
 enum BeanWifiMutex {
   private static let lock = NSLock()
   private static var owner: String?
+  private static var ownerLease: String?
+
+  /// Acquires the hotspot mutex for `device` and returns a unique lease id (or nil if held by another device).
+  /// Passing the current `lease` for `device` reuses the lease idempotently (click-to-lock -> join).
+  static func acquire(_ device: String, lease: String? = nil) -> String? {
+    guard !device.isEmpty else { return nil }
+    lock.lock()
+    defer { lock.unlock() }
+    if owner == nil {
+      let id = UUID().uuidString
+      owner = device
+      ownerLease = id
+      return id
+    }
+    if owner == device, let lease, lease == ownerLease {
+      return ownerLease
+    }
+    return nil
+  }
 
   static func tryAcquire(_ device: String) -> Bool {
     guard !device.isEmpty else { return false }
     lock.lock()
     defer { lock.unlock() }
-    if owner == nil || owner == device {
+    if owner == nil {
       owner = device
+      ownerLease = UUID().uuidString
       return true
     }
-    return false
+    return owner == device
   }
 
-  static func release(_ device: String) {
+  static func release(_ device: String, lease: String? = nil) {
     lock.lock()
     defer { lock.unlock() }
-    if owner == device { owner = nil }
+    guard owner == device else { return }
+    if let lease, ownerLease != lease { return }
+    owner = nil
+    ownerLease = nil
   }
 
   static func holder() -> String? {
@@ -1244,6 +1267,7 @@ enum BeanWifiMutex {
     lock.lock()
     defer { lock.unlock() }
     owner = nil
+    ownerLease = nil
   }
 }
 
@@ -1339,16 +1363,21 @@ extension Store {
     nowMs: Int64
   ) -> [URL] {
     guard q.count > 1 else { return q }
+    let latestInQueue = q.compactMap { piece($0)?.start }.max() ?? nowMs
+    let refMs = latestInQueue < 1_000_000_000_000 ? latestInQueue : max(nowMs, latestInQueue)
     func isLive(_ f: URL) -> Bool {
       guard let p = piece(f) else { return false }
+      // Always enforce recency window: BeanSync never clears live:<dev>, so hours-old offline
+      // or Wi-Fi fast-transfer backlog must NEVER pre-empt another device's live pieces.
+      let recent = p.start >= refMs - liveRecencyMs && p.start <= refMs + 60_000
+      guard recent else { return false }
       if let d = p.device {
         if let marker = holdOf(d) ?? liveFromOf(d) {
           return p.start >= marker
         }
-        return p.start >= nowMs - liveRecencyMs && p.start <= nowMs + 60_000
-      } else {
-        return p.start >= nowMs - liveRecencyMs && p.start <= nowMs + 60_000
+        return true
       }
+      return true
     }
     return q.filter(isLive) + q.filter { !isLive($0) }
   }
