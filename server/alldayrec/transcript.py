@@ -492,6 +492,7 @@ def final_rows(segs: list[dict], names: dict, t0: dt.datetime, win_s: float, con
     for g in sorted(segs, key=lambda g: g["start_ms"]):
         a, b, who = g["start_ms"] / 1000, g["end_ms"] / 1000, names[g["speaker"]]
         if (rows and who != "S?" and rows[-1]["speaker"] == who and a - rows[-1]["b"] < TURN_GAP_S
+                and g.get("_timing") != "vad" and rows[-1]["segs"][-1].get("_timing") != "vad"
                 and abs((at(a) - sample_edge(at, rows[-1]["b"], end=True)).total_seconds()
                         - (a - rows[-1]["b"])) <= .001):
             rows[-1]["music"] = rows[-1]["music"] or g.get("music")
