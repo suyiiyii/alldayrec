@@ -58,20 +58,25 @@ internal class TenantCertAuth private constructor(
     fun exchange(now: () -> Long, send: (Int, ByteArray, Long) -> Unit, receive: (Long) -> ByteArray,
                  confirmErase: (Long) -> Boolean): Int {
         val end = now() + 60_000
-        fun piece(result: Boolean = false, operation: (Long) -> Unit) {
+        fun piece(type: Int, first: Boolean, wipes: Boolean = false, operation: (Long) -> Unit) {
             val start = now()
-            // A committed flash wipe can outlive the HELLO-to-PROVE budget.
-            val limit = if (result) 5000L else minOf(5000L, end - start)
+            val limit = when {
+                // Android can prompt for pairing on the first encrypted write.
+                type == 5 && first -> end - start
+                // A committed wipe outlives the handshake. Only its first RESULT can take longer.
+                type == 6 -> if (wipes && first) 120_000L else 5000L
+                else -> minOf(5000L, end - start)
+            }
             check(limit > 0)
             operation(limit)
             check(now() - start < limit)
         }
         fun write(type: Int, body: ByteArray) {
-            for (frame in frames(type, body)) piece { send(type, frame, it) }
+            for ((i, frame) in frames(type, body).withIndex()) piece(type, i == 0) { send(type, frame, it) }
         }
-        fun read(type: Int): ByteArray {
+        fun read(type: Int, wipes: Boolean = false): ByteArray {
             val body = ByteArray(sizes[type])
-            for (off in body.indices step 14) piece(type == 6) { limit ->
+            for (off in body.indices step 14) piece(type, off == 0, wipes) { limit ->
                 val frame = receive(limit)
                 // ERROR, disconnect, wrong version/type, duplicate and short frames all terminate this link.
                 check(frame.size == 6 + minOf(14, body.size - off) && frame.copyOf(6).contentEquals(header(type, off)))
@@ -90,13 +95,14 @@ internal class TenantCertAuth private constructor(
         val expected = when (ready[0].toInt()) {
             0 -> intArrayOf(1, 0, 2)[state]
             1 -> {
-                check(state == 2 && now() < end && confirmErase(end - now()))
+                val promptMs = end - now() - 15_000 // Leave time for system pairing.
+                check(state == 2 && promptMs > 0 && confirmErase(promptMs))
                 3
             }
             else -> error("invalid READY")
         }
         write(5, signer.sign("LR2/SEC".toByteArray() + challenge + ready + digest))
-        val result = read(6)
+        val result = read(6, wipes = expected == 3)
         check(result[0].toInt() == 0 && result[1].toInt() == expected)
         return expected
     }
