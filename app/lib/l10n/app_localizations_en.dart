@@ -197,18 +197,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get pageLoadFailed => 'Couldn\'t load, tap to retry';
 
   @override
-  String unbindTitle(Object name) {
-    return 'Unbind $name?';
-  }
-
-  @override
-  String get unbindLinkedBody =>
-      'Clear all phone pairings on the recorder. Audio remains on the device.';
-
-  @override
-  String get unbindAwayBody => 'Offline, remove from this phone only.';
-
-  @override
   String unbindIosForget(Object name) {
     return 'The app can\'t remove the iPhone\'s own pairing: afterwards go to Settings › Bluetooth › $name › Forget This Device. To bind it to this iPhone again, forget it first.';
   }
@@ -217,7 +205,37 @@ class AppLocalizationsEn extends AppLocalizations {
   String get cancel => 'Cancel';
 
   @override
-  String get unbind => 'Unbind';
+  String get remove => 'Remove';
+
+  @override
+  String get removeRecorder => 'Remove this recorder';
+
+  @override
+  String get removeRecorderSub =>
+      'This phone will stop connecting to it and use the phone microphone';
+
+  @override
+  String removeRecorderTitle(Object name) {
+    return 'Remove $name?';
+  }
+
+  @override
+  String get removeRecorderBody =>
+      'This phone will stop connecting to it and use the phone microphone. Recordings on the recorder stay intact, and other phones signed in to this account are unaffected.\n\nTo re-pair it or hand it to someone else, hold the recorder button for 10 seconds until the green light breathes.';
+
+  @override
+  String get removeBeanBody =>
+      'This phone will stop connecting to this bean and use the phone microphone. Nothing on the bean or its remaining recordings will be changed.';
+
+  @override
+  String get resetPairing => 'Reset recorder Bluetooth pairing';
+
+  @override
+  String get resetPairingSub =>
+      'Use only if you cannot hold the recorder button: clears paired phones on the recorder and keeps its recordings';
+
+  @override
+  String get resetPairingOffline => 'Available when the recorder is connected';
 
   @override
   String get connectedCatchingUp => 'Connected · catching up';
@@ -316,14 +334,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get deviceManagement => 'Device';
-
-  @override
-  String get unbindAfterSync =>
-      'Fetching the recordings on the card; unbind once that is done';
-
-  @override
-  String get unbindSub =>
-      'Clear phone pairings on the recorder while keeping its recordings';
 
   @override
   String get listenWaiting => 'Waiting for the recorder\'s sound and clock…';
@@ -645,13 +655,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get ownershipDenied =>
       'Cannot connect to this recorder. Make sure it belongs to your current account, or unbind it first and try again.';
-
-  @override
-  String get localRemove => 'Remove from this phone';
-
-  @override
-  String get localBody =>
-      'Stop reconnecting. Keep pairings, recordings on the device, and pending uploads on this phone.';
 
   @override
   String get clearPending =>
@@ -1368,10 +1371,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get beanSyncHelp => 'Only what this phone does not have yet';
 
   @override
-  String get beanUnbindSub =>
-      'This phone stops connecting to it and uses its own microphone; nothing changes on the bean';
-
-  @override
   String get beanWifi => 'Wi‑Fi fast transfer';
 
   @override
@@ -1547,12 +1546,8 @@ class AppLocalizationsEn extends AppLocalizations {
       'The Wi‑Fi fast transfer did not work; back on Bluetooth';
 
   @override
-  String get beanUnbindAfterSync =>
-      'Fetching the recordings on the bean; unbind once that is done';
-
-  @override
-  String get beanUnbindBody =>
-      'Only this phone forgets the bean and switches to its own microphone. Nothing changes on the bean: its button still records and its maker\'s app can still connect. Recordings not fetched yet stay on the bean.';
+  String get beanRemoveAfterSync =>
+      'Wait until the bean finishes transferring recordings';
 
   @override
   String linkError(Object detail) {

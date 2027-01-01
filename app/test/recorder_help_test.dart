@@ -163,9 +163,12 @@ void main() {
     await close(tester);
   });
 
-  testWidgets('unbinding says what it does in its dialog', (tester) async {
+  testWidgets('resetting pairing inside diagnostics says what it does in its dialog', (tester) async {
     await open(tester);
-    await tester.tap(find.text('解除绑定'));
+    expect(find.text('重置设备蓝牙配对'), findsNothing);
+    await tester.tap(find.text('设备诊断'));
+    await settle(tester);
+    await tester.tap(find.text('重置设备蓝牙配对'));
     await settle(tester);
     expect(find.descendant(of: find.byType(AlertDialog), matching: find.textContaining('录音仍留在设备上')), findsOneWidget);
     await close(tester);

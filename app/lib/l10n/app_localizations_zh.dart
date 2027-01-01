@@ -194,17 +194,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get pageLoadFailed => '加载失败，点重试';
 
   @override
-  String unbindTitle(Object name) {
-    return '解除绑定 $name？';
-  }
-
-  @override
-  String get unbindLinkedBody => '清除录音设备上所有手机的配对，录音仍留在设备上。';
-
-  @override
-  String get unbindAwayBody => '离线时可仅从本机移除。';
-
-  @override
   String unbindIosForget(Object name) {
     return 'iPhone 自己的配对记录 App 删不掉：之后到 设置 › 蓝牙 › $name › 忽略此设备；以后要在这台 iPhone 上再绑定它，必须先忽略。';
   }
@@ -213,7 +202,34 @@ class AppLocalizationsZh extends AppLocalizations {
   String get cancel => '取消';
 
   @override
-  String get unbind => '解除绑定';
+  String get remove => '移除';
+
+  @override
+  String get removeRecorder => '移除这台设备';
+
+  @override
+  String get removeRecorderSub => '这台手机不再连接它，改用手机麦克风';
+
+  @override
+  String removeRecorderTitle(Object name) {
+    return '移除 $name？';
+  }
+
+  @override
+  String get removeRecorderBody =>
+      '这台手机将不再连接它，改用手机麦克风。设备里的录音不会删除，同账号的其他手机不受影响。\n\n如需重新配对或交给他人，长按录音豆按键 10 秒（进入绿灯呼吸配对模式）。';
+
+  @override
+  String get removeBeanBody => '这台手机将不再连接这颗录音豆，改用手机麦克风。录音豆本身和里面未取回的录音都不会更改。';
+
+  @override
+  String get resetPairing => '重置设备蓝牙配对';
+
+  @override
+  String get resetPairingSub => '仅在无法长按设备按键时使用：清除设备上的手机配对，保留设备里的录音';
+
+  @override
+  String get resetPairingOffline => '连上录音设备后可用';
 
   @override
   String get connectedCatchingUp => '已连接 · 补传中';
@@ -308,12 +324,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get deviceManagement => '设备管理';
-
-  @override
-  String get unbindAfterSync => '正在取回卡上的录音，取完再解除';
-
-  @override
-  String get unbindSub => '清除设备上的手机配对，保留设备里的录音';
 
   @override
   String get listenWaiting => '等录音设备的声音和对时……';
@@ -628,12 +638,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get ownershipDenied => '无法连接这台录音设备。请确认它已绑定当前账号，或先在原账号解除绑定后重试。';
-
-  @override
-  String get localRemove => '仅从本机移除';
-
-  @override
-  String get localBody => '停止重连，保留设备配对、设备里的录音和本机待传队列。';
 
   @override
   String get clearPending => '设备尚未确认清除配对，请靠近设备后重试';
@@ -1311,9 +1315,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get beanSyncHelp => '只取这台手机还没有的部分';
 
   @override
-  String get beanUnbindSub => '这台手机不再连它，改用手机麦克风；录音豆本身什么也不改';
-
-  @override
   String get beanWifi => 'Wi‑Fi 快传';
 
   @override
@@ -1467,11 +1468,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get wifiEndFail => 'Wi‑Fi 快传没成，已回到蓝牙';
 
   @override
-  String get beanUnbindAfterSync => '正在取回录音豆里的录音，取完再解除';
-
-  @override
-  String get beanUnbindBody =>
-      '只是这台手机忘掉这颗录音豆、改用手机麦克风。录音豆本身什么也不改：按键照样录音，厂商 App 照常能连。还没取回的录音留在豆子里。';
+  String get beanRemoveAfterSync => '正在取回录音豆里的录音，取完再移除';
 
   @override
   String linkError(Object detail) {

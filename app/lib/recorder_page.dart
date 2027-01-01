@@ -219,15 +219,19 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     }
   }
 
-  Future<void> _remove(String name) async {
-    final l = AppLocalizations.of(context);
+  Future<void> _remove(String name, {required bool bean}) async {
+    final l = AppLocalizations.of(context), cs = Theme.of(context).colorScheme;
     final ok = await showDialog<bool>(context: context, builder: (c) => AlertDialog(
-      title: Text(l.localRemove),
+      title: Text(l.removeRecorderTitle(name)),
       scrollable: true,
-      content: Text([name, l.localBody].join('\n\n')),
+      content: Text(bean ? l.removeBeanBody : l.removeRecorderBody),
       actions: [
         TextButton(onPressed: () => Navigator.pop(c, false), child: Text(l.cancel)),
-        FilledButton(onPressed: () => Navigator.pop(c, true), child: Text(l.localRemove)),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: cs.error, foregroundColor: cs.onError),
+          onPressed: () => Navigator.pop(c, true),
+          child: Text(l.remove),
+        ),
       ],
     ));
     if (!mounted || ok != true || r['name'] != name) return;
@@ -242,14 +246,13 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     }
   }
 
-  Future<void> _unbind(String name, bool linked, bool bean) async {
+  Future<void> _resetPairing(String name) async {
     final l = AppLocalizations.of(context);
-    if (bean || !linked) return _remove(name);
     final Map facts;
     try {
       facts = await prepareBoardAction(context, name, 'unbind', () async => mounted && r['name'] == name,
-          account: widget.account, connected: linked, bean: bean, detail: bean ? l.beanUnbindBody :
-              [if (!linked) l.unbindAwayBody, if (Platform.isIOS) l.unbindIosForget(name)].join('\n'));
+          account: widget.account, connected: true, bean: false,
+          detail: Platform.isIOS ? l.unbindIosForget(name) : '');
     } on PlatformException catch (e) {
       if (e.code != 'cancelled') _pauseDone(e);
       return;
@@ -554,6 +557,14 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
                       : null,
                 ),
                 if (listen != null) ListenLines(lines: listen),
+                const Divider(height: 20),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.bluetooth_disabled_rounded, color: live && !unbinding ? cs.error : cs.outline),
+                  title: Text(l.resetPairing, style: TextStyle(color: live && !unbinding ? cs.error : cs.outline)),
+                  subtitle: Text(live ? l.resetPairingSub : l.resetPairingOffline),
+                  onTap: live && !unbinding ? () => _resetPairing(name) : null,
+                ),
               ],
             ),
             const Divider(height: 20),
@@ -569,19 +580,12 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
             ),
             const Divider(height: 20),
           ],
-          if (!bean) ListTile(
+          ListTile(
             contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.phonelink_erase),
-            title: Text(l.localRemove),
-            subtitle: Text(l.localBody),
-            onTap: unbinding ? null : () => _remove(name),
-          ),
-          if (bean || live) ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: Icon(Icons.link_off_rounded, color: bean && fetching ? cs.outline : cs.error),
-            title: Text(l.unbind, style: TextStyle(color: bean && fetching ? cs.outline : cs.error)),
-            subtitle: Text(bean ? (fetching ? l.beanUnbindAfterSync : l.beanUnbindSub) : l.unbindSub),
-            onTap: (bean && fetching) || unbinding ? null : () => _unbind(name, live, bean),
+            leading: Icon(Icons.link_off_rounded, color: (bean && fetching) || unbinding ? cs.outline : cs.error),
+            title: Text(l.removeRecorder, style: TextStyle(color: (bean && fetching) || unbinding ? cs.outline : cs.error)),
+            subtitle: Text(bean && fetching ? l.beanRemoveAfterSync : l.removeRecorderSub),
+            onTap: (bean && fetching) || unbinding ? null : () => _remove(name, bean: bean),
           ),
         ]), [bean ? l.beanWifiHelp : l.manageHelp]),
       ]),

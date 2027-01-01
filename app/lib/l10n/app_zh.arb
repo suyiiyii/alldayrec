@@ -109,14 +109,6 @@
   "emptyNotSignedIn": "扫码登录或填好 Token 后显示",
   "goToSettings": "去设置",
   "pageLoadFailed": "加载失败，点重试",
-  "unbindTitle": "解除绑定 {name}？",
-  "@unbindTitle": {
-    "placeholders": {
-      "name": {}
-    }
-  },
-  "unbindLinkedBody": "清除录音设备上所有手机的配对，录音仍留在设备上。",
-  "unbindAwayBody": "离线时可仅从本机移除。",
   "unbindIosForget": "iPhone 自己的配对记录 App 删不掉：之后到 设置 › 蓝牙 › {name} › 忽略此设备；以后要在这台 iPhone 上再绑定它，必须先忽略。",
   "@unbindIosForget": {
     "placeholders": {
@@ -124,7 +116,20 @@
     }
   },
   "cancel": "取消",
-  "unbind": "解除绑定",
+  "remove": "移除",
+  "removeRecorder": "移除这台设备",
+  "removeRecorderSub": "这台手机不再连接它，改用手机麦克风",
+  "removeRecorderTitle": "移除 {name}？",
+  "@removeRecorderTitle": {
+    "placeholders": {
+      "name": {}
+    }
+  },
+  "removeRecorderBody": "这台手机将不再连接它，改用手机麦克风。设备里的录音不会删除，同账号的其他手机不受影响。\n\n如需重新配对或交给他人，长按录音豆按键 10 秒（进入绿灯呼吸配对模式）。",
+  "removeBeanBody": "这台手机将不再连接这颗录音豆，改用手机麦克风。录音豆本身和里面未取回的录音都不会更改。",
+  "resetPairing": "重置设备蓝牙配对",
+  "resetPairingSub": "仅在无法长按设备按键时使用：清除设备上的手机配对，保留设备里的录音",
+  "resetPairingOffline": "连上录音设备后可用",
   "connectedCatchingUp": "已连接 · 补传中",
   "syncing": "同步中",
   "connecting": "连接中",
@@ -173,8 +178,6 @@
   },
   "syncIdleHelp": "连上后自动取回离线录音",
   "deviceManagement": "设备管理",
-  "unbindAfterSync": "正在取回卡上的录音，取完再解除",
-  "unbindSub": "清除设备上的手机配对，保留设备里的录音",
   "listenWaiting": "等录音设备的声音和对时……",
   "listenTime": "时间",
   "listenLevel": "电平",
@@ -395,8 +398,6 @@
   "beanConfirm": "请核对录音豆名称。本机将直接通过蓝牙连接录音，不会更改原厂绑定。",
   "sameName": "发现同名设备，请分开后重扫",
   "ownershipDenied": "无法连接这台录音设备。请确认它已绑定当前账号，或先在原账号解除绑定后重试。",
-  "localRemove": "仅从本机移除",
-  "localBody": "停止重连，保留设备配对、设备里的录音和本机待传队列。",
   "clearPending": "设备尚未确认清除配对，请靠近设备后重试",
   "clearConfirmed": "已清除设备上的配对",
   "managedClear": "已清除设备上的配对",
@@ -732,7 +733,6 @@
   "beanRecorderHelp": "用下方按钮或录音豆按键控制录音。连接、重连和 Wi‑Fi 快传结束都不改变录音状态。停止只结束录音，蓝牙保持连接，旧录音自动补传。暂停到时自动继续，期间点停止会取消计时。服务端收全的文件会从豆子上删掉。",
   "beanFetching": "正在取回录音豆里的录音",
   "beanSyncHelp": "只取这台手机还没有的部分",
-  "beanUnbindSub": "这台手机不再连它，改用手机麦克风；录音豆本身什么也不改",
   "beanWifi": "Wi‑Fi 快传",
   "beanWifiSub": "停录后可用，期间留在这个页面",
   "beanWifiRecording": "录音豆正在录音，先停止录音，再点 Wi‑Fi 快传",
@@ -837,8 +837,7 @@
   },
   "wifiEndNone": "录音都在手机上了，不用快传",
   "wifiEndFail": "Wi‑Fi 快传没成，已回到蓝牙",
-  "beanUnbindAfterSync": "正在取回录音豆里的录音，取完再解除",
-  "beanUnbindBody": "只是这台手机忘掉这颗录音豆、改用手机麦克风。录音豆本身什么也不改：按键照样录音，厂商 App 照常能连。还没取回的录音留在豆子里。",
+  "beanRemoveAfterSync": "正在取回录音豆里的录音，取完再移除",
   "linkError": "录音设备出错：{detail}",
   "@linkError": {
     "placeholders": {
