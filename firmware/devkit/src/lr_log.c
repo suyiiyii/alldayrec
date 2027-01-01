@@ -22,7 +22,11 @@ extern uint32_t pdm_errors;           // mic.c
 
 #define N 160  // records the RAM batch holds: 2.5 KB
 #define MAGIC 0x4C524C47
+#ifdef CONFIG_PARTITION_MANAGER_ENABLED
+#define ID FIXED_PARTITION_ID(lr_log)  // pm_static_r2c_mcuboot.yml
+#else
 #define ID FIXED_PARTITION_ID(lr_log_partition)
+#endif
 // written to flash at once: what explains a reset must be there if the next one comes before the batch is full
 #define URGENT (BIT(LR_BOOT) | BIT(LR_FAULT) | BIT(LR_MOUNT) | BIT(LR_APPEND_ERR) | BIT(LR_CARD_FULL) | BIT(LR_PAIR_FAIL) | \
                 BIT(LR_POWER))  // the last minute before power is lost

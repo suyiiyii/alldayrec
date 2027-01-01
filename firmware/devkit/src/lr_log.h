@@ -40,7 +40,10 @@
  *                   boot's total; x the gaps a's frames were in: those in one second of audio with nothing else logged
  *                   between are one record (255: more; 0: firmware older than this field, one record a gap)
  *    20 SEGMENT     a the new open file (boot << 16 | segment)
- *    21 DFU         x GPREGRET: 0x57 UF2 bootloader, 0xA8 OTA bootloader
+ *    21 DFU         x GPREGRET: 0x57 UF2 bootloader, 0xA8 OTA bootloader. With MCUboot (lr_mcuboot.c) x LR_DFU_*: 1 an
+ *                   image upload began, 2 it ended early (b an error: no SMP service at all this boot), 3 all of it
+ *                   received, 4 a restart asked for over SMP, 5 this boot's image is on trial, 6 it confirmed itself
+ *                   (b 0, else the error), 7 a test build (LR_MCUBOOT_TEST_NO_CONFIRM) that would have
  *    22 HEARTBEAT   x battery mV / 20, a free card KB, b frames dropped this boot (every 10 min)
  *    23 STACKS      a codec << 16 | pusher, b store << 16 | BT RX: bytes of stack never used (0xFFFF: no thread);
  *                   x 1: a the card writer << 16 | the system workqueue (switch, low battery, 1200 bps touch)
@@ -119,6 +122,10 @@ enum {
     LR_POWER, LR_LIVE_LOST, LR_HEALTH, LR_CARD_ID, LR_CARD_SIZE, LR_SD_ERRORS, LR_PHONE, LR_FORMAT, LR_NVS_FAIL,
     LR_GAIN,
     LR_UPTIME = 0x80,
+};
+
+enum {  // LR_DFU's x on the boards with MCUboot
+    LR_DFU_START = 1, LR_DFU_STOP, LR_DFU_RECEIVED, LR_DFU_RESET, LR_DFU_TRIAL, LR_DFU_CONFIRMED, LR_DFU_HELD,
 };
 
 /* Find where the flash log ends, write what the last boot left in RAM, log this boot. Battery up first. */

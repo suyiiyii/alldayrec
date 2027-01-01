@@ -28,6 +28,7 @@
 #include "speaker.h"
 #include "lr_find.h"
 #include "lr_log.h"
+#include "lr_mcuboot.h"
 #include "lr_power.h"
 #include "lr_store.h"
 #include "link_param.h"
@@ -56,6 +57,7 @@ K_SEM_DEFINE(pusher_wake_sem, 0, 1);
 static atomic_t connection_generation;
 
 static struct bt_conn_cb _callback_references;
+#ifndef CONFIG_BOOTLOADER_MCUBOOT
 static void dfu_ccc_config_changed_handler(const struct bt_gatt_attr *attr, uint16_t value);
 static ssize_t dfu_control_point_write_handler(struct bt_conn *conn,
                                                const struct bt_gatt_attr *attr,
@@ -63,6 +65,7 @@ static ssize_t dfu_control_point_write_handler(struct bt_conn *conn,
                                                uint16_t len,
                                                uint16_t offset,
                                                uint8_t flags);
+#endif
 
 //
 // Service and Characteristic
@@ -71,6 +74,7 @@ static ssize_t dfu_control_point_write_handler(struct bt_conn *conn,
 static struct bt_uuid_128 lr_service_uuid =
     BT_UUID_INIT_128(BT_UUID_128_ENCODE(0x7c3e0000, 0x1a2b, 0x4c5d, 0x8e9f, 0x6c6976657265));
 
+#ifndef CONFIG_BOOTLOADER_MCUBOOT  // with MCUboot updates go over SMP (lr_mcuboot.c): a phone tells the two apart by the service
 // Nordic Legacy DFU service with UUID 00001530-1212-EFDE-1523-785FEABCD123
 // exposes following characteristics:
 // - Control point (UUID 00001531-1212-EFDE-1523-785FEABCD123) to start the OTA update process (write/notify)
@@ -110,6 +114,7 @@ static struct bt_gatt_attr dfu_service_attr[] = {
 };
 
 static struct bt_gatt_service dfu_service = BT_GATT_SERVICE(dfu_service_attr);
+#endif
 #ifdef CONFIG_OMI_ENABLE_ACCELEROMETER
 // Acceleration data
 // this code activates the onboard accelerometer. some cute ideas may include shaking the necklace to color strobe
@@ -410,6 +415,15 @@ static bool adv_fast_boost_active(void)
 }
 #endif
 
+#ifdef CONFIG_BOOTLOADER_MCUBOOT
+static volatile bool adv_up;  // the last start took
+
+bool lr_adv_up(void)
+{
+    return adv_up;
+}
+#endif
+
 static void adv_restart(struct k_work *work)
 {
     int err;
@@ -452,6 +466,9 @@ static void adv_restart(struct k_work *work)
                   ? start_adv(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_SCANNABLE | BT_LE_ADV_OPT_USE_IDENTITY,
                                               BT_GAP_ADV_SLOW_INT_MIN, BT_GAP_ADV_SLOW_INT_MAX, NULL))
                   : start_adv(BT_LE_ADV_CONN_ONE_TIME);
+#endif
+#ifdef CONFIG_BOOTLOADER_MCUBOOT
+    adv_up = !err;
 #endif
     // A connection just gone whose object is not free yet: try again shortly. Not from the recycled() callback: stopping
     // a connectable advertiser frees its own connection object, which calls recycled() too, and the restart looped
@@ -610,6 +627,7 @@ uint32_t lr_pause_left(void)
 // DFU Service Handlers
 //
 
+#ifndef CONFIG_BOOTLOADER_MCUBOOT
 static void dfu_ccc_config_changed_handler(const struct bt_gatt_attr *attr, uint16_t value)
 {
     if (value == BT_GATT_CCC_NOTIFY) {
@@ -652,6 +670,7 @@ static ssize_t dfu_control_point_write_handler(struct bt_conn *conn,
     }
     return len;
 }
+#endif
 
 //
 // Battery Service Handlers
@@ -1100,7 +1119,11 @@ int transport_start()
 #endif
 
     // Start advertising (keep 100-150 ms fast boost for 30 s after boot/wake before settling to bonded interval)
+#ifdef CONFIG_BOOTLOADER_MCUBOOT
+    lr_mcuboot_start();
+#else
     bt_gatt_service_register(&dfu_service);
+#endif
     count_bonds();
 #ifdef CONFIG_LR_SWITCH_KEY
     lr_switch_finish_unpair();  // a stopped key clear must precede the first advertisement
