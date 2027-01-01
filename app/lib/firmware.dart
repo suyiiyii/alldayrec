@@ -259,11 +259,13 @@ class _FirmwarePageState extends State<FirmwarePage> {
   }
 
   Future<void> _poll() async {
-    final a = await Recorder.recorder(), b = await Recorder.status(), was = dfuBusy;
+    final a = await Recorder.recorder(device: widget.name), b = await Recorder.status(), was = dfuBusy;
     if (!mounted) return;
+    final dev = boundDeviceList(b, a).where((d) => d['name'] == widget.name).firstOrNull;
+    final mergedStatus = dev != null ? {...b, ...dev} : b;
     final prevTransport = _fetchedTransport;
     final nextTransport = deviceOtaTransport(a);
-    setState(() { r = a; st = b; });
+    setState(() { r = a; st = mergedStatus; });
     if (was && !dfuBusy || (prevTransport != null && prevTransport != nextTransport)) {
       _fetch();  // an update ended or the recorder's OTA transport changed
     }
@@ -310,7 +312,7 @@ class _FirmwarePageState extends State<FirmwarePage> {
     setState(() { busy = true; note = l.downloadingFirmware; });
     try {
       await installFirmware(m, battery, mv, charge,
-          allowLowBattery: allowLowBattery, unknownBoot: unknownBoot, deviceTransport: otaTransport);
+          device: widget.name, allowLowBattery: allowLowBattery, unknownBoot: unknownBoot, deviceTransport: otaTransport);
       note = null;
     } on PlatformException catch (e) {
       if (mounted) note = platformText(context, e);
@@ -475,7 +477,7 @@ Future<Map> boardFirmware(String model, String version, Settings account, {Strin
 }
 
 Future<void> installFirmware(Map m, int? battery, int? mv, String? charge,
-    {bool allowLowBattery = false, bool unknownBoot = false, String? deviceTransport,
+    {String? device, bool allowLowBattery = false, bool unknownBoot = false, String? deviceTransport,
     Settings? account, Future<bool> Function()? current}) async {
   final pkgTransport = (m['transport'] as String?) ?? otaTransportLegacy;
   if (deviceTransport != null && pkgTransport != deviceTransport) {
@@ -489,16 +491,19 @@ Future<void> installFirmware(Map m, int? battery, int? mv, String? charge,
   final res = await _get(downloadPath, account);
   if (res.statusCode != 200) throw PlatformException(code: 'io_error');
   if (current != null) {
-    final hw = (await Recorder.status())['hw'] as Map?;
+    final status = await Recorder.status();
+    final devEntry = device != null ? boundDeviceList(status).where((d) => d['name'] == device).firstOrNull : null;
+    final hw = (devEntry?['hw'] ?? status['hw']) as Map?;
     if (hw?['model'] != m['model'] || !await current()) throw PlatformException(code: 'cancelled');
     checkBridgeDfu(hw, expectedModel: m['model']);
     battery = hw?['battery']; mv = hw?['mv']; charge = hw?['charge'];
   }
   // Both platform implementations independently check SHA-256, model, transport and battery.
-  await _ch.invokeMethod('prepareDfu');
-  await Recorder.withoutLink(() async {
+  await _ch.invokeMethod('prepareDfu', device == null ? null : {'device': device});
+  await Recorder.withoutDeviceLink(device, () async {
     if (current != null && !await current()) throw PlatformException(code: 'cancelled');
     await _ch.invokeMethod('dfu', {
+      'device': ?device,
       'model': m['model'], 'zip': res.bodyBytes, 'sha256': m['sha256'], 'version': m['version'],
       'battery': battery, 'mv': mv, 'charge': charge, 'allowLowBattery': allowLowBattery,
       'unknownBootConfirmed': unknownBoot,

@@ -39,6 +39,7 @@ object Dfu {
 
     @Volatile var state: Map<String, Any?>? = null  // a code (say()) the recorder page words
     @Volatile var busy = false  // from start until done, aborted or failed: the app keeps the recorder link down
+    @Volatile var activeDeviceName: String? = null
     @Volatile var log: DfuLog? = null  // the update under way, or the last one until its recorder is back
 
     /** The recorder's revision as a status read it (BleLink): the first one after an update ends goes into its log. */
@@ -102,7 +103,7 @@ object Dfu {
             override fun onDfuCompleted(a: String) {
                 log?.done(); state = say("dfuDone"); busy = false
                 // what the page shows until the link reads it
-                log?.let { prefs.edit().putString("bleFw", it.to).apply() }
+                log?.let { BoundDeviceStore.update(prefs, name) { d -> d.copy(fw = it.to) } }
                 ended()
             }
             override fun onDfuAborted(a: String) { log?.fail(null, "升级已取消"); state = say("dfuAborted"); busy = false; ended() }
@@ -112,9 +113,9 @@ object Dfu {
                 android.util.Log.w("live-record", "dfu error $error type $errorType: $message")
                 ended()
             }
-            fun ended() { Ownership.finishDfu(); DfuServiceListenerHelper.unregisterProgressListener(ctx, this); if (RecordingAccount.epoch(ctx) == session) RecorderService.relink(ctx) }
+            fun ended() { activeDeviceName = null; Ownership.finishDfu(); DfuServiceListenerHelper.unregisterProgressListener(ctx, this); if (RecordingAccount.epoch(ctx) == session) RecorderService.relink(ctx, name) }
         })
-        state = say("dfuPreparing"); busy = true
+        state = say("dfuPreparing"); busy = true; activeDeviceName = name
         android.util.Log.i("live-record", "dfu ${zip.name} to $address")
         DfuServiceInitiator(address).setDeviceName(name).setKeepBond(true)
             .setForceDfu(false)

@@ -236,9 +236,147 @@ String beanDuration(AppLocalizations l, num seconds, {bool compact = false}) =>
 /// long still": an icon for what goes on, a number for how much of it (the recorder's battery, the catch-up's share
 /// done, the pause's minutes left), and `line`, what goes on in a few words (the chip's tooltip, the panel's header).
 /// The BLE link keeps the last read hw after a disconnect: its battery shows greyed then.
+/// Extracts the bound hardware device status list from native [status] and optional [recorder] metadata,
+/// falling back seamlessly to a 1-element list for legacy single-device payloads/mocks.
+List<Map> boundDeviceList(Map status, [Map? recorder]) {
+  final rawStatus = status['devices'];
+  final rawRec = recorder?['devices'];
+  if (rawStatus is List && rawStatus.isNotEmpty) {
+    final recByName = <String, Map>{
+      if (rawRec is List)
+        for (final r in rawRec.whereType<Map>())
+          if (r['name'] is String) r['name'] as String: r,
+    };
+    return [
+      for (final d in rawStatus.whereType<Map>())
+        if (d['name'] is String)
+          {...?recByName[d['name']], ...d},
+    ];
+  }
+  if (rawRec is List && rawRec.isNotEmpty) {
+    return [for (final r in rawRec.whereType<Map>()) if (r['name'] is String) Map.of(r)];
+  }
+  // Legacy fallback: single-device response without `devices[]`.
+  final name = (recorder?['name'] ?? (status['hw'] as Map?)?['name'] ?? status['tag']) as String?;
+  if (name == null || name.isEmpty) return const [];
+  final isBean = name.startsWith('D3200-');
+  return [
+    {
+      'name': name,
+      'kind': isBean ? 'bean' : 'lr',
+      'enabled': status['running'] == true || status['source'] == 'ble' || recorder?['kicked'] != true,
+      'model': recorder?['model'] ?? (status['hw'] as Map?)?['model'],
+      'fw': recorder?['fw'] ?? (status['hw'] as Map?)?['fw'],
+      'bootloader': recorder?['bootloader'],
+      'otaTransport': recorder?['otaTransport'],
+      'kicked': recorder?['kicked'] == true,
+      'running': status['running'] == true,
+      'connected': status['connected'] == true,
+      'link': status['link'],
+      'repairCandidate': status['repairCandidate'],
+      'hw': status['hw'],
+      'bleSlow': status['bleSlow'],
+      'sync': status['sync'],
+      'syncDone': status['syncDone'],
+      'syncTotal': status['syncTotal'],
+      'syncLive': status['syncLive'],
+      'lastSync': status['lastSync'],
+      'wifiNote': status['wifiNote'],
+      'wifiStep': status['wifiStep'],
+      'wifiBusyOther': status['wifiBusyOther'] == true,
+      'pausedUntil': status['pausedUntil'],
+      'listen': status['listen'],
+      'dfu': status['dfu'] ?? recorder?['dfu'],
+      'dfuBusy': status['dfuBusy'] == true,
+    },
+  ];
+}
+
+/// Extracts phone-microphone status slice from native [status], falling back to legacy top-level fields.
+Map micStatusMap(Map status) {
+  if (status['mic'] is Map) return status['mic'] as Map;
+  final isBleOnly = status['source'] == 'ble';
+  return {
+    'enabled': !isBleOnly && status['running'] == true,
+    'running': !isBleOnly && status['running'] == true,
+    'files': isBleOnly ? null : status['files'],
+    'slice': isBleOnly ? null : status['slice'],
+    'micQuietMs': status['micQuietMs'] ?? 0,
+    'error': isBleOnly ? null : status['error'],
+    'retrying': status['micRetrying'] == true,
+    'recovery': status['micRecovery'],
+    'pending': status['pending'] ?? 0,
+    'pendingBytes': status['pendingBytes'] ?? 0,
+  };
+}
+
+/// Whether one hardware device map is genuinely recording right now: connected, not paused, and for D3200
+/// actively recording (`hw.recording == true`). Searching/disconnected/paused/idle/disabled devices never count.
+bool isDeviceActivelyRecording(Map d) {
+  if (d['enabled'] == false || d['running'] != true || d['connected'] != true) return false;
+  if (pauseLeftMin(d) > 0) return false;
+  final name = (d['name'] as String?) ?? '';
+  final isBean = d['kind'] == 'bean' || name.startsWith('D3200-');
+  final hw = (d['hw'] as Map?) ?? const {};
+  if (isBean) return hw['recording'] == true;
+  return true;
+}
+
+int _activeHardwareCount(Map status) {
+  final devs = status['devices'];
+  if (devs is List) {
+    return devs.whereType<Map>().where(isDeviceActivelyRecording).length;
+  }
+  if (status['source'] == 'both' || status['source'] == 'ble') {
+    return isDeviceActivelyRecording({
+      'running': status['running'],
+      'connected': status['connected'],
+      'pausedUntil': status['pausedUntil'],
+      'name': (status['hw'] as Map?)?['name'] ?? status['tag'],
+      'hw': status['hw'],
+    })
+        ? 1
+        : 0;
+  }
+  return 0;
+}
+
+/// Counts sources that are genuinely recording right now (phone mic actively recording + connected, unpaused,
+/// actively recording hardware devices). Never counts searching, away, paused, idle D3200, or disabled devices.
+int activeSourceCount(Map status) {
+  final mic = micStatusMap(status);
+  final micRecording = mic['running'] == true && mic['retrying'] != true;
+  return (micRecording ? 1 : 0) + _activeHardwareCount(status);
+}
+
+/// Whether the home status bar and panel header should display phone mic "Recording" instead of a non-recording
+/// hardware state (idle D3200, paused hardware, disconnected/away): true when phone mic is actively recording,
+/// no hardware is actively recording, and no hardware is currently syncing or running Wi-Fi fast transfer.
+bool preferPhoneMicChip(Map s) {
+  final mic = micStatusMap(s);
+  if (mic['running'] != true || mic['retrying'] == true) return false;
+  if (_activeHardwareCount(s) > 0) return false;
+  final y = syncSpec(s);
+  final syncing = (y.phase == 'wifi' && y.reading) || y.totalKb > 0 || y.phase == 'catching';
+  return !syncing;
+}
+
 ({IconData icon, Color color, IconData? battery, String? number, Color numberColor, bool spin, String line}) chipSpec(
     BuildContext context, Map s, {required bool ble, bool stopping = false}) {
   final l = AppLocalizations.of(context), cs = Theme.of(context).colorScheme, amber = Colors.amber.shade700;
+  final activeCount = activeSourceCount(s);
+  if (activeCount >= 2 && !stopping) {
+    return (
+      icon: Icons.mic_rounded,
+      color: recordingRed,
+      battery: null,
+      number: l.activeSourcesCount(activeCount),
+      numberColor: cs.onSurfaceVariant,
+      spin: false,
+      line: l.multiSourcesRecording(activeCount),
+    );
+  }
+  final micOn = micStatusMap(s)['running'] == true;
   final hw = (s['hw'] as Map?) ?? {}, b = (hw['battery'] as num?)?.toInt(), pct = b == null ? null : '$b%';
   final charge = hwCharge(hw), chargeAnomaly = charge == 'usb_idle';
   final connected = s['connected'] == true, y = syncSpec(s);
@@ -251,11 +389,13 @@ String beanDuration(AppLocalizations l, num seconds, {bool compact = false}) =>
               ? Icons.battery_charging_full_rounded
               : batteryIcon(b);
   final low = b != null && b <= 20 ? cs.error : chargeAnomaly ? amber : cs.onSurfaceVariant;  // as batteryColor
-  if (!ble) {
+  // When phone mic is recording and no hardware is recording/syncing/fast-transferring (e.g. idle D3200,
+  // paused hardware, or disconnected hardware), show phone mic "Recording" instead of hardware idle/paused/starting.
+  if (!ble || preferPhoneMicChip(s)) {
     return stopping
         ? (icon: Icons.mic_rounded, color: amber, battery: null, number: null, numberColor: low, spin: false,
             line: '${l.stopping} · ${l.waitingLastPieces(s['pending'] ?? 0)}')
-        : s['running'] == true
+        : (micOn || (!ble && s['running'] == true))
             ? (icon: Icons.mic_rounded, color: recordingRed, battery: null, number: null, numberColor: low, spin: false, line: l.recordingNow)
             : (icon: Icons.mic_off_rounded, color: cs.outline, battery: null, number: null, numberColor: low, spin: false, line: l.notRecording);
   }
@@ -451,6 +591,7 @@ String nativeText(BuildContext context, Object? v, {bool managed = false}) {
     'beanWifiNoSocket' => l.beanWifiNoSocket,
     'beanWifiNoAnswer' => l.beanWifiNoAnswer,
     'beanWifiBusy' => l.beanWifiBusy,
+    'beanWifiOtherBusy' => l.beanWifiOtherBusy,
     'beanWifiNoUnits' => l.beanWifiNoUnits,
     'beanWifiJoinTimeout' => l.beanWifiJoinTimeout,
     'beanWifiFailed' => l.beanWifiFailed(detail),
@@ -508,6 +649,7 @@ String nativeText(BuildContext context, Object? v, {bool managed = false}) {
     'findTimeout' => l.errFindTimeout,
     'findWriteFailed' => l.errFindWriteFailed,
     'repairNotFound' => l.errRepairNotFound,
+    'deviceLimitReached' => l.deviceLimitReached(v['max'] ?? 3),
     final code => detail.isNotEmpty ? detail : '$code',  // iOS's start: the system's message
   };
 }
@@ -520,6 +662,7 @@ String platformText(BuildContext context, PlatformException e) =>
 String beanWifiAskedText(AppLocalizations l, String? result) => switch (result) {
       'recording' => l.beanWifiRecording,
       'vpn' => l.beanWifiAskedVpn,
+      'busy' => l.beanWifiOtherBusy,
       'permission' => l.beanWifiPermission,
       'wifiOff' => l.beanWifiPhoneOff,
       'ok' when defaultTargetPlatform == TargetPlatform.android => l.wifiStepAndroidPrompt,
@@ -529,10 +672,11 @@ String beanWifiAskedText(AppLocalizations l, String? result) => switch (result) 
 /// Requests a manual slow-BLE teardown + 15–25 s delayed reconnect on iOS; returns null on platforms without it.
 /// Updates local cooldown only when native accepts (`ok`) or confirms an active cooldown/in-flight attempt
 /// (`cooldown`/`inFlight`), never locking the button when native refuses (`notConnected`/`wifi`/`dfu`) or throws.
-Future<String?> requestBeanSlowReconnect() async {
+Future<String?> requestBeanSlowReconnect({String? device}) async {
   BeanSlowReconnectCooldown.setPending(true);
   try {
-    final result = await const MethodChannel('live_record/recorder').invokeMethod<String>('beanSlowReconnect');
+    final result = await const MethodChannel('live_record/recorder')
+        .invokeMethod<String>('beanSlowReconnect', device == null ? null : {'device': device});
     BeanSlowReconnectCooldown.recordNativeResult(result);
     return result;
   } on MissingPluginException {

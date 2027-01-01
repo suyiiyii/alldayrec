@@ -416,7 +416,7 @@ final class BeanWifi {
     case .cellularDenied: reason = "cellularDenied"
     case .wifiDenied: reason = "wifiDenied"
     case .localNetworkDenied: reason = "localNetworkDenied"
-    @unknown default: reason = "other"
+    default: reason = "other"
     }
     return "\(p.status)" + (reason.isEmpty ? "" : " \(reason)")
   }
@@ -603,14 +603,22 @@ final class BeanWifi {
     return b
   }
 
+  private let closeLock = NSLock()
+  private var closed = false
+
   /// FINISH (the SDK's goodbye), the socket closed and the hotspot forgotten: iOS goes back to the Wi-Fi it had.
+  /// Idempotent and safe to invoke off the main thread without duplicating hotspot removal or logs.
   func close() {
+    closeLock.lock()
+    if closed { closeLock.unlock(); return }
+    closed = true
+    closeLock.unlock()
     try? text("FINISH")
     ws?.cancel(); ws = nil
     udp?.stop(); udp = nil
     NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
     monitor?.cancel(); monitor = nil
-    UploadPath.device = nil
+    if UploadPath.device == device { UploadPath.device = nil }
     let listed = DispatchSemaphore(value: 0)
     var still: Bool?
     NEHotspotConfigurationManager.shared.getConfiguredSSIDs { still = $0.contains(self.ssid); listed.signal() }

@@ -75,6 +75,8 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         fun wifiJoin(ssid: String, password: String, endpoint: ByteArray, timeoutMs: Long, packetGapMs: Int): Unit =
             wifiJoin(ssid, password, endpoint, timeoutMs)
         fun wifiLeave() {}
+        /** Called when a fast-transfer request reaches step `"done"` (normal finish, skip, low battery, timeout, etc.). */
+        fun wifiFinished() {}
         /** reconnect_s (SU-722): the WebSocket closed and a new one on the same hotspot, within about 5 s, or it throws. */
         fun wifiReconnect(): Unit = throw Exception("no Wi-Fi")
         /** GET /api/coverage for this bean over [since, until) (unix ms): its first bind and the spans [from, to) of its
@@ -182,6 +184,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             field = value
             val on = value != null && value["step"] != "done"
             if (on != (fastAt > 0)) { fastAt = if (on) io.now() else 0; keep() }
+            if (value?.get("step") == "done") io.wifiFinished()
         }
     private var fastAt = 0L  // when the fast transfer under way began (wifiStep), 0: none
     var recording: Boolean

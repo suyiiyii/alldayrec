@@ -211,6 +211,7 @@ queue.target?.token = "renewed"
 precondition(again2.active)
 
 // GATT discovery of AUTH+AUTH_SECURE upgrades a flags == -1 LR link to v2 on the fly and pins v2:<name>
+BoundDeviceStore.remove(prefs, name: legacyLr)
 let hiddenBoard = FakeBoard()
 let upgraded = try link(hiddenBoard, explicit: true, flags: -1, device: "LR-R2C-HIDE")
 precondition(upgraded.managed && upgraded.offline)
@@ -253,3 +254,35 @@ precondition(!back.valid)
 board.connect()
 queue.target = UploadTarget(server: "http://127.0.0.1:1")  // a certificate is never fetched over plain HTTP
 precondition((try? link(board)) == nil && board.writes.isEmpty)
+
+// 5. BoundDeviceStore: legacy migration, multi-device soft cap (3), independent enable/remove
+do {
+  // Smooth legacy migration: bound device while on mic (stopped) preserves binding with enabled=false & micEnabled=false
+  let leg = UserDefaults()
+  leg.set("mic", forKey: "source")
+  leg.set(false, forKey: "active")
+  leg.set("D3200-1111", forKey: "bleName")
+  leg.set("id-1", forKey: "bleId")
+  BoundDeviceStore.ensureMigrated(leg)
+  precondition(!BoundDeviceStore.isMicEnabled(leg))
+  let migrated = BoundDeviceStore.list(leg)
+  precondition(migrated.count == 1 && migrated[0].name == "D3200-1111" && !migrated[0].enabled)
+
+  // Soft cap of 3 + independent disable/remove
+  let multi = UserDefaults()
+  _ = try BoundDeviceStore.upsert(multi, name: "D3200-0001", address: "u1")
+  _ = try BoundDeviceStore.upsert(multi, name: "LR-P1-0002", address: "u2")
+  _ = try BoundDeviceStore.upsert(multi, name: "D3200-0003", address: "u3")
+  precondition(BoundDeviceStore.list(multi).count == 3)
+  precondition(!BoundDeviceStore.canAdd(multi, name: "LR-P1-0004"))
+  precondition(BoundDeviceStore.canAdd(multi, name: "LR-P1-0002"))
+  var hitLimit = false
+  do { _ = try BoundDeviceStore.upsert(multi, name: "LR-P1-0004", address: "u4") }
+  catch BoundDeviceError.deviceLimitReached(let m) { hitLimit = (m == 3) }
+  precondition(hitLimit)
+  BoundDeviceStore.setEnabled(multi, name: "LR-P1-0002", enabled: false)
+  precondition(BoundDeviceStore.find(multi, name: "LR-P1-0002")?.enabled == false)
+  precondition(BoundDeviceStore.find(multi, name: "D3200-0001")?.enabled == true)
+  precondition(BoundDeviceStore.remove(multi, name: "D3200-0001"))
+  precondition(BoundDeviceStore.list(multi).count == 2 && BoundDeviceStore.canAdd(multi, name: "LR-P1-0004"))
+}

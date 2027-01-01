@@ -67,7 +67,8 @@ void main() {
       await tester.pumpWidget(const SizedBox());
 
       // the device page
-      await tester.pumpWidget(zh(const Scaffold(body: RecorderPage(onSource: _noop))));
+      final devName = (hw['name'] as String?) ?? 'D3200-TEST';
+      await tester.pumpWidget(zh(Scaffold(body: RecorderDetailPage(deviceName: devName, onSource: _noop))));
       await tester.pump();
       await tester.pump();
       expect(find.text(c['page_chip'] as String), findsOneWidget, reason: 'the device page');
@@ -80,7 +81,7 @@ void main() {
       expect(find.text(androidPrompt ?? c['page'] as String), findsOneWidget, reason: 'the Android device page');
       if (androidPrompt != null) {
         await tester.pumpWidget(zh(Theme(data: ThemeData(platform: TargetPlatform.iOS),
-            child: const Scaffold(body: RecorderPage(onSource: _noop)))));
+            child: Scaffold(body: RecorderDetailPage(deviceName: devName, onSource: _noop)))));
         await tester.pump();
         await tester.pump();
         expect(find.text(c['page'] as String), findsOneWidget, reason: 'the iOS device page');

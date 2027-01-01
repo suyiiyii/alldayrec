@@ -365,19 +365,24 @@ object WidgetTogglePlanner {
     ): String? {
         fun norm(raw: String?): String? {
             val s = raw?.trim().orEmpty()
-            return if (s == "mic" || s == "ble") s else null
+            return if (s == "mic" || s == "ble" || s == "both") s else null
         }
         val p = norm(prefsSource)
         val snap = norm(snapshotSource)
         val act = norm(activeSource)
+        // Concurrent phone mic + hardware ("both"): desktop widget always resolves to phone mic
+        // so it can stop/toggle the phone mic without failing closed when prefs="ble" and snapshot="mic".
+        if (act == "both") return "mic"
+        val effSnap = if (snap == "both") "mic" else snap
+        val effP = if (p == "both") "mic" else p
         val present = buildSet {
-            if (p != null) add(p)
-            if (snap != null) add(snap)
+            if (effP != null) add(effP)
+            if (effSnap != null) add(effSnap)
             if (act != null) add(act)
         }
         if (present.size != 1) return null
         val only = present.first()
-        if (only == "mic" && p != "mic") return null
+        if (only == "mic" && effP != "mic") return null
         return only
     }
 

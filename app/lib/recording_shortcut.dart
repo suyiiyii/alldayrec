@@ -35,12 +35,30 @@ enum RecordingAction {
 }
 
 RecordingAction recordingAction(String command, String source, Map status) {
-  if (!const {'start', 'stop', 'toggle'}.contains(command) ||
-      status['dfuBusy'] == true ||
-      (status['source'] != null && status['source'] != source)) {
+  if (!const {'start', 'stop', 'toggle'}.contains(command) || status['dfuBusy'] == true) {
     return RecordingAction.unavailable;
   }
+  final rawSource = status['source'];
+  final hasMultiMic = status['mic'] is Map;
   bool start(bool active) => command == 'toggle' ? !active : command == 'start';
+
+  // Concurrent phone mic + hardware ("both"): shortcuts cleanly control phone mic without failing or disturbing hardware.
+  if (rawSource == 'both') {
+    final micActive = hasMultiMic ? (status['mic'] as Map)['running'] == true : true;
+    if (start(micActive)) return micActive ? RecordingAction.unchanged : RecordingAction.startMic;
+    return micActive || status['micRecovery'] != null ? RecordingAction.stopMic : RecordingAction.unchanged;
+  }
+
+  // Multi-device status with explicit `mic` block: phone-mic shortcuts remain usable even while hardware runs.
+  if (source == 'mic' && hasMultiMic) {
+    final active = (status['mic'] as Map)['running'] == true;
+    if (start(active)) return active ? RecordingAction.unchanged : RecordingAction.startMic;
+    return active || status['micRecovery'] != null ? RecordingAction.stopMic : RecordingAction.unchanged;
+  }
+
+  if (rawSource != null && rawSource != source) {
+    return RecordingAction.unavailable;
+  }
   if (source == 'mic') {
     final active = status['running'] == true;
     if (start(active)) return active ? RecordingAction.unchanged : RecordingAction.startMic;

@@ -30,9 +30,87 @@ bool localAddress(InternetAddress ip) {
 }
 
 class Recorder {
+  static const maxBoundDevices = 3;
   static Future<bool> localNetwork() async =>
       !Platform.isAndroid || await _ch.invokeMethod<bool>('localNetwork') == true;
   static const _ch = MethodChannel('live_record/recorder');
+
+  static Map<String, Object?> _credentialArgs({
+    required String server,
+    required String auth,
+    String? upload,
+    String? accountId,
+    bool? pollTalk,
+  }) {
+    final separated = upload?.trim() ?? '';
+    final effective = separated.isNotEmpty || accountId != null ? separated : auth;
+    if (!validServer(server) || effective.trim().isEmpty) {
+      throw PlatformException(code: 'connectionRequired');
+    }
+    return {
+      'server': server,
+      'token': effective,
+      if (separated.isNotEmpty) 'uploadToken': separated,
+      if (separated.isNotEmpty && auth.isNotEmpty) 'ownershipBearer': auth,
+      if (accountId != null && accountId.isNotEmpty) 'accountId': accountId,
+      if (pollTalk != null) 'pollTalk': pollTalk && separated.isEmpty && (accountId == null || accountId.isEmpty),
+    };
+  }
+
+  static Future<void> startMic({
+    required String server,
+    required String token,
+    String? uploadToken,
+    String? accountId,
+    bool? pollTalk,
+    required String device,
+    required Map<String, int> slices,
+  }) =>
+      _ch.invokeMethod('startMic', {
+        ..._credentialArgs(server: server, auth: token, upload: uploadToken, accountId: accountId, pollTalk: pollTalk),
+        'device': device,
+        ...slices,
+      });
+
+  static Future<void> stopMic() => _ch.invokeMethod('stopMic');
+
+  static Future<void> stopDevice(String device) => _ch.invokeMethod('stopDevice', {'device': device});
+
+  static Future<void> setDeviceEnabled(
+    String device,
+    bool enabled, {
+    String? server,
+    String? token,
+    String? uploadToken,
+    String? accountId,
+    bool? pollTalk,
+    String? deviceName,
+    Map<String, int>? slices,
+  }) =>
+      _ch.invokeMethod('setDeviceEnabled', {
+        'device': device,
+        'enabled': enabled,
+        if (enabled && server != null && token != null)
+          ..._credentialArgs(server: server, auth: token, upload: uploadToken, accountId: accountId, pollTalk: pollTalk),
+        'deviceName': ?deviceName,
+        ...?slices,
+      });
+
+  static Future<void> syncDevices({
+    required String server,
+    required String token,
+    String? uploadToken,
+    String? accountId,
+    bool? pollTalk,
+    required String device,
+    required Map<String, int> slices,
+  }) =>
+      _ch.invokeMethod('syncDevices', {
+        ..._credentialArgs(server: server, auth: token, upload: uploadToken, accountId: accountId, pollTalk: pollTalk),
+        'device': device,
+        ...slices,
+      });
+
   static Future<void> start({
     required String server,
     required String token,
@@ -42,24 +120,13 @@ class Recorder {
     required String device,
     required String source,
     required Map<String, int> slices,
-  }) {
-    final separated = uploadToken?.trim() ?? '';
-    final effective = separated.isNotEmpty || accountId != null ? separated : token;
-    if (!validServer(server) || effective.trim().isEmpty) {
-      throw PlatformException(code: 'connectionRequired');
-    }
-    return _ch.invokeMethod('start', {
-      'server': server,
-      'token': effective,
-      if (separated.isNotEmpty) 'uploadToken': separated,
-      if (separated.isNotEmpty && token.isNotEmpty) 'ownershipBearer': token,
-      if (accountId != null && accountId.isNotEmpty) 'accountId': accountId,
-      if (pollTalk != null) 'pollTalk': pollTalk && separated.isEmpty && (accountId == null || accountId.isEmpty),
-      'device': device,
-      'source': source,
-      ...slices,
-    });
-  }
+  }) =>
+      _ch.invokeMethod('start', {
+        ..._credentialArgs(server: server, auth: token, upload: uploadToken, accountId: accountId, pollTalk: pollTalk),
+        'device': device,
+        'source': source,
+        ...slices,
+      });
   static Future<List> discover(bool prompt) async {
     if (prompt && !await localNetwork()) return [];
     return await _ch.invokeListMethod('discoverServers') ?? [];
@@ -127,8 +194,9 @@ class Recorder {
   /// A file of cacheDir() to the system share sheet (导出音频), answered as it opens: the file is the app's to read after.
   static Future<void> share(String path, String type) => _ch.invokeMethod('share', {'path': path, 'type': type});
   static Future<String> version() async => (await _ch.invokeMethod('version')) as String;  // this build: 1.4.9+24
-  // the BLE recorder: which one is bound, what it last said, how a firmware update goes (firmware.dart)
-  static Future<Map> recorder() async => (await _ch.invokeMethod('recorder')) as Map;
+  // bound BLE recorders: list + primary device metadata, what each last said, how a firmware update goes (firmware.dart)
+  static Future<Map> recorder({String? device}) async =>
+      (await _ch.invokeMethod('recorder', device == null ? null : {'device': device})) as Map? ?? {};
   static Future<void> localRemove(String device) async {
     await _ch.invokeMethod('local_remove', {'device': device});
   }
@@ -151,9 +219,10 @@ class Recorder {
       _ch.invokeMethod('bind', {'name': name, 'address': address, 'confirmed': true});
   static Future<void> repair(String name, String address) =>
       _ch.invokeMethod('repair', {'name': name, 'address': address});
-  static Future<void> beanControl(String action, int seconds) =>
-      _ch.invokeMethod('beanControl', {'action': action, 'seconds': seconds});
-  static Future<void> pause(int s) => _ch.invokeMethod('pause', {'s': s});  // 0: record again
+  static Future<void> beanControl(String action, int seconds, {String? device}) =>
+      _ch.invokeMethod('beanControl', {'action': action, 'seconds': seconds, 'device': ?device});
+  static Future<void> pause(int s, {String? device}) =>
+      _ch.invokeMethod('pause', {'s': s, 'device': ?device});  // 0: record again
   /// 设置 › 锁屏显示对话内容: the conversation on the lock screen and the notification's public version too.
   static Future<void> glance(bool on, {required bool pollTalk}) =>
       _ch.invokeMethod('glance', {'on': on, 'pollTalk': pollTalk});
@@ -253,8 +322,10 @@ class Recorder {
   /// A link that arrived before Flutter was listening (cold start); null when there is none.
   static Future<String?> takeLink() async => _ch.invokeMethod<String>('takeLink');
   /// A bean's Wi-Fi fast transfer: on still (wifi), and its syncDone / syncTotal KB, without status()'s queue listing.
-  static Future<Map> progress() async => (await _ch.invokeMethod('progress')) as Map;
-  static Future<String?> beanWifi() => _ch.invokeMethod<String>('beanWifi');  // the bean's Wi-Fi fast transfer, once (#431): recording, vpn or ok; Android also permission (asked now: tap again once allowed)
+  static Future<Map> progress({String? device}) async =>
+      (await _ch.invokeMethod('progress', device == null ? null : {'device': device})) as Map;
+  static Future<String?> beanWifi({String? device}) =>
+      _ch.invokeMethod<String>('beanWifi', device == null ? null : {'device': device});  // the bean's Wi-Fi fast transfer, once (#431): recording, vpn, busy, or ok; Android also permission (asked now: tap again once allowed)
   /// Session-bound operation. Only native inspection results and validated action
   /// arguments go here, never a web request or an opaque control frame.
   static Future<Map> boardAction(String device, String action, [Map fields = const {}]) async {
@@ -264,7 +335,8 @@ class Recorder {
     return result;
   }
   static Future<void> retryUpload() => _ch.invokeMethod('retryUpload');
-  static Future<void> listen(bool on) => _ch.invokeMethod('listen', {'on': on});  // the recorder's sound played on this phone
+  static Future<void> listen(bool on, {String? device}) =>
+      _ch.invokeMethod('listen', {'on': on, 'device': ?device});  // the recorder's sound played on this phone
   /// A web page's <input type=file> (导入录音) on Android: the system's file picker; the chosen files' content:// URIs.
   /// Always answers: on a throw the WebView never releases the input, which stays dead until the page reloads.
   static Future<List<String>> pickFiles(bool multiple, List<String> types) async {
@@ -285,6 +357,29 @@ class Recorder {
     final (type, frames) = errorSummary(e, s);
     if (!_errors.add('$type ${frames.firstOrNull}')) return;
     _ch.invokeMethod('error', {'type': type, 'stack': frames.join(' < ')}).catchError((_) => null);
+  }
+
+  /// Takes only [device]'s BLE link down (leaving phone mic and other devices running), runs [f], and releases hold.
+  static Future<void> withoutDeviceLink(String? device, Future<void> Function() f) async {
+    if (device == null || device.isEmpty) return withoutLink(f);
+    hold = true;
+    try {
+      await stopDevice(device);
+      for (var i = 0; i < 20; i++) {
+        final st = await status();
+        final devs = st['devices'];
+        if (devs is List) {
+          final entry = devs.whereType<Map>().where((d) => d['name'] == device).firstOrNull;
+          if (entry == null || entry['running'] != true) break;
+        } else if (st['running'] != true) {
+          break;
+        }
+        await Future.delayed(const Duration(milliseconds: 250));
+      }
+      await f();
+    } finally {
+      hold = false;
+    }
   }
 
   /// Takes the BLE link down, runs `f`, and lets it come back (the home page's ticker restarts it).

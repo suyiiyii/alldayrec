@@ -71,12 +71,9 @@ final class Uploader: Thread {
     let snap = CaptureUploadStore.snapshot(owner.prefs)
     let cfg = snap.config
     if UploadAnswer.waits(haltedAt: haltedAt, now: Recorder.now(), beanWifi: UploadPath.device != nil, haltMs: cfg.refusedCooldownMs) { _ = wake.wait(timeout: .now() + 2); return }
-    // a recorder's pieces from its hold (a bean's: its live transfer) on go first: what is said now, ahead of a
-    // backlog read off its card or left by an outage (11-20: after a Wi-Fi fast transfer the live page waited 4 min)
-    let all = Uploader.files(dir), ahead = { [owner] (f: URL) in
-      Store.piece(f).map { p in p.device.flatMap { owner.hold($0) ?? owner.liveFrom($0) }.map { p.start >= $0 } ?? false } ?? false
-    }
-    let q = all.filter(ahead) + all.filter { !ahead($0) }
+    // Cross-device live-first: any device's live pieces go ahead of any device's historical offline backlog.
+    let all = Uploader.files(dir)
+    let q = Store.prioritizeQueue(all, holdOf: owner.hold, liveFromOf: owner.liveFrom, nowMs: Recorder.now())
     ends(q)
     guard let f = q.first, let p = Store.piece(f) else { Thread.sleep(forTimeInterval: 1); return }
     let b = alone > 0 ? [f] : Store.batch(q, maxBatch: cfg.batchMax, batchGapMs: Int64(cfg.batchGapMs))
@@ -270,17 +267,27 @@ final class Uploader: Thread {
     return (bind, spans.compactMap { $0.count == 2 ? ($0[0].int64Value, $0[1].int64Value) : nil })
   }
 
-  /// A bean's recording end (`end:<device>`, BeanLink: the bean stopped and all of it is up): told once none of its
-  /// pieces is left, again until the server takes it, as on Android (10-25: a bean's end never reached the server).
+  /// Per-device recording ends (`end:` for phone mic, `end:<device>` for each hardware recorder): told once none of
+  /// that device's pieces is left, again until the server takes it. Also drains legacy `endAt`/`endDevice` if present.
   private func ends(_ q: [URL]) {
     guard let account = target else { return }
     let d = owner.prefs
+    // Migrate legacy single-slot endAt/endDevice into per-device end:<device> key once.
+    if let legacyAt = owner.timestamp("endAt") {
+      let legacyDev = d.string(forKey: "endDevice") ?? ""
+      let key = "end:\(legacyDev)"
+      if owner.timestamp(key) == nil { d.set(legacyAt, forKey: key) }
+      d.removeObject(forKey: "endAt")
+      d.removeObject(forKey: "endDevice")
+    }
     for k in d.dictionaryRepresentation().keys where k.hasPrefix("end:") {
-      let device = String(k.dropFirst(4)), at = (d.object(forKey: k) as? NSNumber)?.int64Value ?? 0
-      let left = q.compactMap { Store.piece($0) }.filter { $0.device == device }.map(\.start)
-      if left.contains(where: { $0 >= at }) { d.removeObject(forKey: k); continue }  // recording again: no end
+      let raw = String(k.dropFirst(4))
+      let devOpt: String? = raw.isEmpty ? nil : raw
+      let at = (d.object(forKey: k) as? NSNumber)?.int64Value ?? 0
+      let left = q.compactMap { Store.piece($0) }.filter { $0.device == devOpt }.map(\.start)
+      if left.contains(where: { $0 >= at }) { endDue[k] = nil; d.removeObject(forKey: k); continue }  // recording again: no end
       if !left.isEmpty || Recorder.now() < endDue[k] ?? 0 { continue }
-      if end(at, device: device, account: account) { endDue[k] = nil; owner.acknowledgeEnd(k, at: at, target: account) }
+      if end(at, device: devOpt, account: account) { endDue[k] = nil; owner.acknowledgeEnd(k, at: at, target: account) }
       else { endDue[k] = Recorder.now() + 5000 }  // the pieces meanwhile go on
     }
   }

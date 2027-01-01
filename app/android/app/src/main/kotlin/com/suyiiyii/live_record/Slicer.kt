@@ -12,9 +12,9 @@ import android.util.Log
 import java.io.File
 import java.nio.ByteBuffer
 
-/** Opus frames from the microphone's encoder cut into self-contained Ogg files whose length depends on the app state,
- *  named by the wall time of their first frame. With the BLE recorder as the source (`ble`) the microphone stays off:
- *  BleLink makes the pieces, as long as sliceS() says, and counts them in `files`. */
+/** Opus frames from the phone microphone's encoder cut into self-contained Ogg files whose length depends on the app
+ *  state, named by the wall time of their first frame. Strictly phone-mic only: BLE/D3200 recorders own their own
+ *  independent links and never tag or mutate Slicer pieces. */
 class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: Int, @Volatile var offS: Int,
              private val ble: Boolean = false, private val am: AudioManager? = null, private val device: String = "phone",
              private val onPieceStart: ((Long) -> Unit)? = null,
@@ -35,8 +35,6 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
     @Volatile var error: String? = null
     /** Wall-clock start (ms) of the currently open, unflushed `.part` piece (0 when no piece is open). */
     @Volatile var activePieceStartMs: Long = 0L
-    /** The BLE recorder's name: pieces carry it in their file name (start, '@', device name, then .ogg) and go up as that device. */
-    @Volatile var tag: String? = null
     private var thread: Thread? = null
     private val sr = 16000
     val input = MicInput(sr)
@@ -72,8 +70,7 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
                 (state < fileSlice && ptsUs - fileStartUs >= state * 1_000_000L))) closeFile()
         if (muxer == null) {
             val pieceStart = wallMs + ptsUs / 1000
-            val suffix = tag?.let { "@$it" } ?: if (captureGainDb != 0) "_g$captureGainDb" else ""
-            part = File(dir, "$pieceStart$suffix.part")
+            part = File(dir, piecePartName(pieceStart, captureGainDb))
             muxer = MediaMuxer(part!!.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG).also {
                 track = it.addTrack(format!!)
                 it.start()
@@ -140,6 +137,10 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
     }
 
     companion object {
+        /** Phone-mic piece part file name: never carries an `@<hardware>` tag. */
+        internal fun piecePartName(pieceStart: Long, captureGainDb: Int = CAPTURE_GAIN_DB): String =
+            "$pieceStart${if (captureGainDb != 0) "_g$captureGainDb" else ""}.part"
+
         internal fun publishPiece(part: File, move: (File, File) -> Unit = { from, to ->
             java.nio.file.Files.move(from.toPath(), to.toPath())
         }): File {

@@ -87,7 +87,7 @@ void main() {
         locale: locale,
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
-        home: const Scaffold(body: RecorderPage(onSource: _noop)),
+        home: const Scaffold(body: RecorderDetailPage(deviceName: 'LR-R2C-1A2B', onSource: _noop)),
       ));
       await tester.pump();
       await tester.pump();

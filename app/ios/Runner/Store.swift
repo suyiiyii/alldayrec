@@ -1204,6 +1204,73 @@ struct MicInterruptNotice: Equatable {
   }
 }
 
+/// Process-wide mutual exclusion for D3200 Wi-Fi hotspot fast transfer: an iPhone can only join one bean hotspot at a
+/// time. A second D3200 requesting Wi-Fi fast transfer while another holds this lock is refused cleanly without
+/// interrupting the active transfer, phone mic recording, or other BLE links.
+enum BeanWifiMutex {
+  private static let lock = NSLock()
+  private static var owner: String?
+  private static var ownerLease: String?
+
+  /// Acquires the hotspot mutex for `device` and returns a unique lease id (or nil if held by another device).
+  /// Passing the current `lease` for `device` reuses the lease idempotently (click-to-lock -> join).
+  static func acquire(_ device: String, lease: String? = nil) -> String? {
+    guard !device.isEmpty else { return nil }
+    lock.lock()
+    defer { lock.unlock() }
+    if owner == nil {
+      let id = UUID().uuidString
+      owner = device
+      ownerLease = id
+      return id
+    }
+    if owner == device, let lease, lease == ownerLease {
+      return ownerLease
+    }
+    return nil
+  }
+
+  static func tryAcquire(_ device: String) -> Bool {
+    guard !device.isEmpty else { return false }
+    lock.lock()
+    defer { lock.unlock() }
+    if owner == nil {
+      owner = device
+      ownerLease = UUID().uuidString
+      return true
+    }
+    return owner == device
+  }
+
+  static func release(_ device: String, lease: String? = nil) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard owner == device else { return }
+    if let lease, ownerLease != lease { return }
+    owner = nil
+    ownerLease = nil
+  }
+
+  static func holder() -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    return owner
+  }
+
+  static func isBusyFor(_ device: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return owner != nil && owner != device
+  }
+
+  static func reset() {
+    lock.lock()
+    defer { lock.unlock() }
+    owner = nil
+    ownerLease = nil
+  }
+}
+
 /// Persisted recording recovery decision at launch (after iOS reclaims the app in the background).
 enum MicKillRecovery {
   enum LaunchAction: Equatable {
@@ -1212,6 +1279,28 @@ enum MicKillRecovery {
     case restoreBLE
     case autoRecoverNow
     case deferUntilForeground
+  }
+
+  enum MicAction: Equatable {
+    case none
+    case clearStale
+    case autoRecoverNow
+    case deferUntilForeground
+  }
+
+  /// Decoupled multi-source launch recovery plan: BLE hardware links always restore independently
+  /// (including background state restoration) while phone-mic recovery runs in foreground or defers until foreground.
+  struct LaunchPlan: Equatable {
+    let restoreBleDevices: [String]
+    let micAction: MicAction
+  }
+
+  static func launchPlan(micEnabled: Bool, enabledBleDevices: [String], hasCredentials: Bool, foreground: Bool) -> LaunchPlan {
+    guard hasCredentials else {
+      return LaunchPlan(restoreBleDevices: [], micAction: micEnabled ? .clearStale : .none)
+    }
+    let mic: MicAction = !micEnabled ? .none : (foreground ? .autoRecoverNow : .deferUntilForeground)
+    return LaunchPlan(restoreBleDevices: enabledBleDevices, micAction: mic)
   }
 
   static func launchAction(wasActive: Bool, source: String?, hasCredentials: Bool, foreground: Bool) -> LaunchAction {
@@ -1260,6 +1349,37 @@ extension Store {
       last = p
     }
     return out
+  }
+
+  static let liveRecencyMs: Int64 = 300_000
+
+  /// Cross-device live-first queue prioritization: ANY device's live pieces (phone mic or any connected hardware)
+  /// always go ahead of ANY device's historical offline backlog (e.g. a bean's SD-card or Wi-Fi fast-transfer backlog).
+  /// Within each tier, chronological start order is preserved.
+  static func prioritizeQueue(
+    _ q: [URL],
+    holdOf: (String) -> Int64?,
+    liveFromOf: (String) -> Int64?,
+    nowMs: Int64
+  ) -> [URL] {
+    guard q.count > 1 else { return q }
+    let latestInQueue = q.compactMap { piece($0)?.start }.max() ?? nowMs
+    let refMs = latestInQueue < 1_000_000_000_000 ? latestInQueue : max(nowMs, latestInQueue)
+    func isLive(_ f: URL) -> Bool {
+      guard let p = piece(f) else { return false }
+      // Always enforce recency window: BeanSync never clears live:<dev>, so hours-old offline
+      // or Wi-Fi fast-transfer backlog must NEVER pre-empt another device's live pieces.
+      let recent = p.start >= refMs - liveRecencyMs && p.start <= refMs + 60_000
+      guard recent else { return false }
+      if let d = p.device {
+        if let marker = holdOf(d) ?? liveFromOf(d) {
+          return p.start >= marker
+        }
+        return true
+      }
+      return true
+    }
+    return q.filter(isLive) + q.filter { !isLive($0) }
   }
 
   static let maxPieceSeconds: Double = 3600

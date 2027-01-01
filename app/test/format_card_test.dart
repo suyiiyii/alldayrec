@@ -33,7 +33,7 @@ void main() {
       return null;
     });
     await tester.pumpWidget(const MaterialApp(localizationsDelegates: AppLocalizations.localizationsDelegates,
-        supportedLocales: AppLocalizations.supportedLocales, home: Scaffold(body: RecorderPage(onSource: _noop))));
+        supportedLocales: AppLocalizations.supportedLocales, home: Scaffold(body: RecorderDetailPage(deviceName: 'LR-P3-TEST', onSource: _noop))));
     await tester.pump();
     await tester.pump();
   }

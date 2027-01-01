@@ -81,19 +81,24 @@ String? resolveWidgetSource({
 }) {
   String? norm(String? raw) {
     final s = raw?.trim();
-    return (s == 'mic' || s == 'ble') ? s : null;
+    return (s == 'mic' || s == 'ble' || s == 'both') ? s : null;
   }
 
   final cfg = norm(configuredSource);
   final snap = norm(snapshotSource);
   final act = norm(activeSource);
+  // Concurrent phone mic + hardware ('both'): desktop widget always resolves to phone mic
+  // so it can stop/toggle the phone mic without failing closed when prefs='ble' and snapshot='mic'.
+  if (act == 'both') return 'mic';
+  final effSnap = snap == 'both' ? 'mic' : snap;
+  final effCfg = cfg == 'both' ? 'mic' : cfg;
   final present = <String>{};
-  if (cfg != null) present.add(cfg);
-  if (snap != null) present.add(snap);
+  if (effCfg != null) present.add(effCfg);
+  if (effSnap != null) present.add(effSnap);
   if (act != null) present.add(act);
   if (present.length != 1) return null;
   final only = present.first;
-  if (only == 'mic' && cfg != 'mic') return null;
+  if (only == 'mic' && effCfg != 'mic') return null;
   return only;
 }
 

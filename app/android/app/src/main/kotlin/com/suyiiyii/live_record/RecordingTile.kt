@@ -32,9 +32,14 @@ class RecordingTile : TileService() {
             val tile = qsTile ?: return
             val b = RecorderService.bean
             val board = RecorderService.link
-            val ble = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
-                .getString("flutter.source", "mic") == "ble"
-            val active = tileRecording(ble, RecorderService.slicer != null && board == null && b == null,
+            val micOn = RecorderService.slicer != null
+            val hasEnabledHw = runCatching {
+                BoundDeviceStore.list(RecordingAccount.prefs(this@RecordingTile)).any { it.enabled }
+            }.getOrDefault(false)
+            // When phone mic is running (including concurrent with hardware), tile reflects & toggles phone mic;
+            // otherwise when enabled hardware is bound, reflect primary hardware status.
+            val ble = !micOn && (hasEnabledHw || b != null || board != null)
+            val active = tileRecording(ble, micOn,
                 b?.connected ?: (board?.state?.get("code") == "connected"), b != null,
                 b?.hw?.get("recording") as? Boolean,
                 (b?.pausedUntil ?: board?.pausedUntil ?: 0L) > System.currentTimeMillis())

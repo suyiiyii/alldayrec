@@ -118,15 +118,15 @@
   "cancel": "取消",
   "remove": "移除",
   "removeRecorder": "移除这台设备",
-  "removeRecorderSub": "这台手机不再连接它，改用手机麦克风",
+  "removeRecorderSub": "这台手机不再连接它，不影响其他设备和手机麦克风",
   "removeRecorderTitle": "移除 {name}？",
   "@removeRecorderTitle": {
     "placeholders": {
       "name": {}
     }
   },
-  "removeRecorderBody": "这台手机将不再连接它，改用手机麦克风。设备里的录音不会删除，同账号的其他手机不受影响。\n\n如需重新配对或交给他人，长按录音豆按键 10 秒（进入绿灯呼吸配对模式）。",
-  "removeBeanBody": "这台手机将不再连接这颗录音豆，改用手机麦克风。录音豆本身和里面未取回的录音都不会更改。",
+  "removeRecorderBody": "这台手机将不再连接它，不影响其他设备和手机麦克风。设备里的录音不会删除，同账号的其他手机不受影响。\n\n如需重新配对或交给他人，长按录音豆按键 10 秒（进入绿灯呼吸配对模式）。",
+  "removeBeanBody": "这台手机将不再连接这颗录音豆，不影响其他设备和手机麦克风。录音豆本身和里面未取回的录音都不会更改。",
   "resetPairing": "重置设备蓝牙配对",
   "resetPairingSub": "仅在无法长按设备按键时使用：清除设备上的手机配对，保留设备里的录音",
   "resetPairingOffline": "连上录音设备后可用",
@@ -1213,5 +1213,42 @@
   "repairAvailableBody": "检测到这台录音设备已重置配对。点一下直接重新配对，无需进系统蓝牙设置，已有录音记录不受影响。",
   "repairAction": "一键重新配对",
   "repairInProgress": "正在发起配对…",
-  "errRepairNotFound": "附近已找不到待重新配对的录音设备，请靠近后重试"
+  "errRepairNotFound": "附近已找不到待重新配对的录音设备，请靠近后重试",
+  "deviceLimitReached": "最多同时添加 {max} 台录音设备，请先移除一台再添加",
+  "@deviceLimitReached": {
+    "placeholders": {
+      "max": {}
+    }
+  },
+  "deviceLimitBanner": "已添加 {count}/{max} 台录音设备（已达上限）",
+  "@deviceLimitBanner": {
+    "placeholders": {
+      "count": {},
+      "max": {}
+    }
+  },
+  "deviceListHeader": "已添加的设备（{count}/{max}）",
+  "@deviceListHeader": {
+    "placeholders": {
+      "count": {},
+      "max": {}
+    }
+  },
+  "alreadyAdded": "已添加",
+  "deviceDisabled": "已关闭",
+  "deviceEnableSwitch": "连接这台设备",
+  "beanWifiOtherBusy": "另一台录音设备正在 Wi‑Fi 快传，请等它传完再试",
+  "multiSourcesRecording": "{count} 个设备正在录音",
+  "@multiSourcesRecording": {
+    "placeholders": {
+      "count": {}
+    }
+  },
+  "activeSourcesCount": "{count} 个在录",
+  "@activeSourcesCount": {
+    "placeholders": {
+      "count": {}
+    }
+  },
+  "phoneMicToggleSub": "可与录音设备同时开启，互不影响"
 }

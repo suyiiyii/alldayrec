@@ -481,6 +481,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     debugServer.onUnbound = () => _setSource('mic');  // as the recorder page's unbinding
     WidgetsBinding.instance.addObserver(this);
     BeanSlowDismissed.load();
+    unawaited(_loadAliases());
     _entries.setMethodCallHandler((call) async {
       if (call.method == 'ready') await _readEntries();
     });
@@ -575,9 +576,20 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         unawaited(_syncWidgetStatus());
         if (ticks % 30 == 0) unawaited(_refreshWidgetData());
       }
-      // the BLE recorder records by itself: with it as the source the link just runs, no start/stop (a failed start,
-      // e.g. a permission still to grant, is tried again every 30 s)
-      if (ble && !Recorder.hold && s['dfuBusy'] != true && s['running'] != true && _signedIn && settings?.hasUploadCredentials == true &&
+      // Enabled hardware devices reconnect independently without touching phone mic.
+      final dfuBusy = s['dfuBusy'] == true;
+      final dfuJustFinished = _wasDfuBusy && !dfuBusy;
+      _wasDfuBusy = dfuBusy;
+      final boundDevices = boundDeviceList(s);
+      final needsDeviceSync = boundDevices.any((d) => d['enabled'] != false && d['running'] != true);
+      if (dfuJustFinished && boundDevices.any((d) => d['enabled'] != false) && !Recorder.hold && _signedIn && settings?.hasUploadCredentials == true) {
+        autoStarted = DateTime.now();
+        await _syncDevices();
+      } else if (needsDeviceSync && !Recorder.hold && !dfuBusy && _signedIn && settings?.hasUploadCredentials == true &&
+          DateTime.now().difference(autoStarted).inSeconds >= 30) {
+        autoStarted = DateTime.now();
+        await _syncDevices();
+      } else if (ble && s['devices'] == null && boundDevices.isEmpty && !Recorder.hold && !dfuBusy && s['running'] != true && _signedIn && settings?.hasUploadCredentials == true &&
           DateTime.now().difference(autoStarted).inSeconds >= 30) {
         autoStarted = DateTime.now();
         await _start();
@@ -620,7 +632,24 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   }
 
   DateTime autoStarted = DateTime(2000);
-  bool get ble => fakeStatus.isNotEmpty ? status['source'] == 'ble' : settings?.source == 'ble';
+  bool _wasDfuBusy = false;
+  Map<String, String> _aliases = {};
+  List<Map> get _boundDevices => boundDeviceList(status);
+  Map get _micStatus => micStatusMap(status);
+  bool get _micRunning => _micStatus['running'] == true;
+  bool get _hasEnabledDevice => _boundDevices.any((d) => d['enabled'] != false);
+  bool get ble => fakeStatus.isNotEmpty
+      ? status['source'] == 'ble'
+      : status['devices'] is List
+          ? _hasEnabledDevice
+          : (settings?.source == 'ble' || _hasEnabledDevice);
+
+  Future<void> _loadAliases() async {
+    try {
+      final al = await RecorderAliases.load();
+      if (mounted) setState(() => _aliases = al);
+    } catch (_) {}
+  }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -1462,9 +1491,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (!mounted || settings == null) return;
     if (page == 'add-recorder') {
       final bound = await Navigator.push<bool>(context, MaterialPageRoute(builder: (_) => const AddRecorderPage()));
-      if (bound == true) await _setSource('ble');
+      if (bound == true) {
+        await _syncDevices();
+        await _refreshBoundRecorderName();
+      }
     } else if (page == 'record') {
-      if (!ble && !running) await _start();
+      if (!_micRunning) await _startMic();
       if (mounted) _statusSheet();
     } else if (page.startsWith('share-audio:')) {  // share-audio:<conversation id>:<m4a|wav>
       final i = page.lastIndexOf(':');
@@ -1837,15 +1869,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       webPerf.setEnabled(false, persist: true);
       await _clearWebSession();
     }
-    // the source changed under a running recorder (or pending post-kill mic recovery): stop/clear it
-    final changed = (running && status['source'] != s.source) || (s.source == 'ble' && status['micRecovery'] != null);
-    if (changed) await _stop();
+    // Never stop running phone mic or hardware on settings save / LAN rediscovery:
+    // multi-source status reports 'both' which must not be treated as a source mismatch.
     autoStarted = DateTime(2000);
     if (!mounted) return;
     Navigator.popUntil(context, (r) => r.isFirst);
     final l = AppLocalizations.of(context);
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(recovered ? l.serverFound : running && !changed ? l.savedNextRecording : l.saved),
+        content: Text(recovered ? l.serverFound : running ? l.savedNextRecording : l.saved),
         behavior: SnackBarBehavior.floating));
     setState(() => page = 0);
     if (sessionChanged && _signedIn) unawaited(_checkStorage());
@@ -1859,8 +1890,121 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   }
 
-  /// The recorder page binds (ble) or unbinds (mic): the source follows, a running recorder of the other source stops;
-  /// with the BLE recorder the ticker starts the link.
+  /// Starts phone microphone independently without stopping any bound hardware devices.
+  Future<String?> _startMic({bool checkPermission = true, bool shortcut = false, Future<bool> Function()? trusted}) async {
+    _cancelPause();
+    final l = AppLocalizations.of(context);
+    if (!_signedIn || !settings!.hasUploadCredentials) {
+      _showSnack(l.connectionRequired);
+      return l.connectionRequired;
+    }
+    final generation = _sessionGen;
+    bool current() => mounted && generation == _sessionGen && _signedIn && settings!.hasUploadCredentials &&
+        _sessions.owns(_currentSession()) && (_activeMode != AuthMode.managed || _sessions.owns(_adapter.currentSession));
+    if (checkPermission && !await micPermission(context)) {
+      if (mounted) setState(() => note = l.noMicPermission);
+      return l.noMicPermission;
+    }
+    if (shortcut && current()) await waitForMicForeground();
+    if (!current()) return l.connectionRequired;
+    if (shortcut && WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return l.shortcutForeground;
+    note = '';
+    try {
+      final s = settings!;
+      (Map<String, dynamic>?, int)? pendingCaptureUpload;
+      final slices = shortcut
+          ? await Slices.cached()
+          : await Slices.fetch(
+              s,
+              stillCurrent: current,
+              onCaptureUpload: (raw, reqAt) => pendingCaptureUpload = (raw, reqAt),
+            ) ?? await Slices.cached();
+      if (!current()) return l.connectionRequired;
+      if (pendingCaptureUpload != null) {
+        await Recorder.captureUpload(pendingCaptureUpload!.$1, requestedAtMs: pendingCaptureUpload!.$2);
+        if (!current()) return l.connectionRequired;
+      }
+      if (trusted != null && !await trusted()) return l.shortcutUnavailable;
+      await Recorder.startMic(
+        server: s.server,
+        token: s.token,
+        uploadToken: s.uploadToken,
+        accountId: _sessions.accountId,
+        pollTalk: _activeMode == AuthMode.selfHosted && s.uploadToken.trim().isEmpty,
+        device: s.device,
+        slices: slices,
+      );
+      final latest = await Recorder.status();
+      if (mounted && generation == _sessionGen) setState(() => status = latest);
+      return null;
+    } on PlatformException catch (e) {
+      if (!mounted) return null;
+      final msg = l.cannotStartRecording(platformText(context, e));
+      setState(() => note = msg);
+      return msg;
+    }
+  }
+
+  /// Stops phone microphone independently without stopping any bound hardware devices.
+  Future<void> _stopMic() async {
+    _cancelPause();
+    setState(() => stopping = true);
+    try {
+      await Recorder.stopMic();
+      final latest = await Recorder.status();
+      if (mounted) setState(() => status = latest);
+    } finally {
+      if (mounted) setState(() => stopping = false);
+    }
+  }
+
+  /// Ensures all enabled bound hardware devices are running without touching the phone microphone.
+  Future<void> _syncDevices() async {
+    if (!_signedIn || settings == null || !settings!.hasUploadCredentials) return;
+    final generation = _sessionGen;
+    bool current() => mounted && generation == _sessionGen && _signedIn && settings!.hasUploadCredentials &&
+        _sessions.owns(_currentSession()) && (_activeMode != AuthMode.managed || _sessions.owns(_adapter.currentSession));
+    try {
+      final s = settings!;
+      final slices = await Slices.cached();
+      if (!current()) return;
+      await Recorder.syncDevices(
+        server: s.server,
+        token: s.token,
+        uploadToken: s.uploadToken,
+        accountId: _sessions.accountId,
+        pollTalk: _activeMode == AuthMode.selfHosted && s.uploadToken.trim().isEmpty,
+        device: s.device,
+        slices: slices,
+      );
+      await _refreshBoundRecorderName();
+      final latest = await Recorder.status();
+      if (!mounted || generation != _sessionGen) return;
+      // Keep legacy settings.source aligned with bound-device presence (so removing the last device
+      // cleanly returns legacy callers/widgets to 'mic' and adding the first hardware aligns to 'ble').
+      final rec = await Recorder.recorder();
+      if (!mounted || generation != _sessionGen) return;
+      final remaining = boundDeviceList(latest, rec);
+      final targetLegacySource = remaining.any((d) => d['enabled'] != false) ? 'ble' : 'mic';
+      if (s.source != targetLegacySource) {
+        s.source = targetLegacySource;
+        await s.save();
+        await Recorder.setSource(targetLegacySource);
+      }
+      if (mounted && generation == _sessionGen) setState(() => status = latest);
+      unawaited(_syncWidgetStatus(forcePush: true));
+    } on PlatformException catch (e) {
+      if (mounted) _showSnack(platformText(context, e));
+    }
+  }
+
+  /// Toggles one bound hardware device on/off independently without stopping phone mic or other devices.
+  Future<void> _setDeviceEnabled(String device, bool enabled) async {
+    await Recorder.setDeviceEnabled(device, enabled);
+    await _syncDevices();
+  }
+
+  /// Legacy source switch: stops only the stream being turned off, never killing both streams unconditionally.
   Future<void> _setSource(String source) async {
     _cancelPause();
     final account = settings!, generation = _sessionGen;
@@ -1870,7 +2014,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     await account.save();
     final actual = await Recorder.status();
     if (!mounted || generation != _sessionGen) return;
-    if ((actual['running'] == true && actual['source'] != source) || (source == 'ble' && actual['micRecovery'] != null)) await _stop();
+    final actualSource = actual['source'];
+    if (source == 'ble' && (actualSource == 'mic' || actualSource == 'both' || actual['micRecovery'] != null)) {
+      await _stopMic();
+    } else if (source == 'mic' && actual['running'] == true && actualSource == 'ble') {
+      await _stop();
+    }
     autoStarted = DateTime(2000);
     await _refreshBoundRecorderName();
     if (mounted) setState(() {});
@@ -1886,6 +2035,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   }
 
+  String _effectiveWidgetSource(Settings s) {
+    if (_micRunning) return 'mic';
+    if (_hasEnabledDevice) return 'ble';
+    return status['devices'] is List ? 'mic' : s.source;
+  }
+
   Future<void> _syncWidgetStatus({String? actionFeedback, bool forcePush = false}) {
     final s = settings;
     final generation = _sessionGen;
@@ -1893,7 +2048,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (s == null) return Future.value();
     return _homeWidget.syncStatus(
       signedIn: _signedIn,
-      source: s.source,
+      source: _effectiveWidgetSource(s),
       boundName: _boundRecorderName,
       status: status,
       stillCurrent: current,
@@ -1929,12 +2084,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (!mounted) return;
     final hw = status['hw'] is Map ? status['hw'] as Map : const {};
     final effectiveBound = (status['tag'] as String?) ?? (hw['name'] as String?) ?? _boundRecorderName;
+    final effectiveSource = _effectiveWidgetSource(s);
     final decision = decideWidgetToggle(
       signedIn: _signedIn,
-      source: s.source,
+      source: effectiveSource,
       boundName: effectiveBound,
       connected: status['connected'] == true,
-      running: status['running'] == true,
+      running: effectiveSource == 'mic' ? _micRunning : status['running'] == true,
       hwRecording: hw['recording'] == true,
       paused: pauseLeftMin(status) > 0,
       snapshotSource: _homeWidget.lastSnapshot?.source,
@@ -1944,10 +2100,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       case WidgetToggleKind.needSignIn:
         _showSnack(l.connectionRequired);
       case WidgetToggleKind.startMic:
-        final err = await _start();
+        final err = _boundDevices.isNotEmpty ? await _startMic() : await _start();
         if (err != null) unawaited(_syncWidgetStatus(actionFeedback: err, forcePush: true));
       case WidgetToggleKind.stopMic:
-        await _stop();
+        if (_boundDevices.isNotEmpty) {
+          await _stopMic();
+        } else {
+          await _stop();
+        }
         unawaited(_syncWidgetStatus(forcePush: true));
       case WidgetToggleKind.beanStart:
         try {
@@ -2152,13 +2312,21 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     try {
       final snapshot = await Recorder.status();
       if (!current() || stopping || Recorder.hold) return _showSnack(l.shortcutUnavailable);
-      switch (recordingAction(command, source, snapshot)) {
+      final hasDevices = boundDeviceList(snapshot).isNotEmpty;
+      final micActive = micStatusMap(snapshot)['running'] == true;
+      final effectiveSource = micActive ? 'mic' : (boundDeviceList(snapshot).any((d) => d['enabled'] != false) ? 'ble' : source);
+      switch (recordingAction(command, effectiveSource, snapshot)) {
         case RecordingAction.startMic:
-          final error = await _start(shortcut: true);
+          final error = hasDevices ? await _startMic(shortcut: true) : await _start(shortcut: true);
           if (error != null) _showSnack(error);
         case RecordingAction.stopMic:
-          await _stop();
-          if (current() && running) _showSnack(l.shortcutUnavailable);
+          if (hasDevices) {
+            await _stopMic();
+            if (current() && _micRunning) _showSnack(l.shortcutUnavailable);
+          } else {
+            await _stop();
+            if (current() && running) _showSnack(l.shortcutUnavailable);
+          }
         case RecordingAction.startBean:
           await Recorder.beanControl('start', 0);
         case RecordingAction.stopBean:
@@ -2395,9 +2563,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
               if (_extensions.notice case final notice? when notice.applies(version) && _dismissed != (_sessionGen, notice.minimum))
                 NoticeTile(notice, () => setState(() => _dismissed = (_sessionGen, notice.minimum))),
               if (showMicWarning(status)) const MicWarning(),
-              if (ble) BeanSlowBanner(status: status, onWifi: _askBeanWifi, onReconnect: status['dfuBusy'] != true ? _askBeanReconnect : null),
-              if (ble) BleRepairBanner(status: status, boundName: _boundRecorderName, busy: _repairing, onRepair: _repairBle),
-              if (!ble) MicRecoveryBanner(status: status, stopping: stopping, onResume: _resumeMic, onStop: _stop),
+              if (ble || _boundDevices.isNotEmpty) BeanSlowBanner(status: status, onWifi: _askBeanWifi, onReconnect: status['dfuBusy'] != true ? _askBeanReconnect : null),
+              if (ble || _boundDevices.isNotEmpty) BleRepairBanner(status: status, boundName: _boundRecorderName, busy: _repairing, onRepair: _repairBle),
+              MicRecoveryBanner(status: status, stopping: stopping, onResume: _resumeMic, onStop: _boundDevices.isNotEmpty ? _stopMic : _stop),
               Expanded(child: IndexedStack(index: page, children: [  // keeps the WebView alive across pages
               for (final (i, w) in webs.indexed)
                   w == null
@@ -2492,7 +2660,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final l = AppLocalizations.of(context);
     _open(l.recorder, ListenableBuilder(  // the server's views may come while the page is open
         listenable: rev,
-        builder: (_, _) => RecorderPage(onSource: _setSource, account: settings,
+        builder: (_, _) => RecorderPage(
+            onSource: _setSource,
+            onSyncDevices: _syncDevices,
+            onToggleDevice: _setDeviceEnabled,
+            account: settings,
             onDevices: _knowsView('devices') ? () => _openWeb(l.otherDevices, '/me?view=devices') : null)));
   }
 
@@ -2656,59 +2828,148 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       });
 
   /// The recording's status panel, from the top bar's chip: what goes on in words, the recorder's battery, what is
-  /// left to catch up and its signal, pause or start/stop, and the recorder page.
-  void _statusSheet() => showModalBottomSheet(
+  /// left to catch up and its signal, pause or start/stop, independent phone mic toggle, and the recorder page.
+  void _statusSheet() {
+    unawaited(_loadAliases());
+    showModalBottomSheet(
         context: context,
         showDragHandle: true,
+        isScrollControlled: true,
         backgroundColor: Theme.of(context).colorScheme.surface,  // the tiles' cards (surfaceContainerLow) stand out on it
         builder: (sheet) => ListenableBuilder(
           listenable: rev,
-          builder: (_, _) => SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                _panelHeader(sheet),
-                ...ble ? _bleBody(sheet) : _micBody(sheet),
-                const SizedBox(height: 4),
-                ListTile(
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                  leading: const Icon(Icons.bluetooth_outlined),
-                  title: Text(AppLocalizations.of(sheet).deviceDetails),
-                  trailing: const Icon(Icons.chevron_right_rounded),
-                  onTap: () {
-                    Navigator.pop(sheet);
-                    _openRecorder();
-                  },
-                ),
-              ]),
-            ),
-          ),
+          builder: (_, _) {
+            final devices = _boundDevices;
+            final multi = devices.length >= 2;
+            final hasHardware = ble || devices.isNotEmpty;
+            final l = AppLocalizations.of(sheet), cs = Theme.of(sheet).colorScheme;
+            return SafeArea(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  _panelHeader(sheet),
+                  if (multi) ..._multiDeviceBody(sheet, devices)
+                  else if (hasHardware) ..._bleBody(sheet)
+                  else ..._micBody(sheet),
+                  if (hasHardware) ...[
+                    const SizedBox(height: 8),
+                    SwitchListTile(
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                      secondary: Icon(
+                        _micRunning ? Icons.mic_rounded : Icons.mic_none_rounded,
+                        color: _micRunning ? recordingRed : cs.onSurfaceVariant,
+                      ),
+                      title: Text(l.phoneMic),
+                      subtitle: Text(_micRunning ? l.recordingNow : l.phoneMicToggleSub),
+                      value: _micRunning,
+                      onChanged: stopping ? null : (v) => v ? _startMic() : _stopMic(),
+                    ),
+                  ],
+                  const SizedBox(height: 4),
+                  ListTile(
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                    leading: const Icon(Icons.bluetooth_outlined),
+                    title: Text(l.deviceDetails),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () {
+                      Navigator.pop(sheet);
+                      _openRecorder();
+                    },
+                  ),
+                ]),
+              ),
+            );
+          },
         ),
       );
+  }
+
+  /// Compact list of bound devices inside the status sheet when 2 or more hardware devices are configured.
+  List<Widget> _multiDeviceBody(BuildContext context, List<Map> devices) {
+    final l = AppLocalizations.of(context), t = Theme.of(context), cs = t.colorScheme;
+    return [
+      const SizedBox(height: 12),
+      for (final d in devices) () {
+        final name = d['name'] as String;
+        final enabled = d['enabled'] != false;
+        final live = d['connected'] == true;
+        final runningDev = d['running'] == true;
+        final hw = (d['hw'] as Map?) ?? const {};
+        final battery = hw['battery'] as int?;
+        final y = syncSpec(d);
+        final pausedMin = pauseLeftMin(d);
+        final bean = name.startsWith('D3200-');
+        final statusText = d['kicked'] == true
+            ? l.kickedChip
+            : !enabled
+                ? l.deviceDisabled
+                : !runningDev
+                    ? l.notConnected
+                    : y.reading
+                        ? (live ? l.connectedCatchingUp : l.syncing)
+                        : live
+                            ? (pausedMin > 0 ? l.pausedResumesIn(pausedMin) : bean && hw['recording'] == false ? l.notRecording : l.connected)
+                            : l.connecting;
+        return Card.outlined(
+          margin: const EdgeInsets.only(bottom: 8),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+            child: Row(children: [
+              Icon(
+                Icons.mic_external_on_rounded,
+                color: !enabled || !runningDev ? cs.outline : live ? Colors.green.shade600 : cs.secondary,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(RecorderAliases.display(_aliases, name), style: t.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
+                  Text(
+                    [if (_aliases[name] != null) name, statusText, if (live && battery != null) '$battery%'].join(' · '),
+                    style: t.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ]),
+              ),
+              Switch(
+                value: enabled,
+                onChanged: stopping ? null : (v) => _setDeviceEnabled(name, v),
+              ),
+            ]),
+          ),
+        );
+      }(),
+    ];
+  }
 
   /// What records, what it does in a few words (the chip's line), and what went wrong.
   Widget _panelHeader(BuildContext context) {
     final s = status, hw = (s['hw'] as Map?) ?? {}, l = AppLocalizations.of(context), t = Theme.of(context), cs = t.colorScheme;
     final c = chipSpec(context, s, ble: ble, stopping: stopping), y = syncSpec(s);
-    final away = ble && !connected && (s['link'] as Map?)?['code'] == 'away';
+    final activeCount = activeSourceCount(s);
+    final preferMic = preferPhoneMicChip(s);
+    final away = ble && activeCount < 2 && !preferMic && !connected && (s['link'] as Map?)?['code'] == 'away';
     final warn = [
       if (s['error'] != null) l.recordingError(nativeText(context, s['error'])),
       if (s['note'] != null) nativeText(context, s['note'], managed: _activeMode == AuthMode.managed),  // also when stopped: iOS reports leftovers sent after a kill
-      if (!ble && running && s['interruptedAt'] != null)
+      if ((!ble || _micRunning) && running && s['interruptedAt'] != null)
         l.interruptedRecovered(TimeOfDay.fromDateTime(DateTime.fromMillisecondsSinceEpoch(s['interruptedAt'])).format(context)),
       if (note.isNotEmpty) note,
     ];
     final small = t.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant);
+    final rawHwName = (hw['name'] ?? hw['model']) as String?;
+    final title = activeCount >= 2
+        ? l.multiSourcesRecording(activeCount)
+        : (ble && !preferMic)
+            ? (rawHwName != null ? RecorderAliases.display(_aliases, rawHwName) : l.recorder)
+            : l.phoneMic;
     return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
       CircleAvatar(radius: 22, backgroundColor: c.color.withValues(alpha: 0.14), child: Icon(c.icon, color: c.color)),
       const SizedBox(width: 12),
       Expanded(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(ble ? (hw['name'] ?? hw['model'] ?? l.recorder) as String : l.phoneMic,
-              style: t.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
-          Text(c.line, style: t.textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
+          Text(title, style: t.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
+          if (c.line != title) Text(c.line, style: t.textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
           if (away && pauseLeftMin(s) == 0) Text(l.awayHelp, style: small),  // it records to its card meanwhile (not while paused)
-          if (ble && y.totalKb > 0) ...[  // LIVE goes on while the backlog is read; before LIVE only the file being recorded
+          if (ble && activeCount < 2 && y.totalKb > 0) ...[  // LIVE goes on while the backlog is read; before LIVE only the file being recorded
             const SizedBox(height: 8),
             LinearProgressIndicator(value: connected || y.phase == 'wifi' ? y.doneKb / y.totalKb : null, borderRadius: BorderRadius.circular(2)),
           ],

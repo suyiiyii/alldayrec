@@ -43,8 +43,17 @@ enum RecordingToday {
   }
 
   private static func coldStart(queue: URL, archive: URL?, prefs: UserDefaults, todayKey: String) {
+    var persistedIntervals: [String: [[Int64]]] = [:]
+    if let rawInt = prefs.dictionary(forKey: "glanceDeletedIntervals") {
+      for (k, v) in rawInt {
+        if let arr = v as? [[NSNumber]] {
+          persistedIntervals[k] = arr.compactMap { $0.count >= 2 ? [$0[0].int64Value, $0[1].int64Value] : nil }
+        }
+      }
+    }
+    let hasLegacyBase = prefs.object(forKey: "glanceLegacyBase") != nil
     var persisted: [String: Double] = [:]
-    if let d = prefs.dictionary(forKey: "glanceDeleted") {
+    if let d = prefs.dictionary(forKey: hasLegacyBase ? "glanceLegacyBase" : "glanceDeleted") {
       for (k, v) in d { if let n = v as? NSNumber { persisted[k] = n.doubleValue } }
     }
     // One-time migration from the old single-day base (glanceDayBase / glanceDayBaseS).
@@ -54,8 +63,13 @@ enum RecordingToday {
       prefs.removeObject(forKey: "glanceDayBase")
       prefs.removeObject(forKey: "glanceDayBaseS")
     }
+    if !hasLegacyBase {
+      // Freeze pre-upgrade same-day seconds into glanceLegacyBase so new intervals never wipe or double-count them.
+      prefs.set(persisted, forKey: "glanceLegacyBase")
+    }
     lock.lock()
     guard activeQueue == queue else { lock.unlock(); return }
+    ledger.restore(deletedIntervals: persistedIntervals)
     ledger.restore(deleted: persisted)
     lock.unlock()
     scan(queue, owner: queue)
@@ -76,10 +90,9 @@ enum RecordingToday {
       lock.unlock()
       if known { continue }
       guard let sec = cached ?? Store.pieceSeconds(f), sec > 0 else { continue }
-      let key = day.key(p.start)
       lock.lock()
       guard activeQueue == owner else { lock.unlock(); return }
-      ledger.addLive(name: name, day: key, seconds: sec)
+      ledger.addLiveSpan(name: name, startMs: p.start, seconds: sec, calendar: day)
       lock.unlock()
     }
   }
@@ -97,10 +110,9 @@ enum RecordingToday {
     q.async {
       guard let p = Store.piece(f) else { return }
       guard let sec = cached ?? Store.pieceSeconds(f), sec > 0 else { return }
-      let key = day.key(p.start)
       lock.lock()
       guard activeQueue == owner else { lock.unlock(); return }
-      ledger.addLive(name: name, day: key, seconds: sec)
+      ledger.addLiveSpan(name: name, startMs: p.start, seconds: sec, calendar: day)
       lock.unlock()
     }
   }
@@ -117,15 +129,19 @@ enum RecordingToday {
     let cached = ledger.durations[name]
     lock.unlock()
     guard let sec = cached ?? Store.pieceSeconds(f), sec > 0 else { return }
-    let key = day.key(p.start)
     q.async {
       lock.lock()
       if activeQueue != owner || ledger.deletedSeen.contains(name) { lock.unlock(); return }
-      ledger.delete(name: name, day: key, seconds: sec)
+      ledger.deleteSpan(name: name, startMs: p.start, seconds: sec, calendar: day)
       ledger.pruneDeleted()
-      let snapshot = ledger.deleted, prefs = userDefaults
+      let snapshot = ledger.persistedDeletedTotals()
+      let intervalSnap = ledger.persistedDeletedIntervals()
+      let legacySnap = ledger.persistedLegacyDeleted()
+      let prefs = userDefaults
       lock.unlock()
       prefs?.set(snapshot, forKey: "glanceDeleted")
+      prefs?.set(intervalSnap, forKey: "glanceDeletedIntervals")
+      prefs?.set(legacySnap, forKey: "glanceLegacyBase")
     }
   }
 }

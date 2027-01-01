@@ -98,8 +98,12 @@ object AllDayRecWidgetUpdater {
                 context = appCtx,
                 expectedGuard = guard,
                 transform = { existing ->
+                    val mic = status["mic"] as? Map<*, *>
+                    val micRunning = mic?.get("running") == true || status["source"] == "both" ||
+                        (status["source"] == "mic" && status["running"] == true)
                     val prefsSource = WidgetSourceGuard.current(prefs).first
                     val resolvedSource = when {
+                        micRunning -> "mic"
                         prefsSource == "ble" || prefsSource == "mic" -> prefsSource
                         (status["source"] as? String) in setOf("ble", "mic") -> status["source"] as String
                         existing.signedIn -> existing.source
@@ -406,7 +410,7 @@ class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
                 AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = msg, expectedGuard = guard)
             }
             WidgetTogglePlan.StopMic -> {
-                val stopped = runCatching { appCtx.startService(RecordingAccount.intent(appCtx).setAction("stop")); true }
+                val stopped = runCatching { appCtx.startService(RecordingAccount.intent(appCtx).setAction("stopMic")); true }
                     .onFailure { Log.w("live-record", "widget stop mic failed: ${it.message}") }
                     .getOrDefault(false)
                 if (!stopped) {

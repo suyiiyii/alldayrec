@@ -214,14 +214,49 @@ Map recorderSummary(Map state) {
   final connected = state['connected'] == true;
   final hw = connected && state['hw'] is Map ? state['hw'] as Map : const {};
   final name = state['hw'] is Map ? state['hw']['name'] ?? state['tag'] : state['tag'];
-  final type = state['source'] == 'mic' ? 'phone' : state['source'] != 'ble' || name is! String ? null :
+  final rawSource = state['source'];
+  final type = rawSource == 'mic' ? 'phone' : (rawSource != 'ble' && rawSource != 'both') || name is! String ? null :
       name.startsWith('D3200-') ? 'bean' : name.startsWith('LR-') ? 'lr' : null;
   final pause = state['pausedUntil'] as int? ?? 0;
+  final nowMs = DateTime.now().millisecondsSinceEpoch;
+  final micRaw = state['mic'] is Map ? state['mic'] as Map : null;
+  final micSummary = {
+    'enabled': micRaw != null ? micRaw['enabled'] == true : rawSource == 'mic' && state['running'] == true,
+    'running': micRaw != null ? micRaw['running'] == true : rawSource == 'mic' && state['running'] == true,
+    'pending': micRaw?['pending'] ?? (rawSource == 'mic' ? state['pending'] ?? 0 : 0),
+  };
+  final rawDevices = state['devices'] is List ? state['devices'] as List : null;
+  final devicesSummary = rawDevices == null
+      ? const <Map>[]
+      : [
+          for (final d in rawDevices.whereType<Map>())
+            if (d['name'] is String)
+              () {
+                final devConnected = d['connected'] == true;
+                final devHw = devConnected && d['hw'] is Map ? d['hw'] as Map : const {};
+                final devName = d['name'] as String;
+                final devType = d['kind'] == 'bean' || devName.startsWith('D3200-') ? 'bean' : 'lr';
+                final devPause = (d['pausedUntil'] as num?)?.toInt() ?? 0;
+                return {
+                  'device_name': devName,
+                  'device_type': devType,
+                  'enabled': d['enabled'] == true,
+                  'running': d['running'] == true,
+                  'connected': devConnected,
+                  'paused_until_ms': devPause,
+                  'queue_n': devHw['queue_n'] ?? d['pending'] ?? 0,
+                  'recording': devConnected && (devHw['recording'] ?? (devPause <= nowMs)),
+                  for (final k in ['model', 'fw', 'battery', 'charge', 'rssi']) k: devHw[k] ?? d[k],
+                };
+              }(),
+        ];
   return {
-    'source': type == 'phone' || type == 'bean' ? type : state['source'], 'device_type': type, 'connected': connected,
+    'source': type == 'phone' || type == 'bean' ? type : rawSource, 'device_type': type, 'connected': connected,
     'device_name': hw['name'], 'paused_until_ms': pause, 'queue_n': hw['queue_n'] ?? state['pending'] ?? 0,
     'recording': type == 'phone' ? state['running'] == true :
-        connected && (hw['recording'] ?? (pause <= DateTime.now().millisecondsSinceEpoch)),
+        connected && (hw['recording'] ?? (pause <= nowMs)),
     for (final k in ['model','fw','battery','charge','rssi','raw_time_b64','raw_adv_b64']) k: hw[k],
+    'mic': micSummary,
+    'devices': devicesSummary,
   };
 }

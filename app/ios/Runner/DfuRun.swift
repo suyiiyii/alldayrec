@@ -15,6 +15,7 @@ extension Dfu {
   private static var run: DfuRun?  // the library holds its delegates weakly
   private static var lastGlancePct: Int?
   private static var lastGlanceAt = Date.distantPast
+  static var activeDeviceName: String?
 
   static func sha256(_ d: Data) -> String { SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
 
@@ -49,17 +50,25 @@ extension Dfu {
 
   static func done() {
     log?.done()
-    if let to = log?.to { Recorder.defaults.set(to, forKey: "bleFw") }  // what the page shows until the link reads it
+    if let to = log?.to {
+      if let dev = activeDeviceName {
+        BoundDeviceStore.update(Recorder.defaults, name: dev) { $0.fw = to }
+      } else {
+        Recorder.defaults.set(to, forKey: "bleFw")
+      }
+    }  // what the page shows until the link reads it
     end(["code": "dfuDone"])
   }
 
   private static func end(_ s: [String: Any]) {
+    let dev = activeDeviceName
+    activeDeviceName = nil
     state = s
     busy = false
     endedAt = Recorder.now()
     run = nil
     Ownership.finishDfu()
-    Recorder.relink()
+    Recorder.relink(device: dev)
     if #available(iOS 17.0, *) { Glance.requestTick(urgent: true) }
   }
 

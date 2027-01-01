@@ -1,6 +1,7 @@
-// RecorderPage remove/unbind UX: one bottom entry ("移除这台设备" / "Remove this recorder") across online, offline,
-// self-developed, and D3200 devices, minimal dialog without checkboxes, and software pairing reset tucked inside
-// the collapsed "设备诊断" / "Device diagnostics" section for self-developed recorders only.
+// RecorderDetailPage remove/unbind UX (inheriting SU-1891): one bottom entry ("移除这台设备" / "Remove this recorder")
+// across online, offline, self-developed, and D3200 devices, minimal dialog without checkboxes, and software pairing
+// reset tucked inside the collapsed "设备诊断" / "Device diagnostics" section for self-developed recorders only.
+// In multi-device mode, removing one device never forces phone mic on or stops other bound devices.
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +13,7 @@ void main() {
   const channel = MethodChannel('live_record/recorder');
   late List<MethodCall> calls;
   late List<String> sources;
+  late int synced;
   late Map<String, Object?> recorder;
   late Map<String, Object?> status;
 
@@ -19,6 +21,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     calls = [];
     sources = [];
+    synced = 0;
     recorder = {'name': 'LR-R2C-TEST', 'model': 'LR-R2C'};
     status = {
       'running': true,
@@ -53,7 +56,13 @@ void main() {
       locale: locale,
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
-      home: Scaffold(body: RecorderPage(onSource: (s) async => sources.add(s))),
+      home: Scaffold(
+        body: RecorderDetailPage(
+          deviceName: recorder['name'] as String,
+          onSource: (s) async => sources.add(s),
+          onSyncDevices: () async => synced++,
+        ),
+      ),
     ));
     await tester.pump();
     await tester.pump();
@@ -71,12 +80,12 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
   }
 
-  testWidgets('connected LR shows single Remove entry on main page, minimal dialog without checkbox, and calls localRemove only', (tester) async {
+  testWidgets('connected LR shows single Remove entry on detail page, minimal dialog without checkbox, and calls localRemove only', (tester) async {
     for (final (locale, removeTitle, removeSub, dialogTitle, buttonGuide, cancelText, confirmText, diagTitle, resetTitle, forbidden) in [
       (
         const Locale('zh'),
         '移除这台设备',
-        '这台手机不再连接它，改用手机麦克风',
+        '这台手机不再连接它，不影响其他设备和手机麦克风',
         '移除 LR-R2C-TEST？',
         '长按录音豆按键 10 秒',
         '取消',
@@ -88,7 +97,7 @@ void main() {
       (
         const Locale('en'),
         'Remove this recorder',
-        'This phone will stop connecting to it and use the phone microphone',
+        'This phone will stop connecting to it. Other devices and the phone microphone are unaffected',
         'Remove LR-R2C-TEST?',
         'hold the recorder button for 10 seconds',
         'Cancel',
@@ -99,6 +108,7 @@ void main() {
       ),
     ]) {
       sources.clear();
+      synced = 0;
       await open(tester, locale: locale);
 
       expect(find.text(removeTitle), findsOneWidget);
@@ -122,14 +132,15 @@ void main() {
       expect(calls.where((c) => c.method == 'local_remove' || c.method == 'unbind'), isEmpty);
       expect(sources, isEmpty);
 
-      // Confirm calls local_remove only (never unbind) and switches back to mic
+      // Confirm calls local_remove only (never unbind) and never forces phone mic switch
       await tester.tap(find.text(removeTitle));
       await settle(tester);
       await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text(confirmText)));
       await settle(tester);
       expect(calls.where((c) => c.method == 'local_remove').single.arguments, {'device': 'LR-R2C-TEST'});
       expect(calls.where((c) => c.method == 'unbind'), isEmpty);
-      expect(sources, ['mic']);
+      expect(sources, isEmpty);
+      expect(synced, 1);
 
       await close(tester);
     }
@@ -143,6 +154,7 @@ void main() {
       (const Locale('en'), 'Remove this recorder', 'Device diagnostics', 'Reset recorder Bluetooth pairing', 'Available when the recorder is connected', 'Remove'),
     ]) {
       sources.clear();
+      synced = 0;
       await open(tester, locale: locale);
 
       expect(find.text(removeTitle), findsOneWidget);
@@ -164,7 +176,8 @@ void main() {
       await settle(tester);
       expect(calls.where((c) => c.method == 'local_remove').single.arguments, {'device': 'LR-R2C-TEST'});
       expect(calls.where((c) => c.method == 'unbind'), isEmpty);
-      expect(sources, ['mic']);
+      expect(sources, isEmpty);
+      expect(synced, 1);
 
       await close(tester);
     }
@@ -176,6 +189,7 @@ void main() {
       (const Locale('en'), 'Device diagnostics', 'Reset recorder Bluetooth pairing', 'Use only if you cannot hold the recorder button: clears paired phones on the recorder and keeps its recordings', 'Unbind'),
     ]) {
       sources.clear();
+      synced = 0;
       await open(tester, locale: locale);
 
       expect(find.text(resetTitle), findsNothing);
@@ -195,7 +209,8 @@ void main() {
 
       expect(calls.where((c) => c.method == 'unbind').single.arguments, {'device': 'LR-R2C-TEST', 'session': 'sess-test'});
       expect(calls.where((c) => c.method == 'local_remove'), isEmpty);
-      expect(sources, ['mic']);
+      expect(sources, isEmpty);
+      expect(synced, 1);
 
       await close(tester);
     }
@@ -213,7 +228,7 @@ void main() {
       (
         const Locale('zh'),
         '移除这台设备',
-        '这台手机不再连接它，改用手机麦克风',
+        '这台手机不再连接它，不影响其他设备和手机麦克风',
         '移除 D3200-TEST？',
         '录音豆本身和里面未取回的录音都不会更改',
         '长按录音豆按键 10 秒',
@@ -225,7 +240,7 @@ void main() {
       (
         const Locale('en'),
         'Remove this recorder',
-        'This phone will stop connecting to it and use the phone microphone',
+        'This phone will stop connecting to it. Other devices and the phone microphone are unaffected',
         'Remove D3200-TEST?',
         'Nothing on the bean or its remaining recordings will be changed',
         'hold the recorder button',
@@ -236,6 +251,7 @@ void main() {
       ),
     ]) {
       sources.clear();
+      synced = 0;
       status = {
         'running': true,
         'connected': true,
@@ -248,7 +264,7 @@ void main() {
       expect(find.text(diagTitle), findsNothing);
       expect(find.text(resetTitle), findsNothing);
 
-      // Idle bean dialog and confirm -> local_remove + mic
+      // Idle bean dialog and confirm -> local_remove only
       await tester.tap(find.text(removeTitle));
       await settle(tester);
       final dialog = find.byType(AlertDialog);
@@ -261,7 +277,8 @@ void main() {
       await settle(tester);
       expect(calls.where((c) => c.method == 'local_remove').single.arguments, {'device': 'D3200-TEST'});
       expect(calls.where((c) => c.method == 'unbind'), isEmpty);
-      expect(sources, ['mic']);
+      expect(sources, isEmpty);
+      expect(synced, 1);
       await close(tester);
 
       // Syncing over BLE disables Remove with wait subtitle

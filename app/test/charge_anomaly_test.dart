@@ -68,7 +68,7 @@ void main() {
         locale: locale,
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
-        home: Scaffold(body: RecorderPage(onSource: (_) async {})),
+        home: Scaffold(body: RecorderDetailPage(deviceName: 'LR-R2C-TEST', onSource: (_) async {})),
       ));
       await tester.pumpAndSettle();
     }

@@ -119,6 +119,263 @@ enum BleDeviceGate {
   }
 }
 
+enum BoundDeviceError: Error, Equatable {
+  case deviceLimitReached(max: Int)
+}
+
+/// Persistent registry of bound hardware recorders (`devices[]`) + independent phone-mic enablement.
+/// Foundation-only and restricted to the minimal `UserDefaults` surface (`string/bool/object/set/removeObject`)
+/// so `OwnershipClientCheck` and `BleLinkCheck` compile it cleanly.
+enum BoundDeviceStore {
+  static let maxDevices = 3
+  static let keyDevices = "boundDevicesJson"
+  static let keyMicEnabled = "micEnabled"
+  static let kindLr = "lr"
+  static let kindBean = "bean"
+
+  struct Device: Equatable {
+    var name: String
+    var address: String
+    var kind: String
+    var enabled: Bool
+    var model: String?
+    var fw: String?
+    var otaTransport: String?
+    var kicked: Bool
+    var addedAt: Int64
+
+    var isBean: Bool { kind == BoundDeviceStore.kindBean || Bean.isBean(name) }
+
+    func toDict() -> [String: Any] {
+      var d: [String: Any] = [
+        "name": name,
+        "address": address,
+        "kind": kind,
+        "enabled": enabled,
+        "kicked": kicked,
+        "addedAt": addedAt,
+      ]
+      if let model { d["model"] = model }
+      if let fw { d["fw"] = fw }
+      if let otaTransport { d["otaTransport"] = otaTransport }
+      return d
+    }
+
+    func toFlutterMap() -> [String: Any] {
+      [
+        "name": name,
+        "address": address,
+        "kind": kind,
+        "enabled": enabled,
+        "model": model ?? NSNull(),
+        "fw": fw ?? NSNull(),
+        "otaTransport": otaTransport ?? NSNull(),
+        "kicked": kicked,
+        "addedAt": addedAt,
+      ]
+    }
+
+    static func fromDict(_ o: [String: Any]) -> Device? {
+      guard let rawName = o["name"] as? String else { return nil }
+      let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !name.isEmpty else { return nil }
+      let kind = (o["kind"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (Bean.isBean(name) ? kindBean : kindLr)
+      return Device(
+        name: name,
+        address: o["address"] as? String ?? "",
+        kind: kind,
+        enabled: o["enabled"] as? Bool ?? true,
+        model: (o["model"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+        fw: (o["fw"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+        otaTransport: (o["otaTransport"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+        kicked: o["kicked"] as? Bool ?? false,
+        addedAt: (o["addedAt"] as? NSNumber)?.int64Value ?? 0
+      )
+    }
+  }
+
+  private static let lock = NSLock()
+
+  private static func readLegacyDevice(_ prefs: UserDefaults) -> Device? {
+    guard let rawName = prefs.string(forKey: "bleName")?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !rawName.isEmpty else { return nil }
+    let source = prefs.string(forKey: "source")
+    let enabled = source == "ble" || (source == nil && prefs.bool(forKey: "active"))
+    return Device(
+      name: rawName,
+      address: prefs.string(forKey: "bleId") ?? "",
+      kind: Bean.isBean(rawName) ? kindBean : kindLr,
+      enabled: enabled,
+      model: prefs.string(forKey: "bleModel"),
+      fw: prefs.string(forKey: "bleFw"),
+      otaTransport: prefs.string(forKey: "bleOtaTransport"),
+      kicked: prefs.bool(forKey: "bleKicked"),
+      addedAt: 0
+    )
+  }
+
+  private static func parseList(_ raw: String?) -> [Device] {
+    guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8),
+          let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { return [] }
+    var seen = Set<String>()
+    var out: [Device] = []
+    for obj in arr {
+      if let dev = Device.fromDict(obj), seen.insert(dev.name).inserted {
+        out.append(dev)
+      }
+    }
+    return out
+  }
+
+  private static func serializeList(_ devices: [Device]) -> String {
+    let arr = devices.map { $0.toDict() }
+    guard let data = try? JSONSerialization.data(withJSONObject: arr),
+          let str = String(data: data, encoding: .utf8) else { return "[]" }
+    return str
+  }
+
+  private static func mirrorPrimary(_ prefs: UserDefaults, _ devices: [Device]) {
+    if let primary = devices.first(where: { $0.enabled }) ?? devices.first {
+      prefs.set(primary.name, forKey: "bleName")
+      prefs.set(primary.address, forKey: "bleId")
+      if let m = primary.model { prefs.set(m, forKey: "bleModel") } else { prefs.removeObject(forKey: "bleModel") }
+      if let f = primary.fw { prefs.set(f, forKey: "bleFw") } else { prefs.removeObject(forKey: "bleFw") }
+      if let t = primary.otaTransport { prefs.set(t, forKey: "bleOtaTransport") } else { prefs.removeObject(forKey: "bleOtaTransport") }
+      if primary.kicked { prefs.set(true, forKey: "bleKicked") } else { prefs.removeObject(forKey: "bleKicked") }
+    } else {
+      for k in ["bleName", "bleId", "bleModel", "bleFw", "bleOtaTransport", "bleKicked"] {
+        prefs.removeObject(forKey: k)
+      }
+    }
+  }
+
+  private static func writeLocked(_ prefs: UserDefaults, _ devices: [Device]) {
+    prefs.set(serializeList(devices), forKey: keyDevices)
+    mirrorPrimary(prefs, devices)
+  }
+
+  static func ensureMigrated(_ prefs: UserDefaults) {
+    lock.lock()
+    defer { lock.unlock() }
+    if prefs.object(forKey: keyDevices) == nil {
+      let migrated = readLegacyDevice(prefs).map { [$0] } ?? []
+      writeLocked(prefs, migrated)
+    }
+    if prefs.object(forKey: keyMicEnabled) == nil {
+      let source = prefs.string(forKey: "source")
+      let active = prefs.bool(forKey: "active")
+      prefs.set(active && source != "ble", forKey: keyMicEnabled)
+    }
+  }
+
+  static func list(_ prefs: UserDefaults) -> [Device] {
+    lock.lock()
+    defer { lock.unlock() }
+    return listLocked(prefs)
+  }
+
+  private static func listLocked(_ prefs: UserDefaults) -> [Device] {
+    if let raw = prefs.string(forKey: keyDevices) {
+      let stored = parseList(raw)
+      if stored.count > 1 { return stored }
+      if stored.count == 1 {
+        let legName = prefs.string(forKey: "bleName")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if legName == nil || legName!.isEmpty { return [] }
+        if legName == stored[0].name {
+          var d = stored[0]
+          if let legId = prefs.string(forKey: "bleId"), !legId.isEmpty { d.address = legId }
+          return [d]
+        }
+        return readLegacyDevice(prefs).map { [$0] } ?? stored
+      }
+      if let legacy = readLegacyDevice(prefs) { return [legacy] }
+      return []
+    }
+    return readLegacyDevice(prefs).map { [$0] } ?? []
+  }
+
+  static func find(_ prefs: UserDefaults, name: String) -> Device? {
+    list(prefs).first { $0.name == name }
+  }
+
+  static func contains(_ prefs: UserDefaults, name: String, address: String? = nil) -> Bool {
+    guard let dev = find(prefs, name: name) else { return false }
+    return address == nil || dev.address == address
+  }
+
+  static func canAdd(_ prefs: UserDefaults, name: String) -> Bool {
+    let cur = list(prefs)
+    return cur.contains { $0.name == name } || cur.count < maxDevices
+  }
+
+  @discardableResult
+  static func upsert(_ prefs: UserDefaults, name: String, address: String, enabled: Bool = true,
+                     nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) throws -> Device {
+    lock.lock()
+    defer { lock.unlock() }
+    var cur = listLocked(prefs)
+    let kind = Bean.isBean(name) ? kindBean : kindLr
+    if let idx = cur.firstIndex(where: { $0.name == name }) {
+      var d = cur[idx]
+      let changed = d.address != address
+      d.address = address
+      d.kind = kind
+      d.enabled = enabled
+      d.kicked = false
+      if changed { d.otaTransport = nil }
+      cur[idx] = d
+      writeLocked(prefs, cur)
+      return d
+    }
+    guard cur.count < maxDevices else { throw BoundDeviceError.deviceLimitReached(max: maxDevices) }
+    let entry = Device(name: name, address: address, kind: kind, enabled: enabled, model: nil, fw: nil, otaTransport: nil, kicked: false, addedAt: nowMs)
+    cur.append(entry)
+    writeLocked(prefs, cur)
+    return entry
+  }
+
+  @discardableResult
+  static func update(_ prefs: UserDefaults, name: String, _ transform: (inout Device) -> Void) -> Device? {
+    lock.lock()
+    defer { lock.unlock() }
+    var cur = listLocked(prefs)
+    guard let idx = cur.firstIndex(where: { $0.name == name }) else { return nil }
+    transform(&cur[idx])
+    writeLocked(prefs, cur)
+    return cur[idx]
+  }
+
+  @discardableResult
+  static func setEnabled(_ prefs: UserDefaults, name: String, enabled: Bool) -> Device? {
+    update(prefs, name: name) { $0.enabled = enabled }
+  }
+
+  @discardableResult
+  static func remove(_ prefs: UserDefaults, name: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    var cur = listLocked(prefs)
+    let before = cur.count
+    cur.removeAll { $0.name == name }
+    guard cur.count != before else { return false }
+    writeLocked(prefs, cur)
+    return true
+  }
+
+  static func isMicEnabled(_ prefs: UserDefaults) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if prefs.object(forKey: keyMicEnabled) != nil { return prefs.bool(forKey: keyMicEnabled) }
+    return prefs.bool(forKey: "active") && prefs.string(forKey: "source") != "ble"
+  }
+
+  static func setMicEnabled(_ prefs: UserDefaults, _ enabled: Bool) {
+    lock.lock()
+    defer { lock.unlock() }
+    prefs.set(enabled, forKey: keyMicEnabled)
+  }
+}
+
 struct RecorderScan {
   let address: String, flags: Int
   static func unique(_ rows: [[String: Any]], _ name: String, _ address: String, rotation: Bool) throws -> RecorderScan {
@@ -149,6 +406,8 @@ final class Ownership {
     if login?.queue !== queue || login?.bearer != value { login = Login(queue, value) }
   }
   static func maySwitch(_ p: UserDefaults) -> Bool {
+    let devices = BoundDeviceStore.list(p)
+    if devices.count > 1 { return true }
     guard let name = p.string(forKey: "bleName") else { return false }
     return !name.isEmpty
   }
@@ -241,6 +500,9 @@ final class Ownership {
 
   // Candidate links stop after commit. They never create a live subscription or stop an existing source.
   static func perform(_ p: UserDefaults, _ name: String, _ address: String, scan: Nearby? = nil, select: Bool = false) throws {
+    if select && !BoundDeviceStore.canAdd(p, name: name) {
+      throw BoundDeviceError.deviceLimitReached(max: BoundDeviceStore.maxDevices)
+    }
     let seen = try scan?.unique(name, address) ?? Self.scan(name, address)
     let a = try Ownership(p, name, seen.address, seen.flags, explicit: select)
     defer { a.close() }
@@ -265,7 +527,6 @@ final class Ownership {
       try link.trial(a)
     }
     if select || (Bean.isBean(name) && a.active) {
-      if p.string(forKey: "bleName") != name { for k in ["bleModel", "bleFw", "bleOtaTransport"] { p.removeObject(forKey: k) } }
       try a.select()
     }
   }
@@ -277,6 +538,7 @@ final class Ownership {
     }
     p.removeObject(forKey: "bindPending")
     p.removeObject(forKey: "bindForce")
+    BoundDeviceStore.ensureMigrated(p)
   }
 
   private let store = UserDefaults.standard
@@ -296,7 +558,7 @@ final class Ownership {
     return true
   }
   var valid: Bool { current }
-  var active: Bool { valid && committed && prefs.string(forKey: "bleName") == name && (Bean.isBean(name) || prefs.string(forKey: "bleId") == address) }
+  var active: Bool { valid && committed && BoundDeviceStore.contains(prefs, name: name, address: Bean.isBean(name) ? nil : address) }
 
   init(_ p: UserDefaults, _ n: String, _ addr: String, _ state: Int, explicit: Bool = false) throws {
     queue = Recorder.queue
@@ -383,9 +645,9 @@ final class Ownership {
 
   func select() throws {
     try requireOwnership(valid && committed)
-    prefs.set(name, forKey: "bleName"); prefs.set(address, forKey: "bleId")
+    let existing = BoundDeviceStore.find(prefs, name: name)
+    _ = try BoundDeviceStore.upsert(prefs, name: name, address: address, enabled: existing?.enabled ?? true)
     if !generation.isEmpty { prefs.set(generation, forKey: "owner:" + name) }
-    prefs.removeObject(forKey: "bleKicked")
   }
 
   // Main-thread, one-shot handoff from an authorized LR link to OTA DFU (both v2 and legacy firmware).
@@ -400,8 +662,9 @@ final class Ownership {
     }
     return true
   }
-  static func takeDfu() -> Bool {
+  static func takeDfu(deviceName: String? = nil) -> Bool {
     guard waiting, dfu?.active == true else { return false }
+    if let deviceName, dfu?.name != deviceName { return false }
     waiting = false
     return true
   }

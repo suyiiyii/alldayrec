@@ -30,6 +30,62 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
 
+/** Process-wide mutual exclusion for D3200 Wi-Fi hotspot fast transfer: a phone can only join one bean hotspot at a
+ *  time. A second D3200 attempting Wi-Fi fast transfer while another holds this lock is refused cleanly without
+ *  disturbing the active transfer, phone mic, or other BLE links. */
+object BeanWifiMutex {
+    private var owner: String? = null
+    private var ownerLease: String? = null
+
+    /** Acquires the hotspot mutex for [device] and returns a unique lease id (or null if held by another device).
+     *  If [lease] matches the current lease for [device], reuses it idempotently (click-to-lock -> join). */
+    @Synchronized
+    fun acquire(device: String, lease: String? = null): String? {
+        if (device.isBlank()) return null
+        if (owner == null) {
+            val id = java.util.UUID.randomUUID().toString()
+            owner = device
+            ownerLease = id
+            return id
+        }
+        if (owner == device && (lease != null && lease == ownerLease)) {
+            return ownerLease
+        }
+        return null
+    }
+
+    @Synchronized
+    fun tryAcquire(device: String): Boolean {
+        if (device.isBlank()) return false
+        if (owner == null) {
+            owner = device
+            ownerLease = java.util.UUID.randomUUID().toString()
+            return true
+        }
+        return owner == device
+    }
+
+    @Synchronized
+    fun release(device: String, lease: String? = null) {
+        if (owner != device) return
+        if (lease != null && ownerLease != lease) return
+        owner = null
+        ownerLease = null
+    }
+
+    @Synchronized
+    fun holder(): String? = owner
+
+    @Synchronized
+    fun isBusyFor(device: String): Boolean = owner != null && owner != device
+
+    @Synchronized
+    fun reset() {
+        owner = null
+        ownerLease = null
+    }
+}
+
 /*
  * The D3200 recorder bean's Wi-Fi fast transfer (#431) on Android, as BeanWifi.swift on iOS: its hotspot joined (a
  * WifiNetworkSpecifier request: Android asks the person each time, the name being new each time), then a WebSocket over

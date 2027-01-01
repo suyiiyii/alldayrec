@@ -100,16 +100,21 @@ final class UploadQueue {
   }
 
   /// Only after selecting an owner. Old unowned files, even partials, must not be touched.
+  /// Returns the latest modification timestamp of phone-mic pieces only (excluding `@<device>` hardware files)
+  /// so hardware catch-up/live pieces never distort phone-mic kill-recovery end timestamps.
   @discardableResult func recoverPieces() -> Int64 {
     guard target != nil else { return 0 }
     let fm = FileManager.default
     var last: Int64 = 0
     for f in (try? fm.contentsOfDirectory(at: chunks, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
-      let m = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).map { Int64($0.timeIntervalSince1970 * 1000) } ?? 0
-      last = max(last, m)
-      if f.lastPathComponent.contains(".part.") {
-        let final = f.lastPathComponent.replacingOccurrences(of: ".part.", with: ".")
+      let fileName = f.lastPathComponent
+      if fileName.contains(".part.") {
+        let final = fileName.replacingOccurrences(of: ".part.", with: ".")
         try? fm.moveItem(at: f, to: chunks.appendingPathComponent(final))
+      }
+      if !fileName.contains("@") {
+        let m = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).map { Int64($0.timeIntervalSince1970 * 1000) } ?? 0
+        last = max(last, m)
       }
     }
     return last

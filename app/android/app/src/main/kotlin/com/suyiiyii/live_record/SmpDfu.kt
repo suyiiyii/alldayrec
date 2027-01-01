@@ -1330,9 +1330,9 @@ object SmpDfu {
             log = activeLog,
             setState = { Dfu.state = it },
             setBusy = { Dfu.busy = it },
-            onCompleteVersion = { ver -> prefs.edit().putString("bleFw", ver).apply() },
+            onCompleteVersion = { ver -> BoundDeviceStore.update(prefs, name) { d -> d.copy(fw = ver) } },
             finishDfu = { Ownership.finishDfu() },
-            relink = { if (RecordingAccount.epoch(ctx) == session) RecorderService.relink(ctx) },
+            relink = { if (RecordingAccount.epoch(ctx) == session) RecorderService.relink(ctx, name) },
             connectAndRun = { onReady, runClient ->
                 val sessionRunner = AndroidBleSmpSession(ctx, address)
                 sessionRunner.use {

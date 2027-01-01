@@ -1158,15 +1158,67 @@ struct GlanceDay {
   }
 }
 
-/// In-memory 今日已录 ledger. Files present in this process (`live`) are counted once by name; deleting a piece moves
-/// its seconds from `live` to the per-day `deleted` totals that survive restarts. Every lookup is O(1): the app never
-/// rescans today's archive on each tick.
+/// In-memory 今日已录 ledger. Supports both legacy duration-only entries and timestamped `[startMs, endMs)`
+/// intervals deduplicated via time-interval union across concurrent recording devices so phone mic + multiple
+/// hardware devices recording simultaneously never double-count today's duration.
 struct TodayLedger: Equatable {
+  struct Interval: Equatable {
+    var startMs: Int64
+    var endMs: Int64
+  }
+
   var live: [String: Double] = [:]
   var deleted: [String: Double] = [:]
   var seenLive: Set<String> = []
   var deletedSeen: Set<String> = []
   var durations: [String: Double] = [:]
+  var liveIntervalsByName: [String: [(day: String, interval: Interval)]] = [:]
+  var deletedIntervals: [String: [Interval]] = [:]
+
+  static func == (lhs: TodayLedger, rhs: TodayLedger) -> Bool {
+    lhs.live == rhs.live && lhs.deleted == rhs.deleted && lhs.seenLive == rhs.seenLive
+      && lhs.deletedSeen == rhs.deletedSeen && lhs.durations == rhs.durations
+      && lhs.deletedIntervals == rhs.deletedIntervals
+  }
+
+  static func mergeIntervals(_ raw: [Interval]) -> [Interval] {
+    let valid = raw.filter { $0.endMs > $0.startMs }.sorted {
+      $0.startMs != $1.startMs ? $0.startMs < $1.startMs : $0.endMs < $1.endMs
+    }
+    guard var cur = valid.first else { return [] }
+    var merged: [Interval] = []
+    for next in valid.dropFirst() {
+      if next.startMs <= cur.endMs {
+        if next.endMs > cur.endMs { cur.endMs = next.endMs }
+      } else {
+        merged.append(cur)
+        cur = next
+      }
+    }
+    merged.append(cur)
+    return merged
+  }
+
+  static func intervalSeconds(_ merged: [Interval]) -> Double {
+    Double(merged.reduce(Int64(0)) { $0 + ($1.endMs - $1.startMs) }) / 1000.0
+  }
+
+  private static func splitByDay(startMs: Int64, seconds: Double, calendar: GlanceDay) -> [(day: String, interval: Interval)] {
+    let durMs = Int64((seconds * 1000.0).rounded())
+    guard startMs > 0, durMs > 0 else { return [] }
+    let endMs = startMs + durMs
+    var out: [(String, Interval)] = []
+    var cursor = startMs
+    while cursor < endMs {
+      let key = calendar.key(cursor)
+      let bounds = calendar.bounds(cursor)
+      let segEnd = min(endMs, bounds.end)
+      if segEnd > cursor { out.append((key, Interval(startMs: cursor, endMs: segEnd))) }
+      if bounds.end <= cursor { break }
+      cursor = segEnd
+    }
+    return out
+  }
 
   mutating func addLive(name: String, day: String, seconds: Double) {
     guard seconds > 0, !seenLive.contains(name), !deletedSeen.contains(name) else { return }
@@ -1175,10 +1227,30 @@ struct TodayLedger: Equatable {
     live[day, default: 0] += seconds
   }
 
+  mutating func addLiveSpan(name: String, startMs: Int64, seconds: Double, calendar: GlanceDay = GlanceDay()) {
+    guard seconds > 0, !seenLive.contains(name), !deletedSeen.contains(name) else { return }
+    let spans = Self.splitByDay(startMs: startMs, seconds: seconds, calendar: calendar)
+    guard !spans.isEmpty else { return }
+    seenLive.insert(name)
+    durations[name] = seconds
+    liveIntervalsByName[name] = spans
+  }
+
   /// A piece about to be deleted from the queue after upload (saving off): move its seconds to the persisted per-day
   /// totals. A piece from yesterday only changes yesterday's bucket.
   mutating func delete(name: String, day: String, seconds: Double) {
     guard seconds > 0, !deletedSeen.contains(name) else { return }
+    if let spans = liveIntervalsByName.removeValue(forKey: name) {
+      seenLive.remove(name)
+      deletedSeen.insert(name)
+      durations[name] = seconds
+      for (d, iv) in spans {
+        var list = deletedIntervals[d] ?? []
+        list.append(iv)
+        deletedIntervals[d] = Self.mergeIntervals(list)
+      }
+      return
+    }
     if seenLive.remove(name) != nil {
       live[day] = max(0, (live[day] ?? 0) - seconds)
     }
@@ -1187,17 +1259,72 @@ struct TodayLedger: Equatable {
     deleted[day, default: 0] += seconds
   }
 
+  mutating func deleteSpan(name: String, startMs: Int64, seconds: Double, calendar: GlanceDay = GlanceDay()) {
+    guard seconds > 0, !deletedSeen.contains(name) else { return }
+    let spans = liveIntervalsByName.removeValue(forKey: name) ?? Self.splitByDay(startMs: startMs, seconds: seconds, calendar: calendar)
+    seenLive.remove(name)
+    deletedSeen.insert(name)
+    durations[name] = seconds
+    for (d, iv) in spans {
+      var list = deletedIntervals[d] ?? []
+      list.append(iv)
+      deletedIntervals[d] = Self.mergeIntervals(list)
+    }
+  }
+
   mutating func restore(deleted values: [String: Double]) {
-    deleted = values
+    var filtered: [String: Double] = [:]
+    for (k, v) in values where v > 0 {
+      filtered[k] = v
+    }
+    deleted = filtered
+  }
+
+  mutating func restore(deletedIntervals raw: [String: [[Int64]]]) {
+    var restored: [String: [Interval]] = [:]
+    for (k, pairs) in raw {
+      let ivs = pairs.compactMap { $0.count >= 2 ? Interval(startMs: $0[0], endMs: $0[1]) : nil }
+      let merged = Self.mergeIntervals(ivs)
+      if !merged.isEmpty {
+        restored[k] = merged
+      }
+    }
+    deletedIntervals = restored
+  }
+
+  func persistedLegacyDeleted() -> [String: Double] {
+    deleted.filter { $0.value > 0 }
+  }
+
+  func persistedDeletedIntervals() -> [String: [[Int64]]] {
+    deletedIntervals.mapValues { $0.map { [$0.startMs, $0.endMs] } }
+  }
+
+  func persistedDeletedTotals() -> [String: Double] {
+    var out = deleted
+    for (k, list) in deletedIntervals {
+      let sec = Self.intervalSeconds(list)
+      if sec > 0 { out[k, default: 0] += sec }
+    }
+    return out
   }
 
   mutating func pruneDeleted(keepLast days: Int = 7) {
-    let keep = Set(deleted.keys.sorted().suffix(days))
+    let allDays = Set(deleted.keys).union(deletedIntervals.keys)
+    let keep = Set(allDays.sorted().suffix(days))
     deleted = deleted.filter { keep.contains($0.key) }
+    deletedIntervals = deletedIntervals.filter { keep.contains($0.key) }
   }
 
   func seconds(day: String) -> Double {
-    (live[day] ?? 0) + (deleted[day] ?? 0)
+    var intervals = deletedIntervals[day] ?? []
+    for spans in liveIntervalsByName.values {
+      for (d, iv) in spans where d == day {
+        intervals.append(iv)
+      }
+    }
+    let unionSec = Self.intervalSeconds(Self.mergeIntervals(intervals))
+    return unionSec + (live[day] ?? 0) + (deleted[day] ?? 0)
   }
 }
 

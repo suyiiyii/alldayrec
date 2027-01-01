@@ -285,6 +285,8 @@ final class FakeBean: BeanIo {
     onWifi = true
   }
   func wifiLeave() { onWifi = false }
+  var onWifiFinished: () -> Void = {}
+  func wifiFinished() { onWifiFinished() }
   var reconnected = 0, reconnectFails = false  // wifiReconnect()'s calls; true: none comes up
   func wifiReconnect() throws {
     reconnected += 1
@@ -4558,6 +4560,33 @@ do {
   b2.script = Array(repeating: {}, count: 10)
   _ = error(BeanSync.Gone.self) { try s2.session(since: t0 - 3_600_000, steps: "") }
   check((s2.files[fid]?.wait ?? 0) > b2.t, true, "lowering dayTries triggers 24h wait via >=")
+}
+
+// MARK: P1-A fast-transfer mutex lifecycle (early finish releases lock; reopen keeps lock until done)
+do {
+  BeanWifiMutex.reset()
+  defer { BeanWifiMutex.reset() }
+  let dir = tmp()
+  let beanA = FakeBean(t0)
+  var leaseA = BeanWifiMutex.acquire("D3200-AAAA")
+  check(leaseA != nil, true, "bean A acquires fast-transfer mutex on tap")
+  beanA.onWifiFinished = {
+    if let l = leaseA {
+      leaseA = nil
+      BeanWifiMutex.release("D3200-AAAA", lease: l)
+    }
+  }
+  let syncA = BeanSync(tag: "D3200-AAAA", stateFile: dir.appendingPathComponent("stateA.json"),
+                       chunks: dir.appendingPathComponent("chunksA"), io: beanA)
+  syncA.wifiStep = ["step": "asked"]
+  beanA.wifiAsk = true
+  beanA.script = Array(repeating: {}, count: 10)
+  _ = error(BeanSync.Gone.self) { try syncA.session(since: t0 - 3_600_000, steps: "") }
+  check(syncA.wifiStep?["step"] as? String, "done", "no-backlog fast transfer reaches step=done")
+  check(BeanWifiMutex.holder(), nil, "mutex released when bean A finishes early with no backlog")
+  let leaseB = BeanWifiMutex.acquire("D3200-BBBB")
+  check(leaseB != nil, true, "bean B can acquire mutex after bean A early finish")
+  check(BeanWifiMutex.holder(), "D3200-BBBB", "bean B now holds mutex")
 }
 
 print("bean check: all passed")

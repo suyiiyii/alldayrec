@@ -469,17 +469,22 @@ enum WidgetToggleEvaluator {
   ) -> String? {
     func norm(_ raw: String?) -> String? {
       let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      return (s == "mic" || s == "ble") ? s : nil
+      return (s == "mic" || s == "ble" || s == "both") ? s : nil
     }
     let p = norm(prefsSource)
     let snap = norm(snapshotSource)
     let act = norm(activeSource)
+    // Concurrent phone mic + hardware ("both"): desktop widget always resolves to phone mic
+    // so it can stop/toggle the phone mic without failing closed when prefs="ble" and snapshot="mic".
+    if act == "both" { return "mic" }
+    let effSnap = snap == "both" ? "mic" : snap
+    let effP = p == "both" ? "mic" : p
     var present = Set<String>()
-    if let p { present.insert(p) }
-    if let snap { present.insert(snap) }
+    if let effP { present.insert(effP) }
+    if let effSnap { present.insert(effSnap) }
     if let act { present.insert(act) }
     guard present.count == 1, let only = present.first else { return nil }
-    if only == "mic" && p != "mic" { return nil }
+    if only == "mic" && effP != "mic" { return nil }
     return only
   }
 

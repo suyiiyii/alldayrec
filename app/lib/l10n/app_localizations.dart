@@ -449,7 +449,7 @@ abstract class AppLocalizations {
   /// No description provided for @removeRecorderSub.
   ///
   /// In zh, this message translates to:
-  /// **'这台手机不再连接它，改用手机麦克风'**
+  /// **'这台手机不再连接它，不影响其他设备和手机麦克风'**
   String get removeRecorderSub;
 
   /// No description provided for @removeRecorderTitle.
@@ -461,13 +461,13 @@ abstract class AppLocalizations {
   /// No description provided for @removeRecorderBody.
   ///
   /// In zh, this message translates to:
-  /// **'这台手机将不再连接它，改用手机麦克风。设备里的录音不会删除，同账号的其他手机不受影响。\n\n如需重新配对或交给他人，长按录音豆按键 10 秒（进入绿灯呼吸配对模式）。'**
+  /// **'这台手机将不再连接它，不影响其他设备和手机麦克风。设备里的录音不会删除，同账号的其他手机不受影响。\n\n如需重新配对或交给他人，长按录音豆按键 10 秒（进入绿灯呼吸配对模式）。'**
   String get removeRecorderBody;
 
   /// No description provided for @removeBeanBody.
   ///
   /// In zh, this message translates to:
-  /// **'这台手机将不再连接这颗录音豆，改用手机麦克风。录音豆本身和里面未取回的录音都不会更改。'**
+  /// **'这台手机将不再连接这颗录音豆，不影响其他设备和手机麦克风。录音豆本身和里面未取回的录音都不会更改。'**
   String get removeBeanBody;
 
   /// No description provided for @resetPairing.
@@ -4003,6 +4003,66 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'附近已找不到待重新配对的录音设备，请靠近后重试'**
   String get errRepairNotFound;
+
+  /// No description provided for @deviceLimitReached.
+  ///
+  /// In zh, this message translates to:
+  /// **'最多同时添加 {max} 台录音设备，请先移除一台再添加'**
+  String deviceLimitReached(Object max);
+
+  /// No description provided for @deviceLimitBanner.
+  ///
+  /// In zh, this message translates to:
+  /// **'已添加 {count}/{max} 台录音设备（已达上限）'**
+  String deviceLimitBanner(Object count, Object max);
+
+  /// No description provided for @deviceListHeader.
+  ///
+  /// In zh, this message translates to:
+  /// **'已添加的设备（{count}/{max}）'**
+  String deviceListHeader(Object count, Object max);
+
+  /// No description provided for @alreadyAdded.
+  ///
+  /// In zh, this message translates to:
+  /// **'已添加'**
+  String get alreadyAdded;
+
+  /// No description provided for @deviceDisabled.
+  ///
+  /// In zh, this message translates to:
+  /// **'已关闭'**
+  String get deviceDisabled;
+
+  /// No description provided for @deviceEnableSwitch.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接这台设备'**
+  String get deviceEnableSwitch;
+
+  /// No description provided for @beanWifiOtherBusy.
+  ///
+  /// In zh, this message translates to:
+  /// **'另一台录音设备正在 Wi‑Fi 快传，请等它传完再试'**
+  String get beanWifiOtherBusy;
+
+  /// No description provided for @multiSourcesRecording.
+  ///
+  /// In zh, this message translates to:
+  /// **'{count} 个设备正在录音'**
+  String multiSourcesRecording(Object count);
+
+  /// No description provided for @activeSourcesCount.
+  ///
+  /// In zh, this message translates to:
+  /// **'{count} 个在录'**
+  String activeSourcesCount(Object count);
+
+  /// No description provided for @phoneMicToggleSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'可与录音设备同时开启，互不影响'**
+  String get phoneMicToggleSub;
 }
 
 class _AppLocalizationsDelegate

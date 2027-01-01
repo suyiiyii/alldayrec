@@ -212,7 +212,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get removeRecorderSub =>
-      'This phone will stop connecting to it and use the phone microphone';
+      'This phone will stop connecting to it. Other devices and the phone microphone are unaffected';
 
   @override
   String removeRecorderTitle(Object name) {
@@ -221,11 +221,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get removeRecorderBody =>
-      'This phone will stop connecting to it and use the phone microphone. Recordings on the recorder stay intact, and other phones signed in to this account are unaffected.\n\nTo re-pair it or hand it to someone else, hold the recorder button for 10 seconds until the green light breathes.';
+      'This phone will stop connecting to it. Other devices and the phone microphone are unaffected. Recordings on the recorder stay intact, and other phones signed in to this account are unaffected.\n\nTo re-pair it or hand it to someone else, hold the recorder button for 10 seconds until the green light breathes.';
 
   @override
   String get removeBeanBody =>
-      'This phone will stop connecting to this bean and use the phone microphone. Nothing on the bean or its remaining recordings will be changed.';
+      'This phone will stop connecting to this bean. Other devices and the phone microphone are unaffected. Nothing on the bean or its remaining recordings will be changed.';
 
   @override
   String get resetPairing => 'Reset recorder Bluetooth pairing';
@@ -2371,4 +2371,45 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get errRepairNotFound =>
       'Recorder is no longer nearby to re-pair; bring it closer and try again';
+
+  @override
+  String deviceLimitReached(Object max) {
+    return 'You can add up to $max recorders. Remove one before adding another.';
+  }
+
+  @override
+  String deviceLimitBanner(Object count, Object max) {
+    return '$count/$max recorders added (limit reached)';
+  }
+
+  @override
+  String deviceListHeader(Object count, Object max) {
+    return 'Added recorders ($count/$max)';
+  }
+
+  @override
+  String get alreadyAdded => 'Added';
+
+  @override
+  String get deviceDisabled => 'Off';
+
+  @override
+  String get deviceEnableSwitch => 'Connect this recorder';
+
+  @override
+  String get beanWifiOtherBusy =>
+      'Another recorder is using Wi‑Fi fast transfer. Wait until it finishes and try again.';
+
+  @override
+  String multiSourcesRecording(Object count) {
+    return '$count devices recording';
+  }
+
+  @override
+  String activeSourcesCount(Object count) {
+    return '$count recording';
+  }
+
+  @override
+  String get phoneMicToggleSub => 'Can run alongside your recorders';
 }

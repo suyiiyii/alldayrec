@@ -559,10 +559,22 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private let prefs = Recorder.defaults
   private let owner = Recorder.queue
   private let sender = Recorder.uploader
+  private let targetName: String?
   private let chunks: URL, undated: URL, mirrors: URL
   private let sliceS: () -> Int
   private let report: (String, [String: Any]) -> Void
   private let q = DispatchQueue(label: "ble", autoreleaseFrequency: .workItem)  // CoreBluetooth's: its callbacks, and every call into it
+
+  private func boundName() -> String? { targetName ?? prefs.string(forKey: "bleName") }
+  private func boundEntry() -> BoundDeviceStore.Device? { boundName().flatMap { BoundDeviceStore.find(prefs, name: $0) } }
+  private func boundId() -> String? {
+    if let e = boundEntry(), !e.address.isEmpty { return e.address }
+    return targetName == nil ? prefs.string(forKey: "bleId") : nil
+  }
+  private func isKicked() -> Bool {
+    if let e = boundEntry() { return e.kicked }
+    return targetName == nil ? prefs.bool(forKey: "bleKicked") : false
+  }
   private var central: CBCentralManager?
   @Shared private var on = true
   @Shared private var peripheral: CBPeripheral?
@@ -624,10 +636,10 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
   private static func mono() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-  init(chunks: URL, undated: URL, mirrors: URL, sliceS: @escaping () -> Int, foreground: Bool = true, report: @escaping (String, [String: Any]) -> Void) {
-    self.chunks = chunks; self.undated = undated; self.mirrors = mirrors; self.sliceS = sliceS; self.repairForeground = foreground; self.report = report
+  init(chunks: URL, undated: URL, mirrors: URL, sliceS: @escaping () -> Int, foreground: Bool = true, report: @escaping (String, [String: Any]) -> Void, deviceName: String? = nil) {
+    self.chunks = chunks; self.undated = undated; self.mirrors = mirrors; self.sliceS = sliceS; self.repairForeground = foreground; self.report = report; self.targetName = deviceName
     super.init()
-    tag = prefs.string(forKey: "bleName").map(Ble.tag)  // for the end signal, connected or not
+    tag = boundName().map(Ble.tag)  // for the end signal, connected or not
   }
 
   /// One connection. iOS hands back the same CBPeripheral after a drop, so a session tells its own connection from the
@@ -652,7 +664,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// it in the background for the recorder (AppDelegate starts the link again, centralManager(_:willRestoreState:)).
   func start() {
     Ownership.migrate(prefs)
-    q.sync { central = CBCentralManager(delegate: self, queue: q, options: [CBCentralManagerOptionRestoreIdentifierKey: BleLink.restoreId]) }
+    let rid = targetName.map { "\(BleLink.restoreId).\(Ble.tag($0))" } ?? BleLink.restoreId
+    q.sync { central = CBCentralManager(delegate: self, queue: q, options: [CBCentralManagerOptionRestoreIdentifierKey: rid]) }
   }
 
   func stop() {
@@ -692,8 +705,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         clearRepairProbe(connected: true)
         return nil
       }
-      let bound = prefs.string(forKey: "bleName")
-      let oldId = prefs.string(forKey: "bleId")
+      let bound = boundName()
+      let oldId = boundId()
       let isAway = state["code"] as? String == "away"
       guard let nextId = BleRepairProbe.validSwitch(boundName: bound, expectedName: name, currentId: oldId,
                                                     targetId: id, candidate: repairProbe.candidate,
@@ -715,9 +728,9 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
   private var hasBoundDeviceForRepair: Bool {
     guard on, central?.state == .poweredOn, conn == nil, peripheral?.state != .connected, staleNote == nil else { return false }
-    guard !prefs.bool(forKey: "bleKicked") else { return false }
-    guard let bound = prefs.string(forKey: "bleName"), Store.fullName(bound) else { return false }
-    guard let id = prefs.string(forKey: "bleId"), !id.isEmpty else { return false }
+    guard !isKicked() else { return false }
+    guard let bound = boundEntry()?.name, Store.fullName(bound) else { return false }
+    guard let id = boundId(), !id.isEmpty else { return false }
     return true
   }
 
@@ -877,9 +890,9 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// The bound recorder by its identifier; scanning for it only when iOS does not know that one (anymore).
   private func find() {
     guard on, let c = central else { return }
-    guard let bound = prefs.string(forKey: "bleName") else { state = ["code": "unbound"]; return }
-    if prefs.bool(forKey: "bleKicked") { state = ["code": "kicked"]; return }
-    if let storedId = prefs.string(forKey: "bleId"), !storedId.isEmpty {
+    guard let bound = boundEntry()?.name else { state = ["code": "unbound"]; return }
+    if isKicked() { state = ["code": "kicked"]; return }
+    if let storedId = boundId(), !storedId.isEmpty {
       if let id = UUID(uuidString: storedId), let p = c.retrievePeripherals(withIdentifiers: [id]).first {
         return authorize(p)
       }
@@ -910,8 +923,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       let advertised = a[CBAdvertisementDataLocalNameKey] as? String
       let st = Ble.state(a)
       let connectable = a[CBAdvertisementDataIsConnectable] as? Bool
-      let bound = prefs.string(forKey: "bleName")
-      let currentId = prefs.string(forKey: "bleId")
+      let bound = boundName()
+      let currentId = boundId()
       let rssiVal = rssi.intValue == 127 ? -100 : rssi.intValue
       switch repairProbe.handleDiscover(boundName: bound, currentId: currentId,
                                         discoveredId: p.identifier.uuidString,
@@ -941,10 +954,10 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       return
     }
     // Never silently overwrite an already stored bleId from a late buffered repair-scan callback.
-    if let storedId = prefs.string(forKey: "bleId"), !storedId.isEmpty { return }
+    if let storedId = boundId(), !storedId.isEmpty { return }
     let name = Ble.name([a[CBAdvertisementDataLocalNameKey] as? String, p.name])
     // in the background iOS asks for no scan responses: a full name never comes (binding saves the identifier for that)
-    guard let bound = prefs.string(forKey: "bleName"), name == bound else {
+    guard let bound = boundEntry()?.name, name == bound else {
       return Ble.log("scan: \(name ?? "-") (advertised \(a[CBAdvertisementDataLocalNameKey] as? String ?? "no name")) \(p.identifier)")
     }
     if a[CBAdvertisementDataIsConnectable] as? Bool == false { state = ["code": "elsewhere", "name": bound]; return }
@@ -955,7 +968,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   }
 
   private func authorize(_ p: CBPeripheral, repair: Bool = false) {
-    guard on, !checking, conn == nil, !clearing, let name = prefs.string(forKey: "bleName") else { return }
+    guard on, !checking, conn == nil, !clearing, let name = boundEntry()?.name else { return }
     checking = true
     Thread.detachNewThread { [self] in
       var matched = false
@@ -971,8 +984,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
         q.async { [self] in
           checking = false
-          guard on, a.valid, prefs.string(forKey: "bleName") == name, !prefs.bool(forKey: "bleKicked"),
-                repair ? repairForeground : prefs.string(forKey: "bleId") == a.address else {
+          guard on, a.valid, BoundDeviceStore.contains(prefs, name: name), !isKicked(),
+                repair ? repairForeground : boundId() == a.address else {
             gate.release()
             a.close()
             return
@@ -1069,7 +1082,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     let wait = pairingFailed ? 30.0 : 0
     pairingFailed = false
     q.asyncAfter(deadline: .now() + wait) {
-      if self.on && self.peripheral === p && self.prefs.string(forKey: "bleName") != nil && !self.prefs.bool(forKey: "bleKicked") {
+      if self.on && self.peripheral === p && self.boundEntry() != nil && !self.isKicked() {
         if !self.waiting {  // once an outage: the request stays until the recorder is back, the app ended or not
           self.waiting = true
           DeviceLog.app(self.tag ?? p.identifier.uuidString, "waiting", "在等录音设备：连接请求已交给 iOS，录音设备一回到附近就连上")
@@ -1088,7 +1101,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private func forgotten(_ p: CBPeripheral) {
     clearRepairProbe(connected: false)
     if permit?.explicit != true { return kicked(p, "peer removed pairing information") }
-    staleNote = ["code": "stalePairing", "name": prefs.string(forKey: "bleName") ?? NSNull()]
+    staleNote = ["code": "stalePairing", "name": boundName() ?? NSNull()]
     state = staleNote!
     pairingFailed = true
   }
@@ -1097,7 +1110,11 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private func kicked(_ p: CBPeripheral, _ why: String) {
     Ble.log("kicked: \(why)")
     clearRepairProbe(connected: false)
-    prefs.set(true, forKey: "bleKicked")
+    if let n = boundName() {
+      BoundDeviceStore.update(prefs, name: n) { $0.kicked = true }
+    } else {
+      prefs.set(true, forKey: "bleKicked")
+    }
     DeviceLog.app(tag ?? p.identifier.uuidString, "kicked", "配对已失效（设备可能被重置或被其他手机绑定：\(why)），不再自动重连", level: "error")
     state = ["code": "kicked"]
     central?.cancelPeripheralConnection(p)
@@ -1273,7 +1290,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       }
       try access.select()
       // for its next update (Recorder's "recorder" and "dfu"): MCUboot's recorders have SMP in place of the legacy DFU service
-      prefs.set((try? chr(p, Ble.smp, Ble.smpChr)) == nil ? Dfu.legacy : Dfu.smp, forKey: "bleOtaTransport")
+      let detectedOta = (try? chr(p, Ble.smp, Ble.smpChr)) == nil ? Dfu.legacy : Dfu.smp
+      BoundDeviceStore.update(prefs, name: name) { $0.otaTransport = detectedOta }
       tag = Ble.tag(name)
       jobs.clear(); live.clear(); ctrl.clear(); data.clear()
       syncDoneKb = 0; syncTotalKb = 0; syncLiveKb = 0
@@ -1372,7 +1390,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
           // The recorder drops the link right after its refusal: gone() may have been here first. What it said still
           // counts for the bound recorder.
           if trial == nil, on, conn === p || peripheral === p.p
-              || (conn == nil && prefs.string(forKey: "bleName") == name && prefs.string(forKey: "bleId") == access.address) {
+              || (conn == nil && BoundDeviceStore.contains(prefs, name: name, address: access.address)) {
             if case .rejected(8, _)? = error as? TenantAuthError {
               return kicked(p.p, "belongs to another account")  // asking again changes nothing
             }
@@ -1437,8 +1455,10 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
     for (key, value) in Store.rawStatus(t, advertisement) { h[key] = value }
     hw = h
-    prefs.set(h["model"] as? String, forKey: "bleModel")  // for the page while not connected
-    prefs.set(h["fw"] as? String, forKey: "bleFw")
+    BoundDeviceStore.update(prefs, name: name) {
+      $0.model = h["model"] as? String
+      $0.fw = h["fw"] as? String
+    }  // for the page while not connected
     DispatchQueue.main.async { Dfu.back(h["fw"] as? String) }  // the first status after an update, for its log
     report(Ble.tag(name), h.filter { $0.key != "name" })
     return s
@@ -1468,7 +1488,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   func find(_ seconds: Int, logNotConnected: Bool = true) -> String? {
     let t0 = Date()
     let sec = UInt8(max(0, min(60, seconds)))
-    let target = prefs.string(forKey: "bleName") ?? tag
+    let target = boundName() ?? tag
     guard authorized && peripheral?.state == .connected else {
       if logNotConnected { Ble.logFind(path: "bound", target: target, seconds: Int(sec), ms: 0, error: "notConnected") }
       return "notConnected"
@@ -1549,7 +1569,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     guard Ble.isFull(device) else { return ("device_not_supported", nil) }
     guard let bound = conn else { return ("device_not_connected", nil) }
     func ready() -> Bool {
-      alive(bound) && state["code"] as? String == "connected" && tag == device && prefs.string(forKey: "bleName") == device
+      alive(bound) && state["code"] as? String == "connected" && tag == device && BoundDeviceStore.contains(prefs, name: device)
     }
     guard ready() else { return ("device_not_connected", nil) }
     guard commandLock.try() else { return ("busy", nil) }
@@ -1593,7 +1613,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     jobs.put { [self] p, m in
       func ready() -> Bool {
         self.authorized && p === bound && self.alive(p) && self.state["code"] as? String == "connected" &&
-          Ble.isFull(device) && self.tag == device && self.prefs.string(forKey: "bleName") == device &&
+          Ble.isFull(device) && self.tag == device && BoundDeviceStore.contains(self.prefs, name: device) &&
           DispatchTime.now() < deadline
       }
       guard ready() else { done.put(["error": "device_not_connected"]); return }
