@@ -127,6 +127,43 @@ def present(st, o: dict, gap: float) -> bool:
         (edge - dt.datetime.fromisoformat(o["end"])).total_seconds() <= gap
 
 
+def live_analysis_due(
+    *,
+    now: float,
+    watch_until: float,
+    glance_until: float,
+    live_failed: float,
+    wake_at: float,
+    st,
+    open_view_fn,
+    final_open_view_fn,
+    gap: float,
+    min_speech_s: float | None = None,
+    live_every_s: int | None = None,
+    glance_every_s: int | None = None,
+) -> bool:
+    """Pure cadence check for live analysis: watched pages use open_view() at LIVE_EVERY_S;
+    glance-only updates require GLANCE_EVERY_S > 0, use finalized sentences only (final_open_view_fn),
+    and run at GLANCE_EVERY_S (default 300 s)."""
+    watched = now <= watch_until
+    g_every = GLANCE_EVERY_S if glance_every_s is None else glance_every_s
+    l_every = LIVE_EVERY_S if live_every_s is None else live_every_s
+    min_s = summary.MIN_SPEECH_S if min_speech_s is None else min_speech_s
+    glance_on = g_every > 0 and now <= glance_until
+    if not (watched or glance_on) or now - live_failed < 120:
+        return False
+    o = open_view_fn() if watched else final_open_view_fn()
+    lv = st.live
+    if not o or o["speech_s"] < min_s or not present(st, o, gap):
+        return False
+    if not lv or not overlaps(lv, o):
+        return True
+    grown = o["speech_s"] - lv["speech_s"]
+    if watched:
+        return grown >= l_every or (grown > 0 and wake_at > lv["wall"])
+    return grown >= g_every
+
+
 def seg_embs(device: str, segs: list[dict], vs: list, at) -> list[tuple]:
     """seg_emb's rows of a final piece: the voiceprint voices() took of each engine segment or of each of its parts
     (vs), with its own span, as float16, the row it went in (its place in final_rows' rows; segs: as label() and
@@ -275,6 +312,18 @@ async def pipeline(device: str):
                 s["speaker_confidence"] = cur["speaker_confidence"]
             if cur["music"]:
                 s["music"] = cur["music"]
+
+    def final_open_view() -> dict | None:
+        """The open conversation from finalized sentences only: used when live analysis runs for notifications
+        without a live page watching, so draft ASR is neither started nor consumed."""
+        sync_open_sentences()
+        o = grouper.open
+        if not o or not o["sentences"]:
+            return None
+        rows = list(o["sentences"])
+        said = {r["speaker"] for r in rows if r.get("speaker") and r["speaker"] not in IGNORE}
+        return {"start": o["start"], "end": max(r["end"] for r in rows),
+                "sentences": rows, "speech_s": o["speech_s"], "people": len(said)}
 
     def open_view() -> dict | None:
         """The conversation going on now as the pages and the live analysis see it: the open conversation's final rows
@@ -459,22 +508,22 @@ async def pipeline(device: str):
             await ws.broadcast({"type": "live", "device": device, "live": None})
 
     def live_due() -> bool:
-        """A page is in front (or a phone's lock screen shows the conversation: glance_until), the conversation going on
-        has a minute of speech and is the present, and LIVE_EVERY_S of new speech came (GLANCE_EVERY_S for the lock
-        screen alone; or any, when a page just came to the front)."""
-        o, lv, now = open_view(), st.live, time.time()
-        watched = now <= T().watch_until
-        if not o or o["speech_s"] < summary.MIN_SPEECH_S or not (watched or now <= T().glance_until) \
-                or now - live_failed < 120 or not present(st, o, grouper.gap):
-            return False
-        if not lv or not overlaps(lv, o):
-            return True
-        grown = o["speech_s"] - lv["speech_s"]
-        return grown >= (LIVE_EVERY_S if watched else GLANCE_EVERY_S) or (grown > 0 and T().wake_at > lv["wall"])
+        return live_analysis_due(
+            now=time.time(),
+            watch_until=T().watch_until,
+            glance_until=T().glance_until,
+            live_failed=live_failed,
+            wake_at=T().wake_at,
+            st=st,
+            open_view_fn=open_view,
+            final_open_view_fn=final_open_view,
+            gap=grouper.gap,
+        )
 
     async def live_update(asked: bool = False):
         nonlocal live_failed
-        o = open_view()
+        watched = asked or time.time() <= T().watch_until
+        o = open_view() if watched else final_open_view()
         if o is None:  # it closed between the start and now
             return
         if st.live and overlaps(st.live, o):
