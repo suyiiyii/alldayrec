@@ -159,6 +159,8 @@ final class FakeBean: BeanIo {
   var pauseLost = false  // 18/82 02 gets no answer
   var starts = 0
   var reports: [[String: Any]] = []
+  var customHotspotConfig = BeanHotspotConfig()
+  func hotspotConfig() -> BeanHotspotConfig { customHotspotConfig }
 
   init(_ now: Int64) { t = now }
 
@@ -4501,6 +4503,42 @@ do {
   check(recSwift.contains("case \"beanSlowReconnect\":"), true, "Recorder.swift handles beanSlowReconnect")
   let dfuSwift = try! String(contentsOf: runner.appendingPathComponent("Dfu.swift"), encoding: .utf8)
   check(dfuSwift.contains("@Shared static var busy = false"), true, "Dfu.swift marks busy @Shared")
+}
+
+// MARK: capture_upload BeanHotspotConfig wiring (PROTOCOLS.md §2.7)
+do {
+  // Custom lateMs threshold in Bean.joinMissed
+  check(Bean.joinMissed(0, applied: 10_000, answered: 10_000, lateMs: 10_000), "beanWifiJoinLate", "custom lateMs=10s triggers at 10s")
+  check(Bean.joinMissed(0, applied: 9_999, answered: 9_999, lateMs: 10_000), nil, "custom lateMs=10s ignores 9.999s")
+  check(Bean.joinMissed(0, applied: 500, answered: 15_000, lateMs: 10_000), "beanWifiNoAsk", "applied < 1s returns beanWifiNoAsk")
+
+  // Custom joinReopens=1 caps late-join reopens to 1 (2 opens total: initial + 1 reopen)
+  let dir = tmp()
+  let bean = FakeBean(t0)
+  bean.customHotspotConfig = BeanHotspotConfig(joinTimeoutS: 60, joinLateS: 10, joinReopens: 1, reopens: 8,
+                                               fileRetries: 2, dayTries: 5, packetGapMs: 0, fileGapMs: 0)
+  bean.list((t0 - 600_000) / 1000, 60_000)
+  bean.wifiAsk = true
+  bean.joinFails = Array(repeating: Bean.Fail("join: answered 12 s after the hotspot opened", note: "beanWifiJoinLate"), count: 5)
+  bean.script = Array(repeating: {}, count: 120)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"),
+                      chunks: dir.appendingPathComponent("chunks"), io: bean)
+  for _ in 0..<4 {
+    do {
+      try sync.session(since: t0 - 3_600_000, steps: "")
+    } catch is BeanSync.Again {
+      continue
+    } catch is BeanSync.Gone {
+      break
+    } catch {
+      print("unexpected error: \(error)"); exit(1)
+    }
+  }
+  var hotspotOpens = 0
+  for pkt in bean.sent where pkt.count > 6 {
+    if pkt[5] == 0x1A && pkt[6] == 0x05 { hotspotOpens += 1 }
+  }
+  check(hotspotOpens, 2, "custom joinReopens=1 opens hotspot twice (initial + 1 reopen)")
 }
 
 print("bean check: all passed")

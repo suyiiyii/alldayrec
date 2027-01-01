@@ -1339,4 +1339,154 @@ do {
         .ignore, "late discover after background stop is ignored")
 }
 
+// MARK: CaptureUploadConfig & CaptureUploadStore (PROTOCOLS.md §2.7)
+do {
+  let suite = "storecheck.capture_upload.\(UUID().uuidString)"
+  let prefs = UserDefaults(suiteName: suite)!
+  defer { prefs.removePersistentDomain(forName: suite) }
+  CaptureUploadStore.resetSession()
+
+  // 1. Default values match PROTOCOLS.md §2.7 iOS baseline
+  let def = CaptureUploadConfig.defaultConfig
+  check(def.batchMax, 30, "default batchMax")
+  check(def.batchGapMs, 1500, "default batchGapMs")
+  check(def.readTimeoutS, 60, "default readTimeoutS")
+  check(def.retryMinS, 5, "default retryMinS")
+  check(def.retryMaxS, 30, "default retryMaxS")
+  check(def.refusedCooldownS, 1800, "default refusedCooldownS")
+  check(def.phoneGainDb, 6, "default phoneGainDb iOS")
+  check(def.opusBitrateBps, 24000, "default opusBitrateBps")
+  check(def.beanHotspot.joinTimeoutS, 120, "default beanJoinTimeoutS")
+  check(def.beanHotspot.joinLateS, 30, "default beanJoinLateS")
+  check(def.beanHotspot.joinReopens, 3, "default beanJoinReopens")
+  check(def.beanHotspot.reopens, 8, "default beanReopens")
+  check(def.beanHotspot.fileRetries, 3, "default beanFileRetries")
+  check(def.beanHotspot.dayTries, 10, "default beanDayTries")
+  check(def.beanHotspot.packetGapMs, 0, "default beanPacketGapMs")
+  check(def.beanHotspot.fileGapMs, 200, "default beanFileGapMs")
+  check(def.lowBatteryPct, 20, "default lowBatteryPct")
+  check(def.pendingAgeS, 600, "default pendingAgeS")
+  check(def.recorderBacklogS, 1800, "default recorderBacklogS")
+  check(def.pauseS, 300, "default pauseS")
+  check(def.isDefault, true, "defaults isDefault")
+
+  // 2. Strict JSON int validation & clamping before platform int conversion
+  let rawJson = """
+  {
+    "batch_max": 0,
+    "batch_gap_ms": 99999999999999999999,
+    "connect_timeout_s": 10,
+    "read_timeout_s": true,
+    "retry_min_s": 25,
+    "retry_max_s": 10,
+    "refused_cooldown_s": 12.5,
+    "phone_gain_db": -999,
+    "android_audio_source": "UNPROCESSED",
+    "opus_bitrate_bps": "32000",
+    "bean_join_timeout_s": 20,
+    "bean_join_late_s": 80,
+    "bean_join_reopens": 99,
+    "bean_reopens": -5,
+    "bean_file_retries": null,
+    "bean_day_tries": 12.0,
+    "bean_packet_gap_ms": 50,
+    "bean_file_gap_ms": 5000,
+    "low_battery_pct": 150,
+    "pending_age_s": 10,
+    "recorder_backlog_s": 300,
+    "pause_s": 999999,
+    "frame_ms": 10,
+    "sample_rate": 48000
+  }
+  """
+  let parsedObj = try! JSONSerialization.jsonObject(with: Data(rawJson.utf8)) as! [String: Any]
+  let cfg = CaptureUploadConfig.parse(parsedObj)
+  check(cfg.batchMax, 1, "clamped batch_max min")
+  check(cfg.batchGapMs, 3000, "clamped huge integer to max")
+  check(cfg.readTimeoutS, 60, "bool rejected -> default")
+  check(cfg.retryMinS, 25, "retry_min_s accepted")
+  check(cfg.retryMaxS, 25, "retry_max_s raised to retry_min_s")
+  check(cfg.refusedCooldownS, 1800, "float rejected -> default")
+  check(cfg.phoneGainDb, -12, "clamped negative gain")
+  check(cfg.opusBitrateBps, 24000, "string rejected -> default")
+  check(cfg.beanHotspot.joinTimeoutS, 20, "bean_join_timeout_s accepted")
+  check(cfg.beanHotspot.joinLateS, 20, "bean_join_late_s clamped to joinTimeoutS")
+  check(cfg.beanHotspot.joinReopens, 8, "bean_join_reopens clamped to 8")
+  check(cfg.beanHotspot.reopens, 0, "bean_reopens clamped to 0")
+  check(cfg.beanHotspot.fileRetries, 3, "null rejected -> default")
+  check(cfg.beanHotspot.dayTries, 10, "float 12.0 rejected -> default")
+  check(cfg.beanHotspot.packetGapMs, 50, "packetGapMs accepted")
+  check(cfg.beanHotspot.fileGapMs, 2000, "fileGapMs clamped to 2000")
+  check(cfg.lowBatteryPct, 100, "lowBatteryPct clamped to 100")
+  check(cfg.pendingAgeS, 30, "pendingAgeS clamped to 30")
+  check(cfg.recorderBacklogS, 300, "recorderBacklogS accepted")
+  check(cfg.pauseS, 86400, "pauseS clamped to 86400")
+
+  // iOS effective omits connect_timeout_s and android_audio_source, includes widget_pending_age_s inside effective
+  let eff = cfg.toEffectiveMap(activeCapture: nil)
+  check(eff["connect_timeout_s"] == nil, true, "iOS omits connect_timeout_s")
+  check(eff["android_audio_source"] == nil, true, "iOS omits android_audio_source")
+  check(eff["widget_pending_age_s"] as? Int, 30, "widget_pending_age_s inside effective")
+  check(eff.count, 21, "20 iOS fields + widget_pending_age_s")
+
+  // activeCapture overrides capture fields while recording
+  let effRec = cfg.toEffectiveMap(activeCapture: ActiveCaptureParams(phoneGainDb: 6, opusBitrateBps: 24000))
+  check(effRec["phone_gain_db"] as? Int, 6, "activeCapture overrides phone_gain_db")
+  check(effRec["opus_bitrate_bps"] as? Int, 24000, "activeCapture overrides opus_bitrate_bps")
+
+  // 3. Stale response gating + 3-consecutive-failure auto-fallback state machine
+  _ = CaptureUploadStore.applySnapshot(prefs, raw: ["batch_max": 12, "retry_min_s": 2], requestStartedAtMs: 2000)
+  check(CaptureUploadStore.effective(prefs).batchMax, 12, "adopted t=2000")
+  _ = CaptureUploadStore.applySnapshot(prefs, raw: ["batch_max": 5], requestStartedAtMs: 1000)
+  check(CaptureUploadStore.effective(prefs).batchMax, 12, "stale t=1000 ignored")
+
+  // Non-retryable resets consecutive failure counter before reaching 3
+  var fallbackLog: (Int, String)? = nil
+  check(CaptureUploadStore.onUploadRetryableFailure(prefs, reason: "HTTP 500") { fallbackLog = ($0, $1) }, false, "fail 1")
+  check(CaptureUploadStore.onUploadRetryableFailure(prefs, reason: "HTTP 502") { fallbackLog = ($0, $1) }, false, "fail 2")
+  CaptureUploadStore.onUploadNonRetryableOutcome(prefs)
+  check(CaptureUploadStore.onUploadRetryableFailure(prefs, reason: "HTTP 503") { fallbackLog = ($0, $1) }, false, "reset -> fail 1")
+  check(CaptureUploadStore.onUploadRetryableFailure(prefs, reason: "timeout") { fallbackLog = ($0, $1) }, false, "fail 2 again")
+  check(CaptureUploadStore.onUploadRetryableFailure(prefs, reason: "HTTP 429") { fallbackLog = ($0, $1) }, true, "fail 3 triggers fallback")
+  check(fallbackLog?.0, 3, "fallback logged 3 failures")
+  check(fallbackLog?.1, "HTTP 429", "fallback logged reason")
+  check(CaptureUploadStore.isFallback(prefs), true, "fallback active")
+  check(CaptureUploadStore.effective(prefs), CaptureUploadConfig.defaultConfig, "reverted to defaults")
+  let rep = CaptureUploadStore.statusReport(prefs)
+  check(rep["fallback"] as? Bool, true, "statusReport fallback=true")
+
+  // Persisted across restart & immune to repeated delivery of same bad combo from both endpoints
+  CaptureUploadStore.resetSession()
+  check(CaptureUploadStore.isFallback(prefs), true, "fallback survives restart")
+  _ = CaptureUploadStore.applySnapshot(prefs, raw: ["batch_max": 12, "retry_min_s": 2], requestStartedAtMs: 3000)
+  check(CaptureUploadStore.isFallback(prefs), true, "same bad combo stays disabled")
+  check(CaptureUploadStore.effective(prefs).batchMax, 30, "still default after re-delivery")
+
+  // Changing to a different valid combination lifts fallback
+  _ = CaptureUploadStore.applySnapshot(prefs, raw: ["batch_max": 10, "retry_min_s": 2], requestStartedAtMs: 4000)
+  check(CaptureUploadStore.isFallback(prefs), false, "new combo lifts fallback")
+  check(CaptureUploadStore.effective(prefs).batchMax, 10, "new combo active")
+
+  // Trigger fallback again, then server withdrawal (nil) lifts fallback
+  for _ in 0..<3 { _ = CaptureUploadStore.onUploadRetryableFailure(prefs, reason: "HTTP 500") }
+  check(CaptureUploadStore.isFallback(prefs), true, "second fallback active")
+  _ = CaptureUploadStore.applySnapshot(prefs, raw: nil, requestStartedAtMs: 5000)
+  check(CaptureUploadStore.isFallback(prefs), false, "withdrawal lifts fallback")
+  check(CaptureUploadStore.effective(prefs), CaptureUploadConfig.defaultConfig, "defaults after withdrawal")
+
+  // Parameterized Store.batch & UploadAnswer.waits
+  let qDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cu-batch-\(UUID().uuidString)")
+  let bleFiles = [1000, 3000, 5000, 7000].map { qDir.appendingPathComponent("\($0)@LR-N6-ABCD.ogg") }
+  check(Store.batch(bleFiles, maxBatch: 2, batchGapMs: 2500).count, 2, "batch respects maxBatch=2 and batchGapMs=2500")
+  check(Store.batch(bleFiles, maxBatch: 10, batchGapMs: 1500).count, 1, "batch respects tighter batchGapMs=1500")
+  let micFiles = [
+    qDir.appendingPathComponent("1000_g6_16000.ogg"),
+    qDir.appendingPathComponent("2000_g6_16000.ogg"),
+    qDir.appendingPathComponent("3000_g0_16000.ogg"),
+  ]
+  check(Store.batch(micFiles, maxBatch: 10, batchGapMs: 1500).count, 2, "mic batch does not cross capture gain")
+  check(UploadAnswer.waits(haltedAt: 1000, now: 1000 + 59_000, haltMs: 60_000), true, "custom haltMs still waiting")
+  check(UploadAnswer.waits(haltedAt: 1000, now: 1000 + 60_000, haltMs: 60_000), false, "custom haltMs elapsed")
+}
+
 print("storecheck ok")

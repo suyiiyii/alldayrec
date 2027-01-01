@@ -45,6 +45,10 @@ enum Recorder {
   static var defaults: UserDefaults { queue.prefs }
   static var dir: URL { queue.chunks }
 
+  static var activeCaptureParams: ActiveCaptureParams? {
+    slicer?.activeCapture
+  }
+
   /// Main thread only. An already running producer never learns another owner's paths.
   private static func selectAccount(_ a: [String: Any], resumeQueue: Bool) {
     let next = accounts.select(UploadTarget(a["server"] as? String, a["token"] as? String),
@@ -74,6 +78,7 @@ enum Recorder {
       micRecovery = nil
       defaults.set(false, forKey: "active")
       defaults.removeObject(forKey: "micActiveAt")
+      CaptureUploadStore.clear(defaults)
       interruptedAt = nil
       talk = nil
       talkAt = 0
@@ -86,6 +91,8 @@ enum Recorder {
       next.prefs.set(signedIn, forKey: "glance")
       next.prefs.set(isManaged, forKey: "managedAuth")
       next.prefs.set(allowPoll, forKey: "glancePollTalk")
+      if next.target == nil { CaptureUploadStore.clear(next.prefs) }
+      else { CaptureUploadStore.resetSession() }
       WidgetSharedStore.clear(freeze: true)
       WidgetCenter.shared.reloadAllTimelines()
       if #available(iOS 17.0, *) { Glance.onSessionChanged(nowSec: now() / 1000) }
@@ -142,6 +149,11 @@ enum Recorder {
         setForegroundApp(on, urgentGlance: true)
         result(nil)
       case "slices": slices(a); result(nil)
+      case "captureUpload":
+        let raw = a["config"] as? [String: Any]
+        let reqAt = (a["requestedAt"] as? NSNumber)?.int64Value ?? 0
+        CaptureUploadStore.applySnapshot(defaults, raw: raw, requestStartedAtMs: reqAt)
+        result(CaptureUploadStore.statusReport(defaults, activeCapture: activeCaptureParams))
       case "status": result(status().merging(["oldestQueued": Uploader.oldestQueued(dir) ?? NSNull()]) { $1 })
       case "takeLink":
         result(DeepLink.take())  // a Live Activity tap before Flutter was ready
@@ -509,7 +521,8 @@ enum Recorder {
             "hw": l?.hw ?? b?.hw ?? NSNull(), "bleSlow": b?.bleSlow ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(), "wifiStep": b?.wifiStep ?? NSNull(), "lastSync": l?.syncNote ?? NSNull(),
             "syncDone": l?.syncDoneKb ?? b?.syncDoneKb ?? NSNull(), "syncTotal": l?.syncTotalKb ?? b?.syncTotalKb ?? NSNull(), "syncLive": l?.syncLiveKb ?? NSNull(), "sync": l?.ledger ?? b?.ledger ?? NSNull(), "pausedUntil": l?.pausedUntil ?? b?.pausedUntil ?? NSNull(),
             "dfu": Dfu.state ?? NSNull(), "dfuBusy": Dfu.busy, "listen": l?.listening?.lines ?? NSNull(),
-            "todayS": RecordingToday.seconds(now: now(), queue: dir, archive: archiveURL(), prefs: defaults)]
+            "todayS": RecordingToday.seconds(now: now(), queue: dir, archive: archiveURL(), prefs: defaults),
+            "captureUpload": CaptureUploadStore.statusReport(defaults, activeCapture: activeCaptureParams)]
   }
 
   /// 暂停 the connected recorder for `s` seconds (0: go on now): an LR board, or a bean (BeanLink.pause); false: none
@@ -685,7 +698,7 @@ enum Recorder {
         relink()
         syncWidgetRecordingState(feedback: nil, expectedEpoch: epoch)
       case .blePause:
-        _ = pause(300)
+        _ = pause(CaptureUploadStore.effective(defaults).pauseS)
         syncWidgetRecordingState(feedback: nil, expectedEpoch: epoch)
       case .bleResume:
         _ = pause(0)
@@ -736,7 +749,9 @@ enum Recorder {
       defaults.removeObject(forKey: "micActiveAt")
       startLink()
     } else {
-      let s = Slicer(dir: dir, fgS: a["foreground"] as? Int ?? 1, bgS: a["background"] as? Int ?? 20)
+      let cu = CaptureUploadStore.effective(defaults)
+      let s = Slicer(dir: dir, fgS: a["foreground"] as? Int ?? 1, bgS: a["background"] as? Int ?? 20,
+                     captureGainDb: cu.phoneGainDb, opusBitrateBps: cu.opusBitrateBps)
       s.setForeground(foregroundApp)
       do { try s.start() } catch { return "\(error)" }
       cancelMicRecoveryRetry()
@@ -977,7 +992,9 @@ enum Recorder {
       return
     }
     let fgRaw = defaults.integer(forKey: "foreground"), bgRaw = defaults.integer(forKey: "background")
-    let s = Slicer(dir: dir, fgS: fgRaw > 0 ? fgRaw : 1, bgS: bgRaw > 0 ? bgRaw : 20)
+    let cu = CaptureUploadStore.effective(defaults)
+    let s = Slicer(dir: dir, fgS: fgRaw > 0 ? fgRaw : 1, bgS: bgRaw > 0 ? bgRaw : 20,
+                   captureGainDb: cu.phoneGainDb, opusBitrateBps: cu.opusBitrateBps)
     s.setForeground(foregroundApp)
     do {
       try s.start()
@@ -1451,7 +1468,8 @@ enum Glance {
 
   private static func severity(of s: RecordingAttributes.ContentState) -> GlanceSeverity {
     GlanceModel.severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
-                         behindDeferred: s.behindDeferred, dfuStage: s.dfuStage)
+                         behindDeferred: s.behindDeferred, dfuStage: s.dfuStage,
+                         lowBatteryPct: s.lowBatteryPct, backlogBehindS: s.backlogBehindS)
   }
 
   /// What it shows for a status() (Recorder.status), or nil: nothing recording. `glance`: the conversation and the
@@ -1563,11 +1581,13 @@ enum Glance {
     let behind = GlanceModel.behindSeconds(owedS: owed, stuckS: stuck, leftKb: leftKb, etaS: eta)
     // held until recording stops, or parked for a retry: the phone cannot hurry it, so it never warns
     let deferred = sync?["held"] as? String != nil || sync?["phase"] as? String == "stuck"
+    let cu = CaptureUploadStore.effective(Recorder.defaults)
     let issue = GlanceModel.uploadIssue(noteCode: note?["code"] as? String,
                                         fails: (s["uploadFails"] as? NSNumber)?.intValue ?? 0,
                                         haltedAt: (s["uploadHaltedAt"] as? NSNumber)?.int64Value ?? 0,
                                         pending: pending, pendingAgeS: pendingAge, behindS: behind,
-                                        syncStalled: syncStalled, behindDeferred: deferred)
+                                        syncStalled: syncStalled, behindDeferred: deferred,
+                                        backlogBehindS: cu.recorderBacklogS, pendingBacklogAgeS: cu.pendingAgeS)
     func date(_ ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
     // Whole minutes in the content state: seconds would change every tick and make the app push far too often.
     let behindMin = behind >= 60 ? behind / 60 * 60 : 0
@@ -1581,7 +1601,9 @@ enum Glance {
       pausable: ble && connected && mode != .idle,
       markedAt: markedAt > 0 && now - markedAt < 60_000 ? date(markedAt) : nil, todayS: max(0, todayMin),
       behindDeferred: deferred && behindMin > 0,
-      ownerKey: activeOwner, sessionGen: sessionGeneration)
+      ownerKey: activeOwner, sessionGen: sessionGeneration,
+      lowBatteryPct: cu.lowBatteryPct, backlogBehindS: cu.recorderBacklogS,
+      pendingBacklogAgeS: cu.pendingAgeS, pauseS: cu.pauseS)
     st.talk = parsedTalk
     return st
   }

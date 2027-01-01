@@ -19,6 +19,9 @@ final class Slicer {
   var isRetrying: Bool { resumeRetry.active }
   private let dir: URL
   private var fgS: Int, bgS: Int  // set on q
+  let captureGainDb: Int
+  let opusBitrateBps: Int
+  var activeCapture: ActiveCaptureParams { ActiveCaptureParams(phoneGainDb: captureGainDb, opusBitrateBps: opusBitrateBps) }
   private var engine = AVAudioEngine()  // new after a media services reset
   private let out = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: OpusPieces.rate, channels: 1, interleaved: false)!
   private let q = DispatchQueue(label: "slicer")  // owns run, anchorMs, fileSlice
@@ -39,7 +42,10 @@ final class Slicer {
   private var aloud = false  // q: media_on sent, until its media_off
   private var mediaTimer: DispatchSourceTimer?  // q
 
-  init(dir: URL, fgS: Int, bgS: Int) { self.dir = dir; self.fgS = fgS; self.bgS = bgS }
+  init(dir: URL, fgS: Int, bgS: Int, captureGainDb: Int = Int(Capture.gainDb), opusBitrateBps: Int = 24000) {
+    self.dir = dir; self.fgS = fgS; self.bgS = bgS
+    self.captureGainDb = captureGainDb; self.opusBitrateBps = opusBitrateBps
+  }
 
   func sliceS() -> Int { foreground ? fgS : bgS }
 
@@ -240,9 +246,9 @@ final class Slicer {
     let run = try q.sync { () throws -> OpusPieces in
       finishRun()
       anchorMs = Recorder.now()
-      let r = try OpusPieces(open: { [unowned self] first in
+      let r = try OpusPieces(bitRate: opusBitrateBps, open: { [unowned self] first in
         fileSlice = sliceS()
-        return dir.appendingPathComponent(String(format: "%lld_g%g.part.ogg", anchorMs + first * 1000 / Int64(OpusPieces.rate), Capture.gainDb))
+        return dir.appendingPathComponent(String(format: "%lld_g%g.part.ogg", anchorMs + first * 1000 / Int64(OpusPieces.rate), Double(captureGainDb)))
       }, full: { [unowned self] n in  // the slice length is up, or the state changed to a shorter slice that is already over
         let sr = Int64(OpusPieces.rate), state = sliceS()
         return n >= Int64(fileSlice) * sr || (state < fileSlice && n >= Int64(state) * sr)
@@ -268,10 +274,11 @@ final class Slicer {
   /// 11-19 E5). Records only.
   private func logCapture() {
     let s = AVAudioSession.sharedInstance()
-    let f: [String: Any] = ["capture_gain_db": Capture.gainDb, "session_mode": s.mode.rawValue, "input_gain": s.inputGain,
+    let f: [String: Any] = ["capture_gain_db": Double(captureGainDb), "opus_bitrate_bps": opusBitrateBps,
+                            "session_mode": s.mode.rawValue, "input_gain": s.inputGain,
                             "input_gain_settable": s.isInputGainSettable]
-    DeviceLog.appChanged(device, "capture", String(format: "采集：App 增益 %+g dB · %@ · 系统输入增益 %.2f（%@）", Capture.gainDb,
-                                                   s.mode.rawValue, s.inputGain, s.isInputGainSettable ? "可调" : "不可调"), fields: f)
+    DeviceLog.appChanged(device, "capture", String(format: "采集：App 增益 %+g dB · %d kbps · %@ · 系统输入增益 %.2f（%@）", Double(captureGainDb),
+                                                   opusBitrateBps / 1000, s.mode.rawValue, s.inputGain, s.isInputGainSettable ? "可调" : "不可调"), fields: f)
   }
 
   private func convert(_ buf: AVAudioPCMBuffer, _ resampler: AVAudioConverter, _ run: OpusPieces) {
@@ -289,7 +296,7 @@ final class Slicer {
       let samples = UnsafeMutableBufferPointer(start: o.floatChannelData![0], count: Int(o.frameLength))
       self.inputLevel.observe(UnsafeBufferPointer(samples))
       self.micQuietMs = self.inputLevel.quietMs
-      Capture.louder(samples)
+      Capture.louder(samples, db: Double(self.captureGainDb))
       do { try run.write(o) } catch {
         self.error = (error as NSError).code == NSFileWriteOutOfSpaceError ? "storageFull" : error.localizedDescription
         self.run = nil // leave the partial file for recovery; do not append to a torn page

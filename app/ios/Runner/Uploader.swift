@@ -68,7 +68,8 @@ final class Uploader: Thread {
     }
     if note?["code"] as? String == "connectionRequired" { note = nil }
     owner.maintainCopies()
-    if UploadAnswer.waits(haltedAt: haltedAt, now: Recorder.now(), beanWifi: UploadPath.device != nil) { _ = wake.wait(timeout: .now() + 2); return }
+    let cfg = CaptureUploadStore.effective(owner.prefs)
+    if UploadAnswer.waits(haltedAt: haltedAt, now: Recorder.now(), beanWifi: UploadPath.device != nil, haltMs: cfg.refusedCooldownMs) { _ = wake.wait(timeout: .now() + 2); return }
     // a recorder's pieces from its hold (a bean's: its live transfer) on go first: what is said now, ahead of a
     // backlog read off its card or left by an outage (11-20: after a Wi-Fi fast transfer the live page waited 4 min)
     let all = Uploader.files(dir), ahead = { [owner] (f: URL) in
@@ -77,13 +78,14 @@ final class Uploader: Thread {
     let q = all.filter(ahead) + all.filter { !ahead($0) }
     ends(q)
     guard let f = q.first, let p = Store.piece(f) else { Thread.sleep(forTimeInterval: 1); return }
-    let b = alone > 0 ? [f] : Store.batch(q)
+    let b = alone > 0 ? [f] : Store.batch(q, maxBatch: cfg.batchMax, batchGapMs: Int64(cfg.batchGapMs))
     // the hold with every upload while there is one: the server lets go when an upload comes without it
     let hold = p.device.flatMap(owner.hold).map { "&hold=\($0)" } ?? ""
     do {
       var got: Data?
       let body = try b.reduce(Data()) { $0 + (try Data(contentsOf: $1)) }
       guard target == account else { return }  // signed out or switched during queue or file I/O
+      let reqStartedAt = Recorder.now()
       let code = try post(account, "/api/chunks?device=\(enc(p.device ?? device))&start=\(p.start)" + (p.n == nil ? "" : "&n=\(b.reduce(0) { $0 + (Store.piece($1)?.n ?? 0) })") + hold
                           + (p.gainDb.map { String(format: "&capture_gain_db=%g", $0) } ?? "")
                           + owner.glanceQuery,
@@ -92,6 +94,8 @@ final class Uploader: Thread {
       guard owner.matches(account) else { return }
       let answer = UploadAnswer.of(code, got)
       if answer == .ok, let got {
+        CaptureUploadStore.onUploadNonRetryableOutcome(owner.prefs)
+        captureUpload(got, requestStartedAtMs: reqStartedAt)
         DispatchQueue.main.async { [self] in
           guard Recorder.uploader === self, owner.matches(account) else { return }
           slices(got)
@@ -113,8 +117,11 @@ final class Uploader: Thread {
         try b.forEach(keep); sent += b.count
         alone = max(0, alone - 1)
         if #available(iOS 17.0, *) { Glance.requestTick() }
-      case .badAudio where b.count > 1: alone = b.count  // one bad piece must not take the others along
+      case .badAudio where b.count > 1:
+        CaptureUploadStore.onUploadNonRetryableOutcome(owner.prefs)
+        alone = b.count  // one bad piece must not take the others along
       case .badAudio:  // quarantine the bytes without blocking later pieces
+        CaptureUploadStore.onUploadNonRetryableOutcome(owner.prefs)
         let bytes = b.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
         DeviceLog.app(p.device ?? device, "upload_rejected", "服务端无法解码 \(b.count) 块（起于 \(Recorder.clock(p.start))，\(bytes / 1024) KB），留在手机上",
                       level: "error", fields: ["start": p.start, "pieces": b.count, "bytes": bytes], owner: owner.prefs)
@@ -129,6 +136,7 @@ final class Uploader: Thread {
         alone = max(0, alone - 1)
         if #available(iOS 17.0, *) { Glance.requestTick() }
       case .auth, .refused:  // not the server's "not audio": a proxy's, a token's; the pieces stay
+        CaptureUploadStore.onUploadNonRetryableOutcome(owner.prefs)
         haltedAt = Recorder.now()
         let n = Uploader.pending(dir)
         DeviceLog.app(p.device ?? device, "upload_refused", "上传被拒绝（HTTP \(code)），暂停上传，\(n) 块留在手机上；保存设置后马上再试，否则 30 分钟后再试",
@@ -139,15 +147,30 @@ final class Uploader: Thread {
       }
     } catch {
       guard owner.matches(account) else { return }
+      let why = DeviceLog.why(error, server: account.server)
+      CaptureUploadStore.onUploadRetryableFailure(owner.prefs, reason: why) { count, reason in
+        DeviceLog.app(p.device ?? self.device, "capture_upload_fallback",
+                      "下发参数连续上传失败 \(count) 次，已自动退回内置默认值（\(reason)）",
+                      level: "warn", fields: ["failures": count, "reason": reason], owner: self.owner.prefs)
+      }
       fails += 1
       if fails == 1 {
         failedAt = Recorder.now()
-        DeviceLog.app(p.device ?? device, "upload_fail", "上传失败：\(DeviceLog.why(error, server: account.server))", level: "error", owner: owner.prefs)
+        DeviceLog.app(p.device ?? device, "upload_fail", "上传失败：\(why)", level: "error", owner: owner.prefs)
       }
       note = ["code": "uploadFailed", "detail": error.localizedDescription]
       if #available(iOS 17.0, *) { Glance.requestTick() }
-      _ = wake.wait(timeout: .now() + 5 * Double(min(fails, 6)))
+      let retryCfg = CaptureUploadStore.effective(owner.prefs)
+      _ = wake.wait(timeout: .now() + retryCfg.retryDelayS(fails: fails))
     }
+  }
+
+  /// Independently parses `capture_upload` from the upload's HTTP 200 JSON (works in background/lock-screen
+  /// without Dart or `slice` succeeding). Missing/null/empty restores built-in defaults.
+  private func captureUpload(_ reply: Data, requestStartedAtMs: Int64) {
+    guard let root = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any] else { return }
+    let cu = root["capture_upload"] as? [String: Any]
+    CaptureUploadStore.applySnapshot(owner.prefs, raw: cu, requestStartedAtMs: requestStartedAtMs)
   }
 
   /// The piece lengths in the server's answer to an upload (`slice`, shorter while the live page is open; iOS cuts only
@@ -215,7 +238,8 @@ final class Uploader: Thread {
   func report(_ device: String, _ hw: [String: Any]) {
     guard let account = target else { return }
     Thread.detachNewThread { [self] in
-      let body = hw.merging(Recorder.phone()) { a, _ in a }.merging(queued(device)) { a, _ in a }
+      var body = hw.merging(Recorder.phone()) { a, _ in a }.merging(queued(device)) { a, _ in a }
+      body["capture_upload"] = CaptureUploadStore.statusReport(owner.prefs, activeCapture: Recorder.activeCaptureParams)
       guard owner.matches(account) else { return }
       _ = try? post(account, "/api/device-status?device=\(enc(device))", (try? JSONSerialization.data(withJSONObject: body)) ?? Data(), "application/json")
     }
@@ -267,7 +291,8 @@ final class Uploader: Thread {
   /// `reply` gets the body of a 2xx answer.
   private func post(_ account: UploadTarget, _ url: String, _ body: Data, _ type: String?, reply: (Data) -> Void = { _ in }) throws -> Int {
     guard let u = URL(string: account.server + url) else { throw URLError(.badURL) }
-    var r = URLRequest(url: u, timeoutInterval: 60)
+    let timeoutS = CaptureUploadStore.effective(owner.prefs).readTimeoutS
+    var r = URLRequest(url: u, timeoutInterval: TimeInterval(timeoutS))
     r.httpMethod = "POST"
     r.setValue("Bearer \(account.token)", forHTTPHeaderField: "Authorization")
     if let type { r.setValue(type, forHTTPHeaderField: "Content-Type") }
