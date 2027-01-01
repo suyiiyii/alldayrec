@@ -66,6 +66,17 @@ class Recorder {
   static Future<bool> rememberMove(String from, String to) async =>
       await _ch.invokeMethod<bool>('rememberMove', {'from': from, 'to': to}) == true;
   static Future<void> slices(Map<String, int> slices) => _ch.invokeMethod('slices', slices);  // a running recorder takes them at once
+  /// Persists server-delivered `capture_upload` parameters in native storage (null/empty restores defaults).
+  static Future<Map?> captureUpload(Map<String, dynamic>? config, {required int requestedAtMs}) async {
+    try {
+      return await _ch.invokeMapMethod<dynamic, dynamic>(
+        'captureUpload',
+        {'config': config, 'requestedAt': requestedAtMs},
+      );
+    } on MissingPluginException {
+      return null;
+    }
+  }
   static Future<void> stop() => _ch.invokeMethod('stop');
   /// Explicitly retries resuming an interrupted or post-kill iOS phone-microphone recording.
   static Future<bool> resume() async {

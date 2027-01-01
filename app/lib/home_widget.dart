@@ -444,11 +444,19 @@ class WidgetSnapshot {
       recordingState = WidgetRecordingState.disconnected;
     }
 
-    // Anomaly-only battery evaluation: hidden when battery > 20% and charging normally.
+    final cu = status['captureUpload'] is Map ? status['captureUpload'] as Map : null;
+    final cuEffective = cu?['effective'] is Map ? cu!['effective'] as Map : null;
+    final lowBattThreshold = (cuEffective?['low_battery_pct'] as num?)?.toInt() ?? lowBatteryThreshold;
+    final recorderBacklogThreshold = (cuEffective?['recorder_backlog_s'] as num?)?.toInt() ?? severeRecorderBacklogS;
+    final phoneBacklogAgeThreshold = (cuEffective?['widget_pending_age_s'] as num?)?.toInt() ??
+        (cuEffective?['pending_age_s'] as num?)?.toInt() ??
+        severePhoneBacklogAgeS;
+
+    // Anomaly-only battery evaluation: hidden when battery > threshold and charging normally.
     final rawBattery = connected ? (hw['battery'] as num?)?.toInt() : null;
     final rawMv = connected ? (hw['mv'] as num?)?.toInt() : null;
     final chargeAnom = connected && isChargeAnomaly(charge: hw['charge'], battery: rawBattery, mv: rawMv);
-    final lowBatt = rawBattery != null && rawBattery <= lowBatteryThreshold;
+    final lowBatt = rawBattery != null && rawBattery <= lowBattThreshold;
 
     // Anomaly-only backlog / upload evaluation (aligned with GlanceModel thresholds).
     final note = status['note'] is Map ? status['note'] as Map : null;
@@ -482,11 +490,11 @@ class WidgetSnapshot {
     } else if (uploadFails >= uploadFailThreshold) {
       backlogSevere = true;
       backlogCode = 'uploadFailing';
-    } else if (!deferred && behindS >= severeRecorderBacklogS) {
+    } else if (!deferred && behindS >= recorderBacklogThreshold) {
       backlogSevere = true;
       backlogCode = 'recorderBacklog';
       backlogMinutes = (behindS + 30) ~/ 60;
-    } else if (pending > 0 && pendingAgeS >= severePhoneBacklogAgeS) {
+    } else if (pending > 0 && pendingAgeS >= phoneBacklogAgeThreshold) {
       backlogSevere = true;
       backlogCode = 'phoneBacklog';
       backlogMinutes = (pendingAgeS + 30) ~/ 60;
