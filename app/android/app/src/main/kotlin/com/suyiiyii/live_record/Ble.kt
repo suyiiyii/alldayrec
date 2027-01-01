@@ -54,6 +54,18 @@ object Ble {
     val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     const val TIME_EVERY_MS = 10 * 60_000L  // the phone's clock into the stream again: the board's drifts
 
+    /** Determines OTA transport from discovered GATT services (docs/PROTOCOLS.md §10.5). */
+    fun detectOtaTransport(hasSmpServiceAndChar: Boolean, hasLegacyDfuService: Boolean): String =
+        if (hasSmpServiceAndChar) SmpDfu.TRANSPORT_MCUMGR
+        else if (hasLegacyDfuService) SmpDfu.TRANSPORT_LEGACY
+        else SmpDfu.TRANSPORT_LEGACY
+
+    fun detectOtaTransport(g: BluetoothGatt): String {
+        val hasSmp = g.getService(SmpDfu.SMP_SERVICE_UUID)?.getCharacteristic(SmpDfu.SMP_CHAR_UUID) != null
+        val hasLegacy = g.getService(SmpDfu.LEGACY_DFU_SERVICE_UUID) != null
+        return detectOtaTransport(hasSmp, hasLegacy)
+    }
+
     /** Runtime permissions the BLE recorder needs: scanning and connecting (location before Android 12). */
     val permissions = if (Build.VERSION.SDK_INT >= 31) listOf(android.Manifest.permission.BLUETOOTH_SCAN, android.Manifest.permission.BLUETOOTH_CONNECT)
                       else listOf(android.Manifest.permission.ACCESS_FINE_LOCATION)
@@ -1036,7 +1048,13 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             val revision = if (g.getService(Ble.DIS)?.getCharacteristic(software) == null) null
                 else try { String(read(g, Ble.DIS, software)) } catch (e: Exception) { null }
             val boot = Dfu.bootVersion(revision) ?: Dfu.bootVersion(h["fw"] as? String)
-            prefs.edit().putString("bleBoot", boot).putString("bleBootAddress", g.device.address).apply()
+            val otaTransport = Ble.detectOtaTransport(g)
+            prefs.edit()
+                .putString("bleBoot", boot)
+                .putString("bleBootAddress", g.device.address)
+                .putString("bleOtaTransport", otaTransport)
+                .putString("bleOtaTransportAddress", g.device.address)
+                .apply()
         }
         h.putAll(Ble.rawStatus(raw, advertisement))
         hw = h

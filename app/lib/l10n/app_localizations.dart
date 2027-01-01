@@ -2948,6 +2948,12 @@ abstract class AppLocalizations {
   /// **'固件下载不完整，再试一次'**
   String get errSha256;
 
+  /// No description provided for @errTransportMismatch.
+  ///
+  /// In zh, this message translates to:
+  /// **'固件通道与录音设备不匹配，无法刷入，请刷新固件列表后重试'**
+  String get errTransportMismatch;
+
   /// No description provided for @errZip.
   ///
   /// In zh, this message translates to:

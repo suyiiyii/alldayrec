@@ -394,4 +394,220 @@ void main() {
       expect(args['charge'], 'usb_idle');
     });
   });
+
+  group('Dual-transport OTA routing and download_path validation', () {
+    const ch = MethodChannel('live_record/recorder');
+
+    tearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(ch, null);
+    });
+
+    test('deviceOtaTransport defaults to legacy_dfu and recognizes mcumgr_smp', () {
+      expect(deviceOtaTransport(null), otaTransportLegacy);
+      expect(deviceOtaTransport({}), otaTransportLegacy);
+      expect(deviceOtaTransport({'otaTransport': 'legacy_dfu'}), otaTransportLegacy);
+      expect(deviceOtaTransport({'otaTransport': 'unknown_v99'}), otaTransportLegacy);
+      expect(deviceOtaTransport({'otaTransport': 'mcumgr_smp'}), otaTransportMcumgr);
+    });
+
+    test('filterFirmwareForTransport filters mixed responses from older servers', () {
+      final mixed = <Map>[
+        {'model': 'LR-R2C', 'version': '20270101.100000-1111111'}, // legacy without transport field
+        {'model': 'LR-R2C', 'version': '20270101.110000-2222222', 'transport': 'legacy_dfu'},
+        {'model': 'LR-R2C', 'version': '20270101.120000-3333333', 'transport': 'mcumgr_smp'},
+        {'model': 'LR-R2C', 'version': '20270101.130000-4444444', 'transport': 'other_future'},
+      ];
+      expect(
+        filterFirmwareForTransport(mixed, otaTransportLegacy).map((v) => v['version']),
+        ['20270101.100000-1111111', '20270101.110000-2222222'],
+      );
+      expect(
+        filterFirmwareForTransport(mixed, otaTransportMcumgr).map((v) => v['version']),
+        ['20270101.120000-3333333'],
+      );
+    });
+
+    test('resolveFirmwareDownloadPath validates relative paths and blocks traversal', () {
+      expect(
+        resolveFirmwareDownloadPath({
+          'model': 'LR-R2C',
+          'version': '20270101.120000-abcdef0',
+          'transport': 'mcumgr_smp',
+          'download_path': '/api/firmware/LR-R2C/mcumgr_smp/20270101.120000-abcdef0.bin',
+        }),
+        '/api/firmware/LR-R2C/mcumgr_smp/20270101.120000-abcdef0.bin',
+      );
+      // Fallback when older server omits download_path on legacy_dfu
+      expect(
+        resolveFirmwareDownloadPath({'model': 'LR-R2C', 'version': '20270101.120000-abcdef0'}),
+        '/api/firmware/LR-R2C/20270101.120000-abcdef0.zip',
+      );
+      // Missing download_path on mcumgr_smp is rejected instead of falling back to legacy .zip
+      expect(
+        resolveFirmwareDownloadPath({
+          'model': 'LR-R2C',
+          'version': '20270101.120000-abcdef0',
+          'transport': 'mcumgr_smp',
+        }),
+        isNull,
+      );
+      // Traversal / absolute URL / outside prefix rejected
+      for (final bad in [
+        '/api/firmware/../../etc/passwd',
+        '/api/firmware/LR-R2C/%2e%2e/secret.bin',
+        '/api/firmware/LR-R2C/..\\evil.bin',
+        'https://evil.example/api/firmware/LR-R2C/x.bin',
+        '/other/firmware/LR-R2C/x.bin',
+        '/api/firmware/',
+        '/api/firmware/LR-R2C/x.bin?token=1',
+      ]) {
+        expect(
+          resolveFirmwareDownloadPath({'model': 'LR-R2C', 'version': '1', 'download_path': bad}),
+          isNull,
+          reason: 'Should reject invalid download_path: $bad',
+        );
+      }
+    });
+
+    testWidgets('transportMismatch error formats clearly in zh and en', (tester) async {
+      final zh = await ctxFor(tester, const Locale('zh'));
+      expect(
+        platformText(zh, PlatformException(code: 'transportMismatch')),
+        contains('固件通道与录音设备不匹配'),
+      );
+      final en = await ctxFor(tester, const Locale('en'));
+      expect(
+        platformText(en, PlatformException(code: 'transportMismatch')),
+        contains('update transport'),
+      );
+    });
+
+    testWidgets('FirmwarePage queries transport=mcumgr_smp, filters legacy entries, uses download_path and forwards metadata',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({'server': 'https://example.invalid', 'token': 'tok'});
+      var running = true;
+      Map<Object?, Object?>? dfuArgs;
+      final requestedUrls = <Uri>[];
+      final mcubootHash = '0c9e7963cb962e0ad0389283fb1f9d98e1365c84f80759de5f5d8ebf4518d654';
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(ch, (call) async {
+        switch (call.method) {
+          case 'deviceName':
+            return 'test-phone';
+          case 'recorder':
+            return {'fw': '20270101.000000-1111111', 'otaTransport': 'mcumgr_smp', 'bootloader': null};
+          case 'status':
+            return {
+              'running': running,
+              'dfuBusy': false,
+              'hw': running ? {'fw': '20270101.000000-1111111', 'battery': 85, 'mv': 4050, 'charge': 'battery'} : <String, Object?>{},
+            };
+          case 'stop':
+            running = false;
+            return null;
+          case 'dfu':
+            dfuArgs = call.arguments as Map<Object?, Object?>;
+            return null;
+          default:
+            return null;
+        }
+      });
+
+      final client = MockClient((req) async {
+        requestedUrls.add(req.url);
+        if (req.url.path == '/api/firmware') {
+          // Simulate an older server returning both legacy and SMP entries even with ?transport=mcumgr_smp
+          return http.Response(
+            jsonEncode([
+              {
+                'model': 'LR-R2C',
+                'version': '20270101.200000-9999999',
+                'sha256': 'ff' * 32,
+                'uploaded': '2027-01-01T20:00:00Z',
+                'notes': 'legacy only',
+                'transport': 'legacy_dfu',
+              },
+              {
+                'model': 'LR-R2C',
+                'version': '20270101.120000-abcdef0',
+                'sha256': 'aa' * 32,
+                'uploaded': '2027-01-01T12:00:00Z',
+                'notes': 'mcuboot ab',
+                'transport': 'mcumgr_smp',
+                'format': 'mcuboot_bin',
+                'download_path': '/api/firmware/LR-R2C/mcumgr_smp/20270101.120000-abcdef0.bin',
+                'mcuboot_hash': mcubootHash,
+              },
+            ]),
+            200,
+          );
+        }
+        if (req.url.path == '/api/upgrades') return http.Response('[]', 200);
+        if (req.url.path == '/api/firmware/LR-R2C/mcumgr_smp/20270101.120000-abcdef0.bin') {
+          return http.Response.bytes(Uint8List.fromList([0x3d, 0xb8, 0xf3, 0x96]), 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      await http.runWithClient(() async {
+        await tester.pumpWidget(const MaterialApp(
+          locale: Locale('zh'),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: FirmwarePage(name: 'LR-R2C-TEST', model: 'LR-R2C'),
+        ));
+        await tester.pumpAndSettle();
+        // Legacy version filtered out; SMP version shown
+        expect(find.text('20270101.200000-9999999'), findsNothing);
+        expect(find.text('20270101.120000-abcdef0'), findsWidgets);
+        await tester.tap(find.text('升级到最新版本'));
+        await tester.pumpAndSettle();
+        // Adafruit unknownBoot warning must be skipped for mcumgr_smp
+        expect(find.textContaining('无法读取引导程序版本'), findsNothing);
+        await tester.tap(find.text('开始升级'));
+        await tester.pumpAndSettle();
+      }, () => client);
+
+      expect(
+        requestedUrls.any((u) => u.path == '/api/firmware' && u.queryParameters['transport'] == 'mcumgr_smp'),
+        isTrue,
+      );
+      expect(
+        requestedUrls.any((u) => u.path == '/api/firmware/LR-R2C/mcumgr_smp/20270101.120000-abcdef0.bin'),
+        isTrue,
+      );
+      expect(dfuArgs, isNotNull);
+      expect(dfuArgs!['transport'], 'mcumgr_smp');
+      expect(dfuArgs!['format'], 'mcuboot_bin');
+      expect(dfuArgs!['mcubootHash'], mcubootHash);
+      expect(dfuArgs!['unknownBootConfirmed'], isFalse);
+    });
+
+    test('installFirmware rejects cross-channel package before downloading', () async {
+      var httpCalled = false;
+      final client = MockClient((req) async {
+        httpCalled = true;
+        return http.Response('unexpected', 500);
+      });
+      await http.runWithClient(() async {
+        await expectLater(
+          () => installFirmware(
+            {
+              'model': 'LR-R2C',
+              'version': '20270101.120000-abcdef0',
+              'sha256': 'aa' * 32,
+              'transport': 'mcumgr_smp',
+              'download_path': '/api/firmware/LR-R2C/mcumgr_smp/20270101.120000-abcdef0.bin',
+            },
+            80,
+            4000,
+            'battery',
+            deviceTransport: otaTransportLegacy,
+          ),
+          throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'transportMismatch')),
+        );
+      }, () => client);
+      expect(httpCalled, isFalse);
+    });
+  });
 }

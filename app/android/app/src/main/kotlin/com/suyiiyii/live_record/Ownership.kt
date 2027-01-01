@@ -144,7 +144,11 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
                     }
                     if (a.action != "claim") {
                         if (select || bean && media == null && a.active()) {
-                            if (p.getString("bleName", null) != name) p.edit().remove("bleBoot").remove("bleModel").remove("bleFw").apply()
+                            if (p.getString("bleName", null) != name) {
+                                p.edit().remove("bleBoot").remove("bleBootAddress")
+                                    .remove("bleOtaTransport").remove("bleOtaTransportAddress")
+                                    .remove("bleModel").remove("bleFw").apply()
+                            }
                             a.select()
                         }
                         if (find == null && media == null && a.active())
@@ -161,7 +165,9 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
             p.edit().apply {
                 remove("bindPending").remove("bindForce")
                 if (pending) {
-                    remove("bleName").remove("bleAddress").remove("bleModel").remove("bleFw")
+                    remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleBootAddress")
+                        .remove("bleOtaTransport").remove("bleOtaTransportAddress")
+                        .remove("bleModel").remove("bleFw")
                     if (p.getString("source", null) == "ble") remove("source").putBoolean("active", false)
                 }
             }.apply()

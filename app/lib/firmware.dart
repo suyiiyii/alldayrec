@@ -21,6 +21,56 @@ const _ch = MethodChannel('live_record/recorder');
 const dfuMinBatteryPct = 20;
 const dfuMinBatteryMv = 3650;
 
+const otaTransportLegacy = 'legacy_dfu';
+const otaTransportMcumgr = 'mcumgr_smp';
+
+/// Normalizes native `recorder['otaTransport']` (defaults to legacy DFU when absent/unrecognized).
+String deviceOtaTransport(Map? recorder) =>
+    recorder?['otaTransport'] == otaTransportMcumgr ? otaTransportMcumgr : otaTransportLegacy;
+
+/// Client-side transport filter for older servers that ignore the `transport` query parameter.
+List<Map> filterFirmwareForTransport(Iterable<Map> items, String otaTransport) =>
+    items.where((v) => (v['transport'] ?? otaTransportLegacy) == otaTransport).toList();
+
+/// Validates a server-provided relative `download_path` (must start with `/api/firmware/` and contain no traversal).
+bool isValidFirmwareDownloadPath(String path) {
+  if (!path.startsWith('/api/firmware/') || path.length <= '/api/firmware/'.length) return false;
+  if (path.contains('..') || path.contains('\\') || path.contains('//') || path.contains('?') || path.contains('#')) {
+    return false;
+  }
+  final uri = Uri.tryParse(path);
+  if (uri == null || uri.hasScheme || uri.hasAuthority || uri.hasQuery || uri.hasFragment) return false;
+  final rawSegments = path.split('/').skip(1);
+  for (final raw in rawSegments) {
+    if (raw.isEmpty || raw == '.' || raw == '..') return false;
+    final String decoded;
+    try {
+      decoded = Uri.decodeComponent(raw);
+    } catch (_) {
+      return false;
+    }
+    if (decoded.isEmpty || decoded == '.' || decoded == '..' || decoded.contains('/') || decoded.contains('\\') || decoded.contains('..')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Resolves the relative server download path for firmware metadata [m].
+/// Uses a validated `download_path` when present; when absent, falls back to `/api/firmware/$model/$version.zip`
+/// only for legacy DFU packages.
+String? resolveFirmwareDownloadPath(Map m) {
+  final rawPath = m['download_path'];
+  if (rawPath != null) {
+    return rawPath is String && isValidFirmwareDownloadPath(rawPath) ? rawPath : null;
+  }
+  final transport = (m['transport'] as String?) ?? otaTransportLegacy;
+  if (transport != otaTransportLegacy) return null;
+  final model = m['model'], version = m['version'];
+  if (model is! String || model.isEmpty || version is! String || version.isEmpty) return null;
+  return '/api/firmware/${Uri.encodeComponent(model)}/${Uri.encodeComponent(version)}.zip';
+}
+
 /// User choice from the pre-OTA confirmation dialog.
 enum DfuConfirmAction { cancel, start, forceLowBattery }
 
@@ -176,10 +226,13 @@ class _FirmwarePageState extends State<FirmwarePage> {
   List<Map>? versions, upgrades;  // the server's, newest first
   String? versionsError, upgradesError, note;  // note: what the last download said
   bool busy = false;
+  String? _fetchedTransport;
   Timer? timer;
 
   Map get hw => (st['hw'] as Map?) ?? {};
   String? get fw => (hw['fw'] ?? r['fw']) as String?;
+  String get otaTransport => deviceOtaTransport(r);
+  bool get isMcumgr => otaTransport == otaTransportMcumgr;
   bool get linked => st['running'] == true && hw.isNotEmpty;
   bool get dfuBusy => st['dfuBusy'] == true;
   Map? get latest => versions?.firstOrNull;
@@ -189,9 +242,14 @@ class _FirmwarePageState extends State<FirmwarePage> {
   @override
   void initState() {
     super.initState();
-    _poll();
-    _fetch();
+    _init();
     timer = Timer.periodic(const Duration(seconds: 2), (_) => _poll());
+  }
+
+  Future<void> _init() async {
+    await _poll();
+    if (!mounted) return;
+    await _fetch();
   }
 
   @override
@@ -203,8 +261,12 @@ class _FirmwarePageState extends State<FirmwarePage> {
   Future<void> _poll() async {
     final a = await Recorder.recorder(), b = await Recorder.status(), was = dfuBusy;
     if (!mounted) return;
+    final prevTransport = _fetchedTransport;
+    final nextTransport = deviceOtaTransport(a);
     setState(() { r = a; st = b; });
-    if (was && !dfuBusy) _fetch();  // an update ended: its record
+    if (was && !dfuBusy || (prevTransport != null && prevTransport != nextTransport)) {
+      _fetch();  // an update ended or the recorder's OTA transport changed
+    }
   }
 
   Future<void> _fetch() async {
@@ -217,14 +279,16 @@ class _FirmwarePageState extends State<FirmwarePage> {
         return (null, '$e');
       }
     }
+    final transport = otaTransport;
+    _fetchedTransport = transport;
     final since = DateTime.now().subtract(const Duration(days: 90)).toIso8601String().substring(0, 10);
     final (v, u) = await (
-      list('/api/firmware?model=${Uri.encodeQueryComponent(widget.model)}'),
+      list('/api/firmware?model=${Uri.encodeQueryComponent(widget.model)}&transport=${Uri.encodeQueryComponent(transport)}'),
       list('/api/upgrades?device=${Uri.encodeQueryComponent(widget.name)}&since=$since'),
     ).wait;
     if (!mounted) return;
     setState(() {
-      versions = v.$1;
+      versions = v.$1 == null ? null : filterFirmwareForTransport(v.$1!, transport);
       versionsError = v.$2;
       upgrades = u.$1?.reversed.toList();
       upgradesError = u.$2;
@@ -237,15 +301,16 @@ class _FirmwarePageState extends State<FirmwarePage> {
     final mv = linked ? (hw['mv'] as num?)?.toInt() : null;
     final charge = linked ? hw['charge'] as String? : null;
     final l = AppLocalizations.of(context);
-    final unknownBoot = Platform.isAndroid && r['bootloader'] == null;
-    if (Platform.isAndroid && r['bootloader'] == '0.6.0') return;
+    final unknownBoot = Platform.isAndroid && !isMcumgr && r['bootloader'] == null;
+    if (Platform.isAndroid && !isMcumgr && r['bootloader'] == '0.6.0') return;
     final action = await showDfuConfirmDialog(context, model: widget.model, currentFw: fw,
         firmware: m, battery: battery, mv: mv, charge: charge, unknownBoot: unknownBoot);
     if (action == DfuConfirmAction.cancel) return;
     final allowLowBattery = action == DfuConfirmAction.forceLowBattery;
     setState(() { busy = true; note = l.downloadingFirmware; });
     try {
-      await installFirmware(m, battery, mv, charge, allowLowBattery: allowLowBattery, unknownBoot: unknownBoot);
+      await installFirmware(m, battery, mv, charge,
+          allowLowBattery: allowLowBattery, unknownBoot: unknownBoot, deviceTransport: otaTransport);
       note = null;
     } on PlatformException catch (e) {
       if (mounted) note = platformText(context, e);
@@ -278,7 +343,7 @@ class _FirmwarePageState extends State<FirmwarePage> {
     // LR-P1's bootloader (nice!nano 0.6.0) erases the firmware when the transfer starts, and a reset midway leaves it
     // in USB-only update mode: a failed Bluetooth update always ends on USB (10-05), so it is updated over USB only
     // (LR-P2, the same board kept for tests with bootloader 0.10.0, keeps the button: its updates are the test)
-    final blockedBoot = Platform.isAndroid && r['bootloader'] == '0.6.0';
+    final blockedBoot = Platform.isAndroid && !isMcumgr && r['bootloader'] == '0.6.0';
     final usbOnly = blockedBoot || widget.model == 'LR-P1';
     final (String chip, Color chipColor, IconData chipIcon) = versions == null && versionsError == null
         ? (l.checking, cs.outline, Icons.hourglass_empty_rounded)
@@ -394,11 +459,15 @@ class _FirmwarePageState extends State<FirmwarePage> {
   }
 }
 
-Future<Map> boardFirmware(String model, String version, Settings account) async {
-  final res = await _get('/api/firmware?model=${Uri.encodeQueryComponent(model)}', account);
+Future<Map> boardFirmware(String model, String version, Settings account, {String? transport}) async {
+  final t = transport == null ? null : (transport == otaTransportMcumgr ? otaTransportMcumgr : otaTransportLegacy);
+  final query = '/api/firmware?model=${Uri.encodeQueryComponent(model)}'
+      '${t == null ? '' : '&transport=${Uri.encodeQueryComponent(t)}'}';
+  final res = await _get(query, account);
   if (res.statusCode != 200) throw PlatformException(code: 'io_error');
-  final files = jsonDecode(utf8.decode(res.bodyBytes)) as List;
-  final match = files.whereType<Map>().where((v) => v['model'] == model && v['version'] == version).firstOrNull;
+  final rawFiles = (jsonDecode(utf8.decode(res.bodyBytes)) as List).whereType<Map>();
+  final files = t == null ? rawFiles : filterFirmwareForTransport(rawFiles, t);
+  final match = files.where((v) => v['model'] == model && v['version'] == version).firstOrNull;
   if (match == null || match['sha256'] is! String || !RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(match['sha256'])) {
     throw PlatformException(code: 'invalid_params');
   }
@@ -406,9 +475,18 @@ Future<Map> boardFirmware(String model, String version, Settings account) async 
 }
 
 Future<void> installFirmware(Map m, int? battery, int? mv, String? charge,
-    {bool allowLowBattery = false, bool unknownBoot = false, Settings? account, Future<bool> Function()? current}) async {
-  final model = Uri.encodeComponent(m['model']), version = Uri.encodeComponent(m['version']);
-  final res = await _get('/api/firmware/$model/$version.zip', account);
+    {bool allowLowBattery = false, bool unknownBoot = false, String? deviceTransport,
+    Settings? account, Future<bool> Function()? current}) async {
+  final pkgTransport = (m['transport'] as String?) ?? otaTransportLegacy;
+  if (deviceTransport != null && pkgTransport != deviceTransport) {
+    throw PlatformException(
+      code: 'transportMismatch',
+      details: {'code': 'transportMismatch', 'want': pkgTransport, 'device': deviceTransport},
+    );
+  }
+  final downloadPath = resolveFirmwareDownloadPath(m);
+  if (downloadPath == null) throw PlatformException(code: 'invalid_params');
+  final res = await _get(downloadPath, account);
   if (res.statusCode != 200) throw PlatformException(code: 'io_error');
   if (current != null) {
     final hw = (await Recorder.status())['hw'] as Map?;
@@ -416,7 +494,7 @@ Future<void> installFirmware(Map m, int? battery, int? mv, String? charge,
     checkBridgeDfu(hw, expectedModel: m['model']);
     battery = hw?['battery']; mv = hw?['mv']; charge = hw?['charge'];
   }
-  // Both platform implementations independently check SHA-256, model and battery.
+  // Both platform implementations independently check SHA-256, model, transport and battery.
   await _ch.invokeMethod('prepareDfu');
   await Recorder.withoutLink(() async {
     if (current != null && !await current()) throw PlatformException(code: 'cancelled');
@@ -424,6 +502,9 @@ Future<void> installFirmware(Map m, int? battery, int? mv, String? charge,
       'model': m['model'], 'zip': res.bodyBytes, 'sha256': m['sha256'], 'version': m['version'],
       'battery': battery, 'mv': mv, 'charge': charge, 'allowLowBattery': allowLowBattery,
       'unknownBootConfirmed': unknownBoot,
+      'transport': pkgTransport,
+      'format': m['format'],
+      'mcubootHash': m['mcuboot_hash'],
     });
   });
 }
