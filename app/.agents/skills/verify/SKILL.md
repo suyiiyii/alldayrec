@@ -30,6 +30,9 @@ swiftc -o "${TMPDIR:-/tmp}/storecheck" ios/Runner/Store.swift ios/Runner/DeviceL
 # macOS only
 swiftc -o "${TMPDIR:-/tmp}/uploadcheck" ios/Runner/UploadQueue.swift ios/Runner/Store.swift "$PWD/ios/UploadCheck/main.swift" && "${TMPDIR:-/tmp}/uploadcheck"
 swiftc -o "${TMPDIR:-/tmp}/beancheck" ios/Runner/Bean.swift ios/Runner/BeanSync.swift ios/Runner/Store.swift "$PWD/ios/BeanCheck/main.swift" && "${TMPDIR:-/tmp}/beancheck"
+# RecorderAuth.swift, TenantCertAuth.swift, Ownership.swift
+swiftc -o "${TMPDIR:-/tmp}/certcheck" ios/Runner/RecorderAuth.swift ios/Runner/TenantCertAuth.swift ios/CertCheck/FakeBoard.swift "$PWD/ios/CertCheck/main.swift" && "${TMPDIR:-/tmp}/certcheck"
+python3 ios/OwnershipClientCheck/check.py
 ```
 
 Android JVM regressions (Linux or macOS with Android SDK and Flutter; set `ANDROID_HOME` and `FLUTTER_ROOT` first; the ignored `local.properties`, `gradlew`, and `gradle-wrapper.jar` are recreated here as in `.github/workflows/app.yml`):

@@ -3,6 +3,7 @@
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 import subprocess
 import tempfile
 import threading
@@ -10,6 +11,14 @@ import threading
 
 events = []
 requests = {}
+versions = []
+EXPECTED = [
+    ("connect", "ok"), ("connect", "close"), ("connect", "ok"), ("connect", "close"),
+    ("connect", "cancelled"),
+    ("connect", "ok"), ("renew", "cancelled"), ("connect", "close"),
+    ("connect", "ok"), ("board_clear", "uncertain"), ("connect", "close"),
+    ("release", "ok"),
+]
 
 
 class Peer(BaseHTTPRequestHandler):
@@ -28,7 +37,7 @@ class Peer(BaseHTTPRequestHandler):
         assert self.path == "/api/client-config"
         self.reply(dict(recorder_ownership=dict(
             instance_id="i", tenant_uid="t", subject_id="s", credential_id=None,
-            permissions=["use", "manage"], protocol_versions=[], ownership_version=1)))
+            permissions=["use", "manage"], protocol_versions=versions, ownership_version=1)))
 
     def do_POST(self):
         q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -59,26 +68,34 @@ class Peer(BaseHTTPRequestHandler):
         self.reply(r)
 
 
+class Local(HTTPServer):
+    server_bind = TCPServer.server_bind  # HTTPServer's looks its own name up first: up to 35 s on some networks
+
+
 # StoreCheck exercises the discovery decision. Check the actual CoreBluetooth dispatch site too.
 ble = Path("ios/Runner/Ble.swift").read_text()
 restore = ble.split("case .reconnectOriginal(let id):")[1].split("case .candidate")[0]
 assert "authorize(p)" in restore and "connect(p," not in restore
-with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Peer) as server:
+# Nothing of a recorder is read, paired with or subscribed to before its AUTH exchange and the commit.
+session = ble.split("private func session(")[1].split("private func sync(")[0]
+gate = session.index("try access.discover("), session.index("if access.managed {"), session.index("prove(p, access)")
+business = [session.index(s) for s in ("read(p, Ble.store, Ble.time", "try access.select()", "subscribe(p, Ble.ctrl)",
+                                       "subscribe(p, Ble.data)", "subscribe(p, Ble.live)", "sync(p)", "status(p, name")]
+assert list(gate) == sorted(gate) and gate[-1] < min(business)
+assert session.index("} else {\n        // the first encrypted read") < min(business)
+with tempfile.TemporaryDirectory() as tmp, Local(("127.0.0.1", 0), Peer) as server:
     exe = Path(tmp) / "client"
-    subprocess.run(["swiftc", "-o", exe, "ios/Runner/RecorderAuth.swift", "ios/Runner/Ownership.swift",
-                    "ios/OwnershipClientCheck/main.swift"], check=True)
+    subprocess.run(["swiftc", "-o", exe, "ios/Runner/RecorderAuth.swift", "ios/Runner/TenantCertAuth.swift",
+                    "ios/Runner/Ownership.swift", "ios/CertCheck/FakeBoard.swift", "ios/OwnershipClientCheck/main.swift"], check=True)
     worker = threading.Thread(target=server.serve_forever)
     worker.start()
     try:
-        subprocess.run([exe, f"http://127.0.0.1:{server.server_port}"], check=True, timeout=30)
+        for versions in [], [2], [1, 2]:  # old recorders and the D3200 go on alike whatever the server can sign for new ones
+            events.clear()
+            requests.clear()
+            subprocess.run([exe, f"http://127.0.0.1:{server.server_address[1]}"], check=True, timeout=30)
+            assert events == EXPECTED, (versions, events)
     finally:
         server.shutdown()
         worker.join()
-assert events == [
-    ("connect", "ok"), ("connect", "close"), ("connect", "ok"), ("connect", "close"),
-    ("connect", "cancelled"),
-    ("connect", "ok"), ("renew", "cancelled"), ("connect", "close"),
-    ("connect", "ok"), ("board_clear", "uncertain"), ("connect", "close"),
-    ("release", "ok"),
-], events
 print("ownership client check passed")

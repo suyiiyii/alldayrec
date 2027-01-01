@@ -49,6 +49,28 @@ enum Recorder {
     slicer?.activeCapture
   }
 
+  /// Before a recorder of another account is taken over: everything on it goes. Blocks the link's thread for the
+  /// answer; no answer in time, or nobody at the screen, is a no.
+  static func confirmErase(_ name: String, _ seconds: Double) -> Bool {
+    let answer = DispatchSemaphore(value: 0)
+    var yes = false, alert: UIAlertController?
+    DispatchQueue.main.async {
+      let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene
+      guard var top = scene?.keyWindow?.rootViewController else { answer.signal(); return }
+      while let p = top.presentedViewController { top = p }
+      let a = UIAlertController(title: NSLocalizedString("Erase this recorder?", comment: ""),
+                                message: String(format: NSLocalizedString("%@ was used with another account. Continuing permanently erases the recordings still on it.", comment: ""), name),
+                                preferredStyle: .alert)
+      a.addAction(UIAlertAction(title: NSLocalizedString("Cancel", comment: ""), style: .cancel) { _ in answer.signal() })
+      a.addAction(UIAlertAction(title: NSLocalizedString("Erase and use", comment: ""), style: .destructive) { _ in yes = true; answer.signal() })
+      alert = a
+      top.present(a, animated: true)
+    }
+    if answer.wait(timeout: .now() + max(0, seconds)) == .success { return yes }
+    DispatchQueue.main.async { alert?.dismiss(animated: true) }
+    return false
+  }
+
   /// Main thread only. An already running producer never learns another owner's paths.
   private static func selectAccount(_ a: [String: Any], resumeQueue: Bool) {
     defer { Ownership.updateLogin(queue, a["ownershipBearer"] as? String) }

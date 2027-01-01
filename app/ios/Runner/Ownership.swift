@@ -2,31 +2,6 @@ import Foundation
 import Security
 
 private typealias Object = [String: Any]
-private extension Data {
-  var encoded: String {
-    base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
-      .replacingOccurrences(of: "=", with: "")
-  }
-}
-private extension Dictionary where Key == String, Value == Any {
-  func id(_ key: String) throws -> String {
-    guard let s = self[key] as? String, (1...64).contains(s.utf8.count),
-          s.range(of: "[^A-Za-z0-9_-]", options: .regularExpression) == nil else { throw OwnershipError.denied }
-    return s
-  }
-  func number(_ k: String) throws -> Int {
-    guard let n = self[k] as? NSNumber, ["q", "i", "s"].contains(String(cString: n.objCType)),
-          let value = self[k] as? Int else { throw OwnershipError.denied }
-    return value
-  }
-  func binary(_ k: String, _ size: Int) throws -> Data {
-    guard let s = self[k] as? String,
-          let b = Data(base64Encoded: s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-                        + String(repeating: "=", count: (3 - size % 3) % 3)), b.count == size, b.encoded == s
-    else { throw OwnershipError.denied }
-    return b
-  }
-}
 private func randomId() throws -> String {
   var b = [UInt8](repeating: 0, count: 16)
   try requireOwnership(SecRandomCopyBytes(kSecRandomDefault, 16, &b) == errSecSuccess)
@@ -58,6 +33,7 @@ final class Ownership {
   }
   @Shared private static var login: Login? = nil
   static func updateLogin(_ queue: UploadQueue, _ value: String?) {
+    defer { prepare(queue) }
     guard let value, !value.isEmpty else { login = nil; return }
     if login?.queue !== queue || login?.bearer != value { login = Login(queue, value) }
   }
@@ -72,8 +48,8 @@ final class Ownership {
       && p.string(forKey: "bleName") == s.name && p.string(forKey: "bleId") == s.address
   }
   static func clearSelection() { selection = nil }
-  private let session: Login?, bearer: String
-  private static let http: URLSession = {
+  private let session: Login?, bearer: String?  // nil: a managed account not yet signed in again (offline): certificates only
+  private static let web: URLSession = {
     let c = URLSessionConfiguration.ephemeral
     c.httpCookieStorage = nil
     c.httpShouldSetCookies = false
@@ -82,6 +58,68 @@ final class Ownership {
     c.timeoutIntervalForResource = 10
     return URLSession(configuration: c, delegate: NoRedirect(), delegateQueue: nil)
   }()
+  /// Blocks its thread, never CoreBluetooth's or main.
+  private static func http(_ base: String, _ bearer: String, _ path: String, _ body: Object? = nil) throws -> Object {
+    guard let url = URL(string: base + "/api/" + path) else { throw OwnershipError.denied }
+    var req = URLRequest(url: url, timeoutInterval: 10)
+    req.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
+    req.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+    if let body {
+      req.httpMethod = "POST"
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      req.httpBody = try JSONSerialization.data(withJSONObject: body)
+    }
+    let box = Shared<Result<Data, Error>>(wrappedValue: .failure(OwnershipError.denied))
+    let sem = DispatchSemaphore(value: 0)
+    let task = web.dataTask(with: req) { data, response, error in
+      defer { sem.signal() }
+      if let error { box.wrappedValue = .failure(error) }
+      else if let data, (response as? HTTPURLResponse)?.statusCode == 200 { box.wrappedValue = .success(data) }
+    }
+    task.resume()
+    guard sem.wait(timeout: .now() + 10) == .success else { task.cancel(); throw URLError(.timedOut) }
+    guard let r = try JSONSerialization.jsonObject(with: box.wrappedValue.get()) as? Object else { throw OwnershipError.denied }
+    return r
+  }
+
+  // The certificate of the signed-in tenant (TenantCertAuth.swift). Each account's prefs name its instance and tenant
+  // on a server, so that the Keychain item is found again without the server.
+  private static func tenantKey(_ base: String) -> String { "certTenant:" + base }
+  private static func seconds() -> Int64 { Int64(Date().timeIntervalSince1970) }
+  private static func trimmed(_ server: String) -> String { server.hasSuffix("/") ? String(server.dropLast()) : server }
+  private static func cached(_ base: String, _ p: UserDefaults) throws -> TenantIdentity? {
+    guard let who = p.string(forKey: tenantKey(base)), let tenant = who.split(separator: "/").last else { return nil }
+    return try TenantVault.cached(base + "\n" + who, tenant: String(tenant), now: seconds())
+  }
+  private static func certificate(_ base: String, _ bearer: String, _ p: UserDefaults, _ config: Object? = nil) throws -> TenantIdentity {
+    // The tenant's root is trusted from this answer on: never over plain HTTP.
+    try requireOwnership(base.lowercased().hasPrefix("https://"))
+    guard let cap = try (config ?? http(base, bearer, "client-config"))["recorder_ownership"] as? Object,
+          try versions(cap).contains(2) else { throw TenantAuthError.noCertificate }
+    let tenant = try cap.id("tenant_uid"), who = try cap.id("instance_id") + "/" + tenant
+    let me = try TenantVault.identity(base + "\n" + who, tenant: tenant, now: seconds()) {
+      try http(base, bearer, "recorder-ownership/certificate", $0)
+    }
+    p.set(who, forKey: tenantKey(base))
+    return me
+  }
+  private static func versions(_ cap: Object) throws -> [Int] {
+    guard let list = cap["protocol_versions"] as? [Any] else { throw OwnershipError.denied }
+    return try list.map { try ["v": $0].number("v") }
+  }
+  @Shared private static var prepared: UploadQueue? = nil
+  /// At sign-in and each start, once an account: the certificate is there before the first recorder is, and a server
+  /// set up anew under the same address is noticed.
+  private static func prepare(_ queue: UploadQueue) {
+    guard prepared !== queue, let a = queue.target else { return }
+    let p = queue.prefs, base = trimmed(a.server)
+    guard base.lowercased().hasPrefix("https://"), let bearer = p.bool(forKey: "managedAuth") ? login?.bearer : a.token else { return }
+    prepared = queue
+    Thread.detachNewThread {
+      if (try? certificate(base, bearer, p)) == nil, prepared === queue { prepared = nil }  // again at the next sync
+    }
+  }
+
   static func scan(_ name: String, _ addr: String, clear: Bool = false) throws -> RecorderScan {
     let n = Nearby()
     defer { n.stop() }
@@ -142,6 +180,8 @@ final class Ownership {
   private let account: UploadTarget, flags: Int, base: String, queue: UploadQueue
   private var common: Object, target: Object, issuer = Data(), owner = false, manage = false, legacy = false
   private(set) var generation = ""
+  private var me: TenantIdentity?, tenant: String?  // section 9 v2: this connection needs no server
+  var offline: Bool { me != nil }
   // Never wait for the HTTP worker on the CoreBluetooth callback queue.
   private let transaction = NSLock()
   private var cancellable: Permit?
@@ -150,13 +190,19 @@ final class Ownership {
   @Shared private var deadline = 0.0
   @Shared private var ended = false
   @Shared private(set) var committed = false
-  var managed: Bool { !issuer.isEmpty }
+  var managed: Bool { offline || !issuer.isEmpty }
   var action: String { pending?.op ?? "connect" }
-  var floor: Int64 { legacy ? 0 : (prefs.object(forKey: "floor:" + generation) as? NSNumber)?.int64Value ?? Int64.max }
+  // v2: the recorder itself keeps one tenant's audio only, whichever of its phones recorded first
+  var floor: Int64 { legacy || offline ? 0 : (prefs.object(forKey: "floor:" + generation) as? NSNumber)?.int64Value ?? Int64.max }
   var due: Bool { !legacy && left <= 120 }
   private var now: Double { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
   var left: Double { deadline - now }
-  private var current: Bool { session === Self.login && !ended && Recorder.queue === queue && queue.target == account }
+  private var current: Bool {
+    guard !ended && Recorder.queue === queue else { return false }
+    // a renewed sign-in of the same account does not end a link that never needed it
+    if offline { return queue.target?.server == account.server && prefs.string(forKey: Self.tenantKey(base)) == tenant }
+    return session === Self.login && queue.target == account
+  }
   var valid: Bool { current && left > 0 }
   var active: Bool { valid && committed && prefs.string(forKey: "bleName") == name && (Bean.isBean(name) || prefs.string(forKey: "bleId") == address) }
 
@@ -164,12 +210,9 @@ final class Ownership {
     queue = Recorder.queue
     guard let a = queue.target, queue.prefs === p, Bean.isBean(n) || Ble.isFull(n) else { throw OwnershipError.denied }
     session = Self.login
-    if p.bool(forKey: "managedAuth") {
-      guard let session, session.queue === queue else { throw OwnershipError.denied }
-      bearer = session.bearer
-    } else { bearer = a.token }
+    bearer = !p.bool(forKey: "managedAuth") ? a.token : session?.queue === queue ? session?.bearer : nil
     account = a
-    base = a.server.hasSuffix("/") ? String(a.server.dropLast()) : a.server
+    base = Self.trimmed(a.server)
     prefs = p; name = n; address = addr; flags = state; self.explicit = explicit
     common = ["ownership_version": 1, "session_id": try randomId()]
     target = ["family": Bean.isBean(n) ? "bean" : "lr", "device_name": n]
@@ -177,29 +220,10 @@ final class Ownership {
   private func call(_ path: String, _ body: Object? = nil) throws -> Object {
     let cleanup = path == "close" || (path == "commit" && ["cancelled", "uncertain"].contains(body?["outcome"] as? String ?? ""))
     try requireOwnership(cleanup || current)
-    guard let url = URL(string: base + "/api/" + (body == nil ? "client-config" : "recorder-ownership/" + path))
-    else { throw OwnershipError.denied }
-    var req = URLRequest(url: url, timeoutInterval: 10)
-    req.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
-    req.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-    if let body {
-      req.httpMethod = "POST"
-      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-      req.httpBody = try JSONSerialization.data(withJSONObject: body)
-    }
-    let box = Shared<Result<Data, Error>>(wrappedValue: .failure(OwnershipError.denied))
-    let sem = DispatchSemaphore(value: 0)
-    let task = Self.http.dataTask(with: req) { data, response, error in
-      defer { sem.signal() }
-      if let error { box.wrappedValue = .failure(error) }
-      else if let data, (response as? HTTPURLResponse)?.statusCode == 200 { box.wrappedValue = .success(data) }
-    }
-    task.resume()
-    guard sem.wait(timeout: .now() + 10) == .success else { task.cancel(); throw URLError(.timedOut) }
+    guard let bearer else { throw OwnershipError.denied }
+    let r = try Self.http(base, bearer, body == nil ? "client-config" : "recorder-ownership/" + path, body)
     // Keep a late permit response so cleanup can still return it to the original session.
-    guard cleanup || current || !["config", "query", "grant", "result"].contains(path),
-          let r = try JSONSerialization.jsonObject(with: box.wrappedValue.get()) as? Object
-    else { throw OwnershipError.denied }
+    try requireOwnership(cleanup || current || !["config", "query", "grant", "result"].contains(path))
     return r
   }
   private func post(_ path: String, _ id: String, _ op: String, _ decision: String, _ args: Object) throws -> Object {
@@ -238,9 +262,44 @@ final class Ownership {
     guard valid else { close(); throw OwnershipError.denied }
   }
 
+  private func openOffline(_ config: Object? = nil, media: String?) throws {
+    do {
+      try requireOwnership(media == nil)  // v2 has no transfer on the server: a long press, then the other tenant's phone
+      let config = config?["recorder_ownership"] == nil ? nil : config  // a server that no longer knows of recorders: as without one
+      let known = try config == nil ? Self.cached(base, prefs) : nil
+      guard let id = known ?? bearer.flatMap({ try? Self.certificate(base, $0, prefs, config) }) else { throw TenantAuthError.noCertificate }
+      tenant = prefs.string(forKey: Self.tenantKey(base))
+      me = id
+      deadline = .infinity
+      setGeneration()
+      try requireOwnership(valid)
+    } catch {
+      Ble.authFailed(name, error)
+      throw error
+    }
+  }
+  /// The mirror's folder: a recorder that starts empty for this tenant gets a new one.
+  private func setGeneration(fresh: Bool = false) {
+    let k = "v2fresh:" + name, n = prefs.object(forKey: k) as? Int ?? 0
+    if fresh { prefs.set(n + 1, forKey: k) }
+    generation = "v2." + (me?.anchor ?? "") + ".\(fresh ? n + 1 : n)"
+  }
+
   func open(repair: Bool = false, media: String? = nil) throws {
-    let config = try call("config"), bean = Bean.isBean(name), adv = !bean && flags >= 0 && flags & 32 != 0
+    let bean = Bean.isBean(name), adv = !bean && flags >= 0 && flags & 32 != 0
     if adv { store.set(true, forKey: "managed:" + name) }
+    // A recorder that asks for proof speaks v2 unless it was set up for v1: a pinned key here, or the server's record.
+    let pinned = store.string(forKey: "instance:" + base).flatMap { store.string(forKey: "hw:" + $0 + ":" + name) } != nil
+    let proof = !bean && store.bool(forKey: "managed:" + name)
+    if proof && store.bool(forKey: "v2:" + name) { return try openOffline(media: media) }
+    let config: Object
+    do { config = try call("config") } catch {
+      if proof && !pinned { return try openOffline(media: media) }
+      throw error
+    }
+    if proof && !pinned, (try? Self.versions(config["recorder_ownership"] as? Object ?? [:]).contains(1)) != true {
+      return try openOffline(config, media: media)
+    }
     if config["recorder_ownership"] == nil {
       // CoreBluetooth has no API to attest an existing LR bond before an encrypted read.
       try requireOwnership(bean && !explicit && !repair && media == nil && !store.bool(forKey: "v1:" + base)
@@ -252,8 +311,7 @@ final class Ownership {
     store.set(true, forKey: "v1:" + base)
     guard let cap = config["recorder_ownership"] as? Object, try cap.number("ownership_version") == 1,
           let rights = cap["permissions"] as? [String], rights.allSatisfy({ ["use","manage"].contains($0) }),
-          let versions = cap["protocol_versions"] as? [Any], versions.count <= 1 else { throw OwnershipError.denied }
-    if let v = versions.first { try requireOwnership(try ["v": v].number("v") == 1) }
+          let versions = try? Self.versions(cap) else { throw OwnershipError.denied }
     if !(cap["credential_id"] is NSNull) { _ = try cap.id("credential_id") }
     manage = rights.contains("manage")
     let ids = ["instance_id","tenant_uid","subject_id"]
@@ -285,7 +343,7 @@ final class Ownership {
     if try r.number("min_protocol") == 1 {
       store.set(true, forKey: "managed:" + name)
       try requireOwnership(!bean && (flags < 0 || adv) && r["identity_level"] as? String == "verified"
-                           && versions.count == 1 && base.hasPrefix("https://"))
+                           && versions.contains(1) && base.hasPrefix("https://"))
       let hw = try r.binary("hardware_id", 32).encoded
       issuer = try cap.binary("issuer_key", 32)
       if let old = store.string(forKey: "issuer:" + instance) { try requireOwnership(old == issuer.encoded) }
@@ -293,7 +351,8 @@ final class Ownership {
       target["hardware_id"] = hw
       store.set(issuer.encoded, forKey: "issuer:" + instance); store.set(hw, forKey: "hw:" + key)
     } else {
-      guard !store.bool(forKey: "managed:" + name), try r.number("min_protocol") == 0,
+      if proof && !pinned { return try openOffline(config, media: media) }
+      guard !proof, try r.number("min_protocol") == 0,
             r["identity_level"] as? String == "legacy", r["hardware_id"] is NSNull else { throw OwnershipError.denied }
     }
     store.set(ref, forKey: "ref:" + key)
@@ -324,11 +383,34 @@ final class Ownership {
     try requireOwnership(valid && auth == managed && secure == managed)
   }
   func next(clear: Bool) throws {
-    try requireOwnership(active && !legacy && (!clear || RecorderAccess.canClear(bean: Bean.isBean(name), owner: owner, manage: manage)))
+    try requireOwnership(active && !legacy && !offline && (!clear || RecorderAccess.canClear(bean: Bean.isBean(name), owner: owner, manage: manage)))
     committed = false
     try reserve(clear ? "board_clear" : "renew")
   }
+  private func proveOffline(_ me: TenantIdentity, send: (Int, Data, Double) throws -> Void, receive: (Double) throws -> Data) throws -> Data {
+    do {
+      let outcome = try TenantCertAuth.exchange(me, clock: { now }, enter: { state in
+        try requireOwnership(valid)
+        store.set(true, forKey: "v2:" + name)  // from now on never anything older
+        // Claiming or re-binding is the person's act (adding it, or one-tap re-pair), never a reconnection's.
+        if state != TenantCertAuth.bound && !explicit { throw TenantAuthError.notConfirmed }
+        // Before the proof, not after the receipt: a lost receipt must not leave the old mirror in use.
+        if state == TenantCertAuth.unbound { setGeneration(fresh: true) }
+      }, erase: { seconds in
+        guard Recorder.confirmErase(name, seconds), valid else { throw TenantAuthError.notConfirmed }
+        setGeneration(fresh: true)
+      }, send: { type, frame, limit in
+        try requireOwnership(valid)
+        try send(type, frame, limit)
+      }, receive: receive)
+      return Data([0, UInt8(outcome)])
+    } catch {
+      Ble.authFailed(name, error)
+      throw error
+    }
+  }
   func prove(send: (Int, Data, Double) throws -> Void, receive: (Double) throws -> Data) throws -> Data {
+    if let me { return try proveOffline(me, send: send, receive: receive) }
     guard let p = pending else { throw OwnershipError.denied }
     let req: Object = ["request_id": p.request]
     return try RecorderAuth.exchange(action: p.op, request: req.binary("request_id", 16),
@@ -352,8 +434,9 @@ final class Ownership {
   func commit(_ result: Data? = nil) throws {
     transaction.lock(); defer { transaction.unlock() }
     try requireOwnership(valid)
-    if legacy { committed = true; return }
-    guard let p = pending, managed == (result != nil) else { throw OwnershipError.denied }
+    try requireOwnership(managed == (result != nil))
+    if legacy || offline { committed = true; return }
+    guard let p = pending else { throw OwnershipError.denied }
     var args = reference(p)
     args["outcome"] = "ok"; args["result"] = result?.encoded
     func submit() throws -> Object { try post("commit", p.request, p.op, "committed", args) }

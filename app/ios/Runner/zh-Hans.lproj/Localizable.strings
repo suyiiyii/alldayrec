@@ -4,3 +4,7 @@
 "Start recording with the selected audio source." = "使用当前录音来源开始录音。";
 "Stop recording with the selected audio source." = "停止当前来源的录音。";
 "Start or stop recording with the selected audio source." = "使用当前录音来源开始或停止录音。";
+"Erase this recorder?" = "清除这个录音设备？";
+"%@ was used with another account. Continuing permanently erases the recordings still on it." = "%@ 之前由另一个账号使用。继续会永久删除设备里还留着的录音。";
+"Cancel" = "取消";
+"Erase and use" = "清除并使用";

@@ -4,3 +4,7 @@
 "Start recording with the selected audio source." = "Start recording with the selected audio source.";
 "Stop recording with the selected audio source." = "Stop recording with the selected audio source.";
 "Start or stop recording with the selected audio source." = "Start or stop recording with the selected audio source.";
+"Erase this recorder?" = "Erase this recorder?";
+"%@ was used with another account. Continuing permanently erases the recordings still on it." = "%@ was used with another account. Continuing permanently erases the recordings still on it.";
+"Cancel" = "Cancel";
+"Erase and use" = "Erase and use";

@@ -4,3 +4,7 @@
 "Start recording with the selected audio source." = "使用目前的錄音來源開始錄音。";
 "Stop recording with the selected audio source." = "停止目前來源的錄音。";
 "Start or stop recording with the selected audio source." = "使用目前的錄音來源開始或停止錄音。";
+"Erase this recorder?" = "清除這個錄音裝置？";
+"%@ was used with another account. Continuing permanently erases the recordings still on it." = "%@ 之前由另一個帳號使用。繼續會永久刪除裝置裡還留著的錄音。";
+"Cancel" = "取消";
+"Erase and use" = "清除並使用";
