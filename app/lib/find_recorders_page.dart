@@ -11,9 +11,7 @@ import 'recorder.dart';
 import 'recorder_status.dart';
 import 'settings.dart';
 
-/// True for our own LR-* hardware recorders (excludes third-party D3200-* beans).
-bool isOwnRecorderName(String? name) =>
-    name != null && RegExp(r'^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*$').hasMatch(name);
+export 'add_recorder_page.dart' show isOwnRecorderName;
 
 /// Dialog to edit or clear a local alias for hardware recorder [name].
 /// Returns the saved trimmed alias (empty string if cleared), or null if cancelled.

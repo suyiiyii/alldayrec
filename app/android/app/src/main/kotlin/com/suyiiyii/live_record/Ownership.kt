@@ -90,24 +90,8 @@ internal class Ownership(
             old?.close()
         }
 
-        // Only a bound recorder can switch recording to BLE.
-        @Volatile private var selection: Selection? = null
-        private class Selection(
-            val prefs: SharedPreferences,
-            val name: String,
-            val address: String,
-            val epoch: Long,
-            val until: Long,
-        )
-
-        fun maySwitch(ctx: Context): Boolean {
-            val p = RecordingAccount.prefs(ctx)
-            if (p.contains("bleName")) return true
-            val s = selection ?: return false
-            return s.prefs === p && s.epoch == RecordingAccount.epoch(ctx) && s.until > SystemClock.elapsedRealtime() &&
-                s.name == p.getString("bleName", null) && s.address == p.getString("bleAddress", null)
-        }
-        fun clearSelection() { selection = null }
+        /** Only a bound recorder can switch recording to BLE. */
+        fun maySwitch(ctx: Context): Boolean = RecordingAccount.prefs(ctx).contains("bleName")
 
         @Volatile private var login: Login? = null
         private class Login(val prefs: SharedPreferences, val bearer: String)
@@ -162,28 +146,27 @@ internal class Ownership(
             val bean = Bean.isBean(name)
             val seen = if (scan != null) scan.unique(name, address) else Ownership.scan(ctx, name, address)
             check(RecordingAccount.prefs(ctx) === p)
-            val a = Ownership(ctx, p, name, seen.address, seen.flags, select)
-            try {
-                if (bean) a.openOffline() else a.prepareLink(confirmErase = confirmErase)
-                val device = ctx.getSystemService(android.bluetooth.BluetoothManager::class.java).adapter.getRemoteDevice(a.address)
-                if (bean) {
-                    BeanLink(ctx, p, dir, { 5 }, {}, {}, { _, _ -> }, name).trial(device, a)
-                } else {
-                    if (!select) check(device.bondState == android.bluetooth.BluetoothDevice.BOND_BONDED)
-                    BleLink(ctx, p, dir, dir, { 5 }, {}, {}, { _, _ -> }).trial(device, a)
-                }
-                if (select || bean && a.active()) {
-                    if (p.getString("bleName", null) != name) {
-                        p.edit().remove("bleBoot").remove("bleBootAddress")
-                            .remove("bleOtaTransport").remove("bleOtaTransportAddress")
-                            .remove("bleModel").remove("bleFw").apply()
+            Ble.addressGate.withBind(seen.address) {
+                val a = Ownership(ctx, p, name, seen.address, seen.flags, select)
+                try {
+                    if (bean) a.openOffline() else a.prepareLink(confirmErase = confirmErase)
+                    val device = ctx.getSystemService(android.bluetooth.BluetoothManager::class.java).adapter.getRemoteDevice(a.address)
+                    if (bean) {
+                        BeanLink(ctx, p, dir, { 5 }, {}, {}, { _, _ -> }, name).trial(device, a)
+                    } else {
+                        if (!select) check(device.bondState == android.bluetooth.BluetoothDevice.BOND_BONDED)
+                        BleLink(ctx, p, dir, dir, { 5 }, {}, {}, { _, _ -> }).trial(device, a)
                     }
-                    a.select()
-                }
-                if (a.active()) {
-                    selection = Selection(p, name, a.address, RecordingAccount.epoch(ctx), SystemClock.elapsedRealtime() + 30000)
-                }
-            } finally { a.close() }
+                    if (select || bean && a.active()) {
+                        if (p.getString("bleName", null) != name) {
+                            p.edit().remove("bleBoot").remove("bleBootAddress")
+                                .remove("bleOtaTransport").remove("bleOtaTransportAddress")
+                                .remove("bleModel").remove("bleFw").apply()
+                        }
+                        a.select()
+                    }
+                } finally { a.close() }
+            }
         }
 
         fun migrate(p: SharedPreferences) {

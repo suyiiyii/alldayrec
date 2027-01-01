@@ -565,7 +565,6 @@ class MainActivity : FlutterActivity() {
                             if (!ok || session != RecordingAccount.epoch(this) || name != p.getString("bleName", null))
                                 result.error(when { ok -> "cancelled"; link?.clearing == true -> "uncertain"; else -> "permission_denied" }, null, null)
                             else {
-                                Ownership.clearSelection()
                                 RecorderService.removeRecorder(this)
                                 WidgetSourceGuard.setSource(p, "mic") {
                                     remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleBootAddress")
@@ -676,7 +675,6 @@ class MainActivity : FlutterActivity() {
                             if (call.argument<Boolean>("restore") == true) return@setMethodCallHandler result.success(null)
                             return@setMethodCallHandler result.error("permission_denied", null, null)
                         }
-                        Ownership.clearSelection()
                         WidgetSourceGuard.setSource(RecordingAccount.prefs(this), src)
                         AllDayRecWidgetUpdater.syncNativeState(this, null)
                     }

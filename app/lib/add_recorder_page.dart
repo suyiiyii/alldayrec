@@ -10,6 +10,10 @@ import 'recorder.dart';
 import 'recorder_status.dart';
 import 'settings.dart';
 
+/// True for our own LR-* hardware recorders (excludes third-party D3200-* beans and arbitrary BLE names).
+bool isOwnRecorderName(String? name) =>
+    name != null && RegExp(r'^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*$').hasMatch(name);
+
 bool canBindNearby(Map device) => device['ambiguous'] != true && device['fullNameConfirmed'] == true &&
     RegExp(r'^(LR-[A-Z0-9]+(?:-[A-Z0-9]+)*|D3200)-[0-9A-F]{4}$').hasMatch(device['name']);
 
@@ -18,7 +22,7 @@ bool canBindNearby(Map device) => device['ambiguous'] != true && device['fullNam
 bool canRingNearbyUnbound(Map d) {
   final name = d['name'] as String? ?? '';
   final address = d['address'] as String? ?? '';
-  if (name.isEmpty || address.isEmpty || name.startsWith('D3200-')) return false;
+  if (!isOwnRecorderName(name) || address.isEmpty) return false;
   final state = (d['state'] as int?) ?? -1;
   final gone = d['gone'] == true;
   final busy = d['busy'] == true || (state >= 0 && (state & 2) != 0);

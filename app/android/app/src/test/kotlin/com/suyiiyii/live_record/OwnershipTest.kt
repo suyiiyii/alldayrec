@@ -169,4 +169,138 @@ class OwnershipTest {
         assertEquals(10, Ble.clampUnpairedFindSeconds(15))
         assertEquals(10, Ble.clampUnpairedFindSeconds(60))
     }
+
+    @Test fun unpairedFindSessionTimeoutBlocksLateWriteClosesOnceAndIsolatesOtherLinks() {
+        val closes = java.util.concurrent.atomic.AtomicInteger(0)
+        val writes = java.util.concurrent.atomic.AtomicInteger(0)
+        var otherRecordingClosed = false
+        val session = UnpairedFindSession { closes.incrementAndGet() }
+
+        assertEquals("findTimeout", session.awaitAndClose(10))
+        assertEquals(1, closes.get())
+
+        // Late onServicesDiscovered / onCharacteristicWrite / fail callbacks after timeout must never write or double-close.
+        assertFalse(session.tryWrite(validate = { null }, write = { writes.incrementAndGet(); true }))
+        session.onWriteResult(true)
+        session.fail("findConnectFailed")
+        assertEquals("findTimeout", session.awaitAndClose(0))
+        assertEquals(0, writes.get())
+        assertEquals(1, closes.get())
+        assertFalse(otherRecordingClosed)
+    }
+
+    @Test fun bleAddressGateSerializesSameAddressBindAfterFindWithoutBlockingOtherAddress() {
+        val gate = BleAddressGate()
+        val findEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseFind = java.util.concurrent.CountDownLatch(1)
+        val order = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+        val findThread = kotlin.concurrent.thread {
+            val res = gate.runFind("AA:BB:CC:DD:EE:01", rejected = { "rejected" }) {
+                order.add("find:start")
+                findEntered.countDown()
+                assertTrue(releaseFind.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                order.add("find:end")
+                "ok"
+            }
+            assertEquals("ok", res)
+        }
+        assertTrue(findEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+        // Duplicate FIND on same address (case-insensitive) is rejected immediately.
+        assertEquals("rejected", gate.runFind("aa:bb:cc:dd:ee:01", rejected = { "rejected" }) { "should-not-run" })
+
+        // Different address B is never blocked by FIND on A.
+        assertEquals("other-ok", gate.withBind("AA:BB:CC:DD:EE:02", waitMs = 500) { "other-ok" })
+
+        // Same-address bind waits until FIND closes, and rejects new FIND while bind is active.
+        val bindEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseBind = java.util.concurrent.CountDownLatch(1)
+        val bindThread = kotlin.concurrent.thread {
+            gate.withBind("AA:BB:CC:DD:EE:01", waitMs = 3_000) {
+                order.add("bind:start")
+                bindEntered.countDown()
+                assertTrue(releaseBind.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                order.add("bind:end")
+            }
+        }
+        Thread.sleep(50)
+        assertEquals(listOf("find:start"), order)
+        releaseFind.countDown()
+        assertTrue(bindEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals("rejected", gate.runFind("AA:BB:CC:DD:EE:01", rejected = { "rejected" }) { "should-not-run" })
+        releaseBind.countDown()
+        findThread.join(3_000)
+        bindThread.join(3_000)
+        assertEquals(listOf("find:start", "find:end", "bind:start", "bind:end"), order)
+    }
+
+    @Test fun nearbyScanCacheDoesNotRenewStaleStateAndRechecksBeforeFindWrite() {
+        var clock = 1_000L
+        val cache = NearbyScanCache { clock }
+        val addr = "11:22:33:44:A1:B2"
+
+        // Initial scan response carries valid unbound state=0.
+        assertEquals(lr, cache.recordLr(addr, lr, lr, -55, rawState = 0, rawMv = 3900, rawCard = 0, busy = false))
+        assertEquals(lr to null, cache.checkUnpairedFind(addr, lr))
+
+        // Subsequent advertisements missing status byte (-1) refresh `at` for listing, NOT `stateAt`.
+        clock = 7_000L
+        cache.recordLr(addr, lr, lr, -54, rawState = -1, rawMv = -1, rawCard = -1, busy = false)
+        assertEquals(lr to null, cache.checkUnpairedFind(addr, lr))
+
+        clock = 12_000L
+        cache.recordLr(addr, lr, lr, -53, rawState = -1, rawMv = -1, rawCard = -1, busy = false)
+        assertEquals(1, cache.list().size) // still visible in scan list
+        assertEquals(lr to "permission_denied", cache.checkUnpairedFind(addr, lr)) // stale stateAt (>= 10s) rejected
+
+        // Fresh status byte restores eligibility.
+        clock = 13_000L
+        cache.recordLr(addr, lr, lr, -52, rawState = Ble.AUTHS, rawMv = 3900, rawCard = 0, busy = false)
+        assertEquals(lr to null, cache.checkUnpairedFind(addr, lr))
+
+        // State mutates to BOUND or CLAIMED during BLE connect -> write re-validation aborts with permission_denied.
+        for (changedState in listOf(Ble.AUTHS or Ble.BOUND, Ble.AUTHS or Ble.CLAIMED)) {
+            val closes = java.util.concurrent.atomic.AtomicInteger(0)
+            val writes = java.util.concurrent.atomic.AtomicInteger(0)
+            val session = UnpairedFindSession { closes.incrementAndGet() }
+            cache.recordLr(addr, lr, lr, -52, rawState = changedState, rawMv = 3900, rawCard = 0, busy = false)
+            assertFalse(session.tryWrite(
+                validate = { cache.checkUnpairedFind(addr, lr).second },
+                write = { writes.incrementAndGet(); true },
+            ))
+            assertEquals("permission_denied", session.awaitAndClose(0))
+            assertEquals(0, writes.get())
+            assertEquals(1, closes.get())
+        }
+
+        // Name mismatch on the same address also rejects before write.
+        cache.recordLr(addr, lr, lr, -52, rawState = 0, rawMv = 3900, rawCard = 0, busy = false)
+        assertEquals(lr to "permission_denied", cache.checkUnpairedFind(addr, "LR-R2C-FFFF"))
+    }
+
+    @Test fun bleKickedOnlyRemovesBondForPreviouslyBoundDeviceName() {
+        fields["bleName"] = "LR-P3-AAAA"
+        fields["bleKicked"] = true
+
+        // Adding a different already-bonded legacy device B must NOT remove B's bond.
+        assertFalse(Ble.shouldRemoveKickedBond(adding = true, prefs = prefs, targetName = "LR-P3-BBBB", bonded = true))
+        // Re-adding the exact kicked device A removes its stale bond.
+        assertTrue(Ble.shouldRemoveKickedBond(adding = true, prefs = prefs, targetName = "LR-P3-AAAA", bonded = true))
+        // Non-adding, unbonded, or non-kicked never remove bond.
+        assertFalse(Ble.shouldRemoveKickedBond(adding = false, prefs = prefs, targetName = "LR-P3-AAAA", bonded = true))
+        assertFalse(Ble.shouldRemoveKickedBond(adding = true, prefs = prefs, targetName = "LR-P3-AAAA", bonded = false))
+        fields["bleKicked"] = false
+        assertFalse(Ble.shouldRemoveKickedBond(adding = true, prefs = prefs, targetName = "LR-P3-AAAA", bonded = true))
+    }
+
+    @Test fun boardClearConfirmationRequiresKnownUnboundStateWithinWindow() {
+        assertTrue(Ble.isBoardClearConfirmed(0, 5_000L))
+        assertTrue(Ble.isBoardClearConfirmed(Ble.AUTHS or Ble.CLAIMED, 12_000L))
+        assertFalse(Ble.isBoardClearConfirmed(-1, 1_000L))
+        assertFalse(Ble.isBoardClearConfirmed(Ble.BOUND, 1_000L))
+        assertFalse(Ble.isBoardClearConfirmed(Ble.AUTHS or Ble.BOUND, 1_000L))
+        assertFalse(Ble.isBoardClearConfirmed(0, 30_001L))
+        assertFalse(Ble.isBoardClearConfirmed(0, -1L))
+    }
 }

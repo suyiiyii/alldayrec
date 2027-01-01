@@ -71,6 +71,9 @@ void main() {
     expect(canRingNearbyUnbound(row(gone: true)), isFalse);
     expect(canRingNearbyUnbound(row(ambiguous: true)), isFalse);
     expect(canRingNearbyUnbound(row(n: 'D3200-CAFE', state: 0)), isFalse);
+    expect(canRingNearbyUnbound(row(n: 'OtherDevice-1234', state: 0)), isFalse);
+    expect(canRingNearbyUnbound(row(n: 'Bean-0001', state: 0)), isFalse);
+    expect(canRingNearbyUnbound(row(n: 'LR-', state: 0)), isFalse);
     expect(canRingNearbyUnbound(row(addr: '')), isFalse);
   });
 
@@ -105,6 +108,7 @@ void main() {
             {'name': 'LR-R2C-3333', 'address': 'a3', 'fullNameConfirmed': true, 'rssi': -65, 'state': 0x61, 'mv': 3850, 'card': 0, 'busy': false, 'flags': -1},
             {'name': 'LR-P3-4444', 'address': 'a4', 'fullNameConfirmed': true, 'rssi': -70, 'state': -1, 'mv': -1, 'card': -1, 'busy': false, 'flags': -1},
             {'name': 'D3200-5555', 'address': 'a5', 'fullNameConfirmed': true, 'rssi': -55, 'state': 0, 'mv': -1, 'card': -1, 'busy': false, 'flags': 0x80},
+            {'name': 'OtherBle-6666', 'address': 'a6', 'fullNameConfirmed': true, 'rssi': -58, 'state': 0, 'mv': -1, 'card': -1, 'busy': false, 'flags': -1},
           ];
         case 'find':
           if (findGate != null) await findGate.future;
