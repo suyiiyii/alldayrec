@@ -56,6 +56,7 @@ public protocol CBCentralManagerDelegate: AnyObject {
   func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?)
 }
 public extension CBCentralManagerDelegate {
+  func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData a: [String: Any], rssi: NSNumber) {}
   func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {}
   func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {}
   func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {}
@@ -80,6 +81,8 @@ public final class CBPeripheral {
   public var disconnectDelay: TimeInterval = 0
   public var connectDelay: TimeInterval = 0
   public var allowLateConnect = false
+  public var neverDisconnect = false
+  public var failNextConnect = false
   public var onConnect: () -> Void = {}
   public var onDiscoverCharacteristics: (CBPeripheral, CBService) -> Void = { _, _ in }
   public var onRead: (CBPeripheral, CBCharacteristic) -> Void = { _, _ in }
@@ -101,14 +104,23 @@ public final class CBPeripheral {
 
   fileprivate func connect(_ c: CBCentralManager, expectedGen: Int? = nil) {
     central = c
-    let proceed: Bool = lock.withLock {
-      if let expectedGen, expectedGen != connectionGen && !allowLateConnect { return false }
+    let (proceed, shouldFail): (Bool, Bool) = lock.withLock {
+      if let expectedGen, expectedGen != connectionGen && !allowLateConnect { return (false, false) }
+      if failNextConnect {
+        failNextConnect = false
+        state = .disconnected
+        return (false, true)
+      }
       if expectedGen == nil { connectionGen += 1 }
       activeConnects += 1
       if activeConnects > maxConcurrentConnects { maxConcurrentConnects = activeConnects }
       state = .connected
       connects += 1
-      return true
+      return (true, false)
+    }
+    if shouldFail {
+      c.delegate?.centralManager(c, didFailToConnect: self, error: nil)
+      return
     }
     guard proceed else { return }
     onConnect()
@@ -126,11 +138,15 @@ public final class CBPeripheral {
   }
 
   fileprivate func cancel(_ c: CBCentralManager) {
-    let (gen, delay): (Int, TimeInterval) = lock.withLock {
+    let (gen, delay, stall): (Int, TimeInterval, Bool) = lock.withLock {
       cancels += 1
-      return (connectionGen, disconnectDelay)
+      return (connectionGen, disconnectDelay, neverDisconnect)
     }
     onCancel()
+    if stall {
+      lock.withLock { if state == .connected || state == .connecting { state = .disconnecting } }
+      return
+    }
     if delay > 0 {
       lock.withLock { if state == .connected || state == .connecting { state = .disconnecting } }
       c.queue.asyncAfter(deadline: .now() + delay) {
@@ -138,7 +154,7 @@ public final class CBPeripheral {
         if sameGen {
           self.drop()
         } else {
-          // Simulate a stale didDisconnectPeripheral from the prior round arriving while a new round is active.
+          // Deliver stale didDisconnectPeripheral strictly to the prior round's central (which has delegate == nil).
           c.delegate?.centralManager(c, didDisconnectPeripheral: self, error: nil)
         }
       }
@@ -189,6 +205,16 @@ public final class CBCentralManager {
     queue.sync {
       p.state = .connected
       self.delegate?.centralManager(self, didConnect: p)
+    }
+  }
+  public func emitFailToConnect(_ p: CBPeripheral) {
+    queue.sync {
+      self.delegate?.centralManager(self, didFailToConnect: p, error: nil)
+    }
+  }
+  public func emitDisconnect(_ p: CBPeripheral) {
+    queue.sync {
+      self.delegate?.centralManager(self, didDisconnectPeripheral: p, error: nil)
     }
   }
   public func stopScan() {}

@@ -60,7 +60,8 @@ func wait(_ s: Double, _ until: () -> Bool) -> Bool {
 let scenario = CommandLine.arguments[1], prefs = Recorder.defaults, server = Recorder.queue.target!.server
 Ownership.transport = { _, _, path, _ in preconditionFailure("unexpected server call: \(path)") }
 
-// P1-1 R3: stop() followed immediately by bind, teardownTimeout overrun + retry (late disconnect must not kill round B),
+// P1-1 R4: stop() followed immediately by bind (+ stop() with no disconnect callback releasing central cleanly),
+// per-session isolation against stale didFailToConnect / didDisconnectPeripheral + real B didFailToConnect,
 // and late didConnect during .disconnecting (single shared cancelRequested flag).
 if scenario == "find_stop_then_bind" {
   let name = "LR-P1-570B"
@@ -76,10 +77,10 @@ if scenario == "find_stop_then_bind" {
   recorder.disconnectDelay = 0.15
   CBPeripheral.only = recorder
 
-  let nearbyFind = Nearby()
+  var nearbyFind: Nearby? = Nearby()
   let nearbyBind = Nearby()
   defer { nearbyBind.stop() }
-  precondition(wait(2) { !nearbyFind.list().isEmpty && !nearbyBind.list().isEmpty })
+  precondition(wait(2) { !(nearbyFind?.list().isEmpty ?? true) && !nearbyBind.list().isEmpty })
 
   var timeReads = 0
   recorder.onRead = { p, c in
@@ -93,11 +94,13 @@ if scenario == "find_stop_then_bind" {
   var bindOk = false, bindDone = false
   var stoppedTriggered = false
   recorder.onDiscoverCharacteristics = { _, _ in
-    // While FIND is active in .writing, call stop() and immediately launch bind on the same UUID.
+    // While FIND is active in .writing, call stop() and drop the Nearby ref (as Recorder.swift does),
+    // then immediately launch bind on the same UUID.
     if !stoppedTriggered {
       stoppedTriggered = true
       DispatchQueue.global().async {
-        nearbyFind.stop()
+        nearbyFind?.stop()
+        nearbyFind = nil
         bindOk = (try? Ownership.perform(prefs, name, recorder.identifier.uuidString, scan: nearbyBind, select: true)) != nil
         bindDone = true
       }
@@ -106,13 +109,39 @@ if scenario == "find_stop_then_bind" {
   recorder.onWrite = { p, c, _ in
     p.delegate?.peripheral(p, didWriteValueFor: c, error: nil)
   }
-  nearbyFind.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in
+  nearbyFind!.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in
     findErr = e; findCalls += 1
   }
   precondition(wait(5) { findCalls == 1 && bindDone }, "stop+bind did not complete: findCalls=\(findCalls) bindDone=\(bindDone)")
   precondition(findErr == "cancelled" || findErr == nil, "unexpected findErr: \(String(describing: findErr))")
   precondition(bindOk && timeReads == 1 && recorder.maxConcurrentConnects == 1, "bind overlapped or failed: ok=\(bindOk) max=\(recorder.maxConcurrentConnects)")
   precondition(prefs.string(forKey: "bleName") == name && prefs.string(forKey: "bleId") == recorder.identifier.uuidString)
+
+  // P2: stop() while peripheral NEVER delivers didDisconnectPeripheral must still release central & gate at teardownTimeout!
+  Nearby.teardownTimeout = 0.12
+  let stall = CBPeripheral("LR-P1-57A1", [CBAdvertisementDataLocalNameKey: "LR-P1-57A1",
+                                          CBAdvertisementDataManufacturerDataKey: Data([0xFF, 0xFF, 0x20]),
+                                          CBAdvertisementDataIsConnectable: true],
+                           [CBService(Ble.store, [CBCharacteristic(Ble.find, .write)])])
+  stall.neverDisconnect = true
+  CBPeripheral.only = stall
+  let nearbyStall = Nearby()
+  precondition(wait(2) { !nearbyStall.list().isEmpty })
+  var stallStopFired = false, stallDone = false, stallErr: String? = "unset"
+  stall.onDiscoverCharacteristics = { _, _ in
+    if !stallStopFired {
+      stallStopFired = true
+      DispatchQueue.global().async { nearbyStall.stop() }
+    }
+  }
+  nearbyStall.identify(stall.identifier.uuidString, seconds: 5, name: "LR-P1-57A1") { e in
+    stallErr = e; stallDone = true
+  }
+  precondition(wait(3) { stallDone } && stallErr == "cancelled", "stalled stop did not finish: \(String(describing: stallErr))")
+  precondition(!nearbyStall.hasScanCentral && !nearbyStall.hasActiveCentral, "central leaked after stop() + teardownTimeout")
+  let gateCheck = BleDeviceGate.acquire(stall.identifier, kind: .link, cancelFind: false, timeout: 0.2)
+  precondition(gateCheck != nil, "gate was not released after stop() + teardownTimeout")
+  gateCheck?.release()
   exit(0)
 }
 
@@ -126,7 +155,7 @@ if scenario == "find_teardown_timeout_retry" {
   CBPeripheral.only = recorder
 
   Nearby.teardownTimeout = 0.08
-  recorder.disconnectDelay = 0.30  // Round A's disconnect arrives well AFTER teardownTimeout
+  recorder.disconnectDelay = 0.30
 
   var written = [Data]()
   recorder.onWrite = { p, c, d in
@@ -138,47 +167,55 @@ if scenario == "find_teardown_timeout_retry" {
   defer { nearby.stop() }
   precondition(wait(2) { !nearby.list().isEmpty })
 
-  // Round A: write succeeds, teardown times out at 0.08s while delayed didDisconnectPeripheral is still pending (0.30s).
+  // 1) Round A times out in teardown while its own session central (centralA) still has a stale callback pending.
   var calls1 = 0, err1: String? = "unset"
   nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err1 = e; calls1 += 1 }
   precondition(wait(2) { calls1 == 1 } && err1 == nil, "Round A failed: \(String(describing: err1))")
+  let centralA = CBCentralManager.last!
+  precondition(centralA.delegate == nil, "Round A central delegate must be unbound on complete()")
 
-  // Immediately start Round B with connectDelay so Round A's stale didDisconnectPeripheral fires mid-connect of Round B!
+  // 2) Round B is in .connecting when stale didFailToConnect AND stale didDisconnectPeripheral fire on centralA -> B succeeds!
   Nearby.teardownTimeout = 1.0
-  recorder.connectDelay = 0.35
+  recorder.connectDelay = 0.20
   recorder.disconnectDelay = 0.02
   var calls2 = 0, err2: String? = "unset"
   nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err2 = e; calls2 += 1 }
-  precondition(wait(4) { calls2 == 1 } && err2 == nil, "Round B was killed by stale Round A disconnect: \(String(describing: err2))")
-  precondition(written == [Data([5]), Data([5])], "expected 2 FIND writes, got \(written.count)")
+  DispatchQueue.global().asyncAfter(deadline: .now() + 0.08) {
+    centralA.emitFailToConnect(recorder)
+    centralA.emitDisconnect(recorder)
+  }
+  precondition(wait(4) { calls2 == 1 } && err2 == nil, "Round B killed by centralA stale callbacks: \(String(describing: err2))")
+  precondition(written == [Data([5]), Data([5])])
 
-  // Also verify stale disconnect arriving while Round C is already in .writing does not kill Round C!
-  Nearby.teardownTimeout = 0.08
+  // 3) Round C is in .disconnecting (slow disconnect 0.25s) when stale didDisconnectPeripheral fires on centralA at 0.05s:
+  // Round C MUST NOT finish early on centralA's callback — it waits for its own centralC disconnect!
   recorder.connectDelay = 0
-  recorder.disconnectDelay = 0.30
+  recorder.disconnectDelay = 0.25
   var calls3 = 0, err3: String? = "unset"
-  nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err3 = e; calls3 += 1 }
-  precondition(wait(2) { calls3 == 1 } && err3 == nil)
-
-  Nearby.teardownTimeout = 1.0
-  recorder.disconnectDelay = 0.02
-  var delayedWrite = false
-  recorder.onWrite = { p, c, d in
-    written.append(d)
-    if !delayedWrite {
-      delayedWrite = true
-      // Hold didWriteValueFor past Round 3's 0.30s stale disconnect so it arrives while Round 4 is in .writing!
-      DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) {
-        p.delegate?.peripheral(p, didWriteValueFor: c, error: nil)
+  var staleEmittedAt: Date?
+  var finishedAt: Date?
+  recorder.onCancel = {
+    if staleEmittedAt == nil {
+      staleEmittedAt = Date()
+      DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+        centralA.emitDisconnect(recorder)
       }
-    } else {
-      p.delegate?.peripheral(p, didWriteValueFor: c, error: nil)
     }
   }
+  nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in
+    err3 = e; calls3 += 1; finishedAt = Date()
+  }
+  precondition(wait(4) { calls3 == 1 } && err3 == nil, "Round C failed: \(String(describing: err3))")
+  precondition(finishedAt!.timeIntervalSince(staleEmittedAt!) >= 0.20, "Round C completed prematurely on centralA's stale disconnect")
+
+  // 4) Round D receives its OWN real didFailToConnect on centralD -> MUST fail with findConnectFailed!
+  recorder.onCancel = {}
+  recorder.disconnectDelay = 0
+  recorder.failNextConnect = true
   var calls4 = 0, err4: String? = "unset"
   nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err4 = e; calls4 += 1 }
-  precondition(wait(4) { calls4 == 1 } && err4 == nil, "Round 4 was killed mid-writing by stale disconnect: \(String(describing: err4))")
-  precondition(written == [Data([5]), Data([5]), Data([5]), Data([5])])
+  precondition(wait(3) { calls4 == 1 } && err4 == "findConnectFailed", "Round D real didFailToConnect must fail, got \(String(describing: err4))")
+  precondition(written == [Data([5]), Data([5]), Data([5])])
   exit(0)
 }
 
@@ -327,7 +364,6 @@ if scenario == "find_retry_and_bind" {
   let nearby = Nearby()
   defer { nearby.stop() }
   precondition(wait(2) { nearby.list().count == 2 }, "nearby missed both peripherals")
-  let nearbyCentral = CBCentralManager.last!
 
   // 1) Immediate retry while FIND #1 is entering disconnecting (before didDisconnectPeripheral fires):
   // FIND #1 completes once with nil; FIND #2 waits for real disconnect and succeeds without findConnectFailed.
@@ -409,14 +445,6 @@ if scenario == "find_retry_and_bind" {
   precondition(wait(3) { callsB == 1 } && errB == nil && writtenB == [Data([5])], "other UUID must not be blocked")
   held.release()
   BleDeviceGate.defaultTimeout = 10
-
-  // 4) Stale late didConnect with no active session cancels at most once (no repeated cancels).
-  let cancelsBeforeLate = recorderA.cancels
-  recorderA.disconnectDelay = 0.5
-  nearbyCentral.emitConnect(recorderA)
-  nearbyCentral.emitConnect(recorderA)
-  precondition(wait(1) { recorderA.cancels == cancelsBeforeLate + 1 }, "late didConnect should cancel once, got \(recorderA.cancels - cancelsBeforeLate)")
-  recorderA.drop()
   exit(0)
 }
 
