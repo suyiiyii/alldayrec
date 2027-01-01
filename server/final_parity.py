@@ -30,19 +30,48 @@ ROWS = "SELECT id, start, end, speaker, text, music, speaker_confidence, source 
 CONVS = "SELECT id, start, end, participants, sentences, speech_s FROM conversations ORDER BY start"
 
 
+_SNAPSHOT_RETRIES = 3
+
+
 def snapshot(store: str, recordings: str, device: str, a: str, b: str):
     """The pieces of device starting in [a, b), the hour files they are in, the people bank and 我's voiceprint, as a
-    tar on stdout. Reads only."""
+    tar on stdout. Reads only. Retries consistently if a concurrent seal/merge replaces a file before tar emission."""
+    from alldayrec import store as objects
+
     ms = lambda s: int(dt.datetime.fromisoformat(s).timestamp() * 1000)
-    c = sqlite3.connect(f"file:{store}?mode=ro", uri=True)
-    c.row_factory = sqlite3.Row
-    pieces = [dict(r) for r in c.execute("SELECT * FROM pieces WHERE device = ? AND start_ms >= ? AND start_ms < ? ORDER BY start_ms",
-                                         (device, ms(a), ms(b)))]
-    paths = list(dict.fromkeys(p["path"] for p in pieces))
-    for p in pieces:
-        p["env"] = None  # the envelope is for the timeline page
-        p["path"] = p["path"].removeprefix("s3:").removeprefix("cold:")  # STORAGE=s3|dir: sealed hour in snapshot as file
-    people = [{"name": r["name"], "n": r["n"], "e": r["e"].hex()} for r in c.execute("SELECT * FROM people")]
+    pieces = people = files = None
+    for attempt in range(_SNAPSHOT_RETRIES):
+        c = sqlite3.connect(f"file:{store}?mode=ro", uri=True)
+        c.row_factory = sqlite3.Row
+        try:
+            raw_pieces = [dict(r) for r in c.execute(
+                "SELECT * FROM pieces WHERE device = ? AND start_ms >= ? AND start_ms < ? ORDER BY start_ms",
+                (device, ms(a), ms(b)),
+            )]
+            paths = list(dict.fromkeys(p["path"] for p in raw_pieces))
+            people = [{"name": r["name"], "n": r["n"], "e": r["e"].hex()} for r in c.execute("SELECT * FROM people")]
+            collected = []
+            try:
+                for path in paths:
+                    if path.startswith(("s3:", "cold:")):
+                        raw = path.removeprefix("s3:").removeprefix("cold:")
+                        collected.append((f"recordings/{raw}", sealed(c, store, recordings, path)))
+                    else:
+                        collected.append((f"recordings/{path}", (Path(recordings) / path).read_bytes()))
+            except (FileNotFoundError, objects.MissingObject):
+                if attempt + 1 < _SNAPSHOT_RETRIES:
+                    continue
+                raise SystemExit(
+                    f"snapshot: recording moved or deleted concurrently during export after {_SNAPSHOT_RETRIES} attempts; retry"
+                ) from None
+            for p in raw_pieces:
+                p["env"] = None  # the envelope is for the timeline page
+                p["path"] = p["path"].removeprefix("s3:").removeprefix("cold:")
+            pieces, files = raw_pieces, collected
+            break
+        finally:
+            c.close()
+
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as t:
         def add(name: str, data: bytes):
             info = tarfile.TarInfo(name)
@@ -52,12 +81,8 @@ def snapshot(store: str, recordings: str, device: str, a: str, b: str):
         add("people.json", json.dumps(people).encode())
         if (vp := Path(store).parent / "owner-redimnet2.npz").exists():
             t.add(vp, "owner-redimnet2.npz")
-        for path in paths:
-            if path.startswith(("s3:", "cold:")):
-                raw = path.removeprefix("s3:").removeprefix("cold:")
-                add(f"recordings/{raw}", sealed(c, store, recordings, path))
-            else:
-                t.add(Path(recordings) / path, f"recordings/{path}")
+        for name, data in files:
+            add(name, data)
 
 
 def sealed(c, store: str, recordings: str, path: str) -> bytes:
@@ -71,9 +96,13 @@ def sealed(c, store: str, recordings: str, path: str) -> bytes:
         prefix = json.loads(c.execute("SELECT value FROM kv WHERE key = 'cold_prefix'").fetchone()[0])
         t.cold_prefix = prefix
         from alldayrec.store_opendal import OpenDALDirStore
-        buf = io.BytesIO()
-        OpenDALDirStore(e["COLD_DIR"]).download(path, buf)
-        return buf.getvalue()
+        ds = OpenDALDirStore(e["COLD_DIR"])
+        try:
+            buf = io.BytesIO()
+            ds.download(path, buf)
+            return buf.getvalue()
+        finally:
+            ds.close()
     prefix = json.loads(c.execute("SELECT value FROM kv WHERE key = 's3_prefix'").fetchone()[0])
     s3 = objects.S3(e["S3_ENDPOINT"], e["S3_BUCKET"], e["S3_ACCESS_KEY"], e["S3_SECRET_KEY"], e.get("S3_REGION", ""))
     return s3.request("GET", prefix + path.removeprefix("s3:"), (200,)).content

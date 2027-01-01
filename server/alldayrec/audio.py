@@ -761,6 +761,9 @@ class MissingPiece(FileNotFoundError):
     """The indexed recording was absent, as distinct from a missing decoder executable."""
 
 
+_MOVED_RETRIES = 4  # bounded retries across consecutive seal / cold-dir generation moves
+
+
 @contextlib.contextmanager
 def piece_file(p):
     """Isolate one indexed piece from its append-only hour file, in bounded copies."""
@@ -777,14 +780,17 @@ def piece_file(p):
             done += len(data)
 
     with decoder_input() as source:
-        try:
-            copy(p, source)
-        except (FileNotFoundError, store.MissingObject):
-            if not (q := moved(p)):
-                raise
-            source.seek(0)  # sealed or merged before or while it was copied: again from where its bytes are now
+        cur = p
+        for attempt in range(_MOVED_RETRIES + 1):
+            source.seek(0)
             source.truncate()
-            copy(q, source)
+            try:
+                copy(cur, source)
+                break
+            except (FileNotFoundError, store.MissingObject):
+                if attempt >= _MOVED_RETRIES or not (q := moved(cur)):
+                    raise
+                cur = q  # sealed or merged before or while it was copied: again from where its bytes are now
         source.flush()
         yield source
 
@@ -878,13 +884,15 @@ def moved(p):
 
 
 def read(p) -> bytes:
-    """A pieces row's bytes, as uploaded."""
-    try:
-        return store.of(p["path"]).read(p["path"], p["pos"], p["size"])
-    except (FileNotFoundError, store.MissingObject):
-        if q := moved(p):
-            return read(q)
-        raise
+    """A pieces row's bytes, as uploaded; follows concurrent seal/merge generation moves (bounded)."""
+    cur = p
+    for attempt in range(_MOVED_RETRIES + 1):
+        try:
+            return store.of(cur["path"]).read(cur["path"], cur["pos"], cur["size"])
+        except (FileNotFoundError, store.MissingObject):
+            if attempt >= _MOVED_RETRIES or not (q := moved(cur)):
+                raise
+            cur = q
 
 
 def samples(p, apply_gain: bool = True, *, require_file=False) -> np.ndarray | None:

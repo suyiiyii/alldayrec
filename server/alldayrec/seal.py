@@ -162,13 +162,17 @@ def placed(t, path: str, start_ms: int, size: int, received: int, whole: bool):
 INTENTS = 5  # the uploads under way kept: one may land after the next began (a PUT answered too late)
 
 
+_MAX_SEAL_CONFLICTS = 16  # bounded fresh-generation attempts on cold-dir initial seal key collision
+
+
 def matches(path: str, it: dict, h=False) -> str | bool | None:
     """Verify the remote copy at `path` matches the intent (size and SHA-256). On ETag-backed stores (S3), returns
     its non-empty ETag (raising store.NoETag when missing); on non-ETag stores (cold directory), verifies actual size
-    and SHA-256 content (no xattr) and returns True. Returns None when absent or mismatched."""
+    and SHA-256 content (no xattr) AND re-syncs the full parent directory chain before returning True. Returns None
+    when absent or mismatched."""
     remote = store.of(path) if store.is_remote(path) else store.remote()
     if not getattr(remote, "supports_etag", True):
-        return True if remote.verify(path, it["size"], it["sha256"]) else None
+        return True if remote.verify(path, it["size"], it["sha256"], ensure_durable=True) else None
     h = remote.head(path) if h is False else h
     if h is None or h[:2] != (it["size"], it["sha256"]):
         return None
@@ -226,8 +230,17 @@ def release(path: str, sealed: tuple | None = None):
     store.local().delete(path)
 
 
+def _protected_by_trim(remote_path: str) -> bool:
+    """True when remote_path is still referenced by a pending-purge trim row (24h / backup guard)."""
+    return db.conn().execute(
+        "SELECT 1 FROM trims WHERE state IN ('trimmed', 'purging') AND (path = ? OR copy = ?) LIMIT 1",
+        (remote_path, remote_path),
+    ).fetchone() is not None
+
+
 def _release_stale(path: str):
-    """Delete superseded cold-dir generation files after SQLite has switched every piece away from them."""
+    """Delete superseded cold-dir generation files after SQLite has switched every piece away from them and no
+    pending-purge trim row still requires the original."""
     r = row(path)
     if r is None or not r["stale_objs"]:
         return
@@ -241,6 +254,9 @@ def _release_stale(path: str):
             old_remote = prefix + old_obj
             if audio._audio_path_still_used(old_remote):
                 log.warning("store: %s kept: rows still point at superseded object", old_remote)
+                continue
+            if _protected_by_trim(old_remote):
+                log.info("store: %s kept: protected by pending trim purge", old_remote)
                 continue
             store.remote().delete(old_remote)
             remaining.remove(old_obj)
@@ -257,7 +273,8 @@ def seal(path: str):
         r = row(path)
         if r is None or r["state"] not in ("open", "sealing") or r["state"] == "open" and r["seal_at"] > time.time() * 1000:
             return
-        getattr(store.remote(), "check_ready", lambda: None)()
+        remote = store.remote()
+        getattr(remote, "check_ready", lambda: None)()
         prefix = store.remote_prefix()
         with audio._append:  # from here no piece goes into it (place: its staging file)
             r = row(path)
@@ -270,6 +287,7 @@ def seal(path: str):
                         return
                     if not t.execute("UPDATE store_objects SET state = 'sealing' WHERE path = ? AND state = 'open'", (path,)).rowcount:
                         return
+            r = row(path)
         got = landed(r)
         if got:
             it, etag = got
@@ -282,11 +300,27 @@ def seal(path: str):
                     t.execute("UPDATE store_objects SET state = 'local', intent = NULL WHERE path = ?", (path,))
                 log.error("store: %s is %d bytes, over one PUT's %d: kept on local disk", path, size, store.PUT_MAX)
                 return
-            target = path
+            supports_etag = getattr(remote, "supports_etag", True)
             with open(f, "rb") as h:
-                it = {"size": size, "sha256": store.file_sha(h, size), "target": target}
-                add_intent(path, it)
-                store.remote().write(target, h, it["sha256"])  # only a new key: never over another instance's object
+                sha = store.file_sha(h, size)
+                gen = r["gen"]
+                for attempt in range(1 if supports_etag else _MAX_SEAL_CONFLICTS):
+                    target = path if (supports_etag or gen == 0) else gen_path(path, gen)
+                    it = {"size": size, "sha256": sha, "target": target}
+                    add_intent(path, it)
+                    try:
+                        remote.write(target, h, sha)  # only a new key: never over another instance's object
+                        break
+                    except store.Conflict:
+                        if supports_etag or attempt + 1 >= _MAX_SEAL_CONFLICTS:
+                            raise
+                        # Cold directory has an unknown pre-existing file at target: preserve it and pick a fresh gen.
+                        with audio._append:
+                            with db.tx(durable=True) as t:
+                                t.execute("UPDATE store_objects SET gen = gen + 1 WHERE path = ?", (path,))
+                        gen = row(path)["gen"]
+                        log.warning("store: %s already exists with unknown bytes in cold dir; retrying as %s",
+                                    target, gen_path(path, gen))
             m = matches(target, it)
             if m is None:
                 raise store.Unreachable(f"{path}: the object does not match what was uploaded")

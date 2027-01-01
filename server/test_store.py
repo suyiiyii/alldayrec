@@ -156,6 +156,29 @@ def test_local_keep_min_and_seal_idle_s_precedence():
             seal._resolve_seal_idle_s(bad)
 
 
+def test_server_main_rejects_typo_storage_unconditionally(monkeypatch):
+    """P2-2: A misspelled STORAGE value (e.g. 's33' or 'dirs') must fail fast in server.main() rather than silently
+    disabling sealing because seal.on() is False."""
+    import sys
+    import pytest
+    from alldayrec import server, setup
+
+    for typo in ("s33", "dirs", "object"):
+        monkeypatch.setattr(sys, "argv", ["alldayrec"])
+        monkeypatch.setattr(store, "STORAGE", typo)
+        monkeypatch.setattr(setup, "configure", lambda port, engines: False)
+        for k, v in {
+            "DASHSCOPE_API_KEY": "k",
+            "LLM_BASE_URL": "http://127.0.0.1:9",
+            "LLM_API_KEY": "k",
+            "LLM_MODEL": "m",
+        }.items():
+            monkeypatch.setenv(k, v)
+        assert not seal.on()
+        with pytest.raises(SystemExit, match="STORAGE"):
+            server.main()
+
+
 def test_opendal_exception_mapping_complete(tmp_path, monkeypatch):
     """Every opendal 0.48 exception class inherits directly from Exception; all must map to store.Conflict or
     store.Unreachable (never leaking as unhandled Exception -> HTTP 500)."""

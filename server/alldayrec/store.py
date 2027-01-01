@@ -389,8 +389,6 @@ def check():
         marker = root / COLD_MARKER
         if not marker.is_file():
             raise SystemExit(f"COLD_DIR {cold_dir} is missing mount marker {COLD_MARKER}; mount the drive and create it before starting")
-    elif STORE_IMPL == "opendal" and not importlib.util.find_spec("opendal"):
-        raise SystemExit(OPENDAL_NEEDS)
 
 
 def s3():

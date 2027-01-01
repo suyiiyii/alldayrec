@@ -367,17 +367,34 @@ def purge(now_ms: int, backup_ms: int | None, yes: bool = False) -> dict:
         if store.is_remote(path):
             key = seal.logical_path(path)
             remote = store.of(path)
+            raw_path = store.strip_remote(path)
             if r["state"] == "trimmed":
                 with db.tx(durable=True) as t:  # no more merges into it: a late piece now starts a new hour file
                     o = seal.row(key)
-                    if o is not None and (o["state"] != "sealed" or o["intent"] or o["late_bytes"]
-                                          or (o["obj_path"] or o["path"]) != store.strip_remote(path)
-                                          or (o["size"], o["sha256"]) != (r["size"], r["sha256"])):
-                        log.warning("trim: %s kept: its object changed or is being merged", path)
-                        n["kept"] += 1
-                        continue
-                    t.execute("DELETE FROM store_objects WHERE path = ?", (key,))
-                    t.execute("UPDATE trims SET state = 'purging', backup = ? WHERE path = ?", (backup_ms, path))
+                    intent_targets = {it.get("target") for it in (json.loads(o["intent"]) if o and o["intent"] else [])}
+                    superseded = (
+                        o is not None
+                        and not getattr(remote, "supports_etag", True)
+                        and o["state"] == "sealed"
+                        and (o["obj_path"] or o["path"]) != raw_path
+                        and raw_path not in intent_targets
+                    )
+                    if superseded:
+                        # A newer cold-dir generation already owns this hour in store_objects; retire only the old
+                        # trimmed original and preserve store_objects for the active generation.
+                        stale = [x for x in (json.loads(o["stale_objs"]) if o["stale_objs"] else []) if x != raw_path]
+                        t.execute("UPDATE store_objects SET stale_objs = ? WHERE path = ?",
+                                  (json.dumps(stale) if stale else None, key))
+                        t.execute("UPDATE trims SET state = 'purging', backup = ? WHERE path = ?", (backup_ms, path))
+                    else:
+                        if o is not None and (o["state"] != "sealed" or o["intent"] or o["late_bytes"]
+                                              or (o["obj_path"] or o["path"]) != raw_path
+                                              or (o["size"], o["sha256"]) != (r["size"], r["sha256"])):
+                            log.warning("trim: %s kept: its object changed or is being merged", path)
+                            n["kept"] += 1
+                            continue
+                        t.execute("DELETE FROM store_objects WHERE path = ?", (key,))
+                        t.execute("UPDATE trims SET state = 'purging', backup = ? WHERE path = ?", (backup_ms, path))
             if getattr(remote, "supports_etag", True):
                 got = remote.head(path)
                 same_obj = got is not None and got[:2] == (r["size"], r["sha256"])
@@ -502,15 +519,13 @@ def main():
         else:
             try:
                 with store.media_lock(offline=True), lock():
-                    if seal.on():
-                        store.check()
+                    store.check()
                     db.init()
                     result = enforce_audio_retention(now_ms, require_voiced=True)
             except BlockingIOError:
                 a.error("retention --yes requires an offline tenant (server or upload active)")
         return print(json.dumps(result, ensure_ascii=False))
-    if seal.on():
-        store.check()
+    store.check()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", stream=sys.stderr)
     if o.tenant:
         tenant.enter(next(t for t in tenant.load() if t.id == o.tenant))

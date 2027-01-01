@@ -184,59 +184,113 @@ def test_mount_marker_blocks_unmounted_writes_and_recovers(cold):
 
 
 def test_fsync_before_local_delete_and_nas_dir_fsync_tolerance(cold, monkeypatch):
-    """Cold directory writes fsync parent directories strictly before deleting the hot local file; EINVAL/EOPNOTSUPP
-    on dir fsync (e.g. SMB/CIFS NAS) is tolerated, while EIO aborts and preserves the hot local file."""
+    """P0: Cold directory writes fsync the full parent directory chain strictly before deleting the hot local file;
+    EINVAL/EOPNOTSUPP on dir fsync (e.g. SMB/CIFS NAS) is tolerated, while persistent EIO/EROFS across multiple
+    retries NEVER commits or deletes local copies (neither on seal nor on merge), and recovers once EIO clears."""
+    import os
+    if not store_opendal._POSIX_DIR_FD:
+        pytest.skip("POSIX dir_fd fsync test")
+
     events = []
-    real_sync = store_opendal._sync_cold_dirs
+    real_sync = store_opendal._sync_dir_fds
     real_delete = store.Local.delete
 
-    def spy_sync(dirs):
-        events.append(("dir_fsync", {str(d) for d in dirs}))
-        return real_sync(dirs)
+    def spy_sync(dir_fds):
+        events.append(("dir_fsync", [str(p) for p, _ in dir_fds]))
+        return real_sync(dir_fds)
 
     def spy_delete(self, path):
         events.append(("local_delete", path))
         return real_delete(self, path)
 
-    monkeypatch.setattr(store_opendal, "_sync_cold_dirs", spy_sync)
+    monkeypatch.setattr(store_opendal, "_sync_dir_fds", spy_sync)
     monkeypatch.setattr(store.Local, "delete", spy_delete)
     kept = sealed_hour()
     same(kept)
     kinds = [e[0] for e in events]
     assert "dir_fsync" in kinds and "local_delete" in kinds
     assert kinds.index("dir_fsync") < kinds.index("local_delete"), "directory fsync must precede hot file deletion"
+    # Verify full parent chain up to cold root was synced
+    assert str(cold) in events[kinds.index("dir_fsync")][1]
 
     # Simulate NAS mount returning EOPNOTSUPP on directory fsync: write still succeeds
-    monkeypatch.setattr(store_opendal, "_sync_cold_dirs", real_sync)
+    monkeypatch.setattr(store_opendal, "_sync_dir_fds", real_sync)
     monkeypatch.setattr(store_opendal, "_dir_sync_warned", False)
     h11_ms = H10 + 3600_000
     body11 = tone(1, 600)
     audio.save("phone", h11_ms, body11, "audio/ogg")
 
-    real_store_sync = store.sync_dirs
+    real_fsync = os.fsync
 
-    def eopnotsupp(dirs):
-        if any(cold in (d, *d.parents) for d in dirs):
+    def eopnotsupp(fd):
+        if os.fstat(fd).st_mode & 0o040000:  # directory fd
             raise OSError(errno.EOPNOTSUPP, "Operation not supported")
-        return real_store_sync(dirs)
+        return real_fsync(fd)
 
-    monkeypatch.setattr(store, "sync_dirs", eopnotsupp)
+    monkeypatch.setattr(os, "fsync", eopnotsupp)
     seal.step()
     assert rows()[-1]["path"] == "cold:chunks/phone/2026-10-02/11.ogg"
     assert store_opendal._dir_sync_warned
 
-    # Simulate real EIO on directory fsync: write fails as Unreachable and hot file is NOT deleted
-    def eio(dirs):
-        if any(cold in (d, *d.parents) for d in dirs):
-            raise OSError(errno.EIO, "Input/output error")
-        return real_store_sync(dirs)
-
-    monkeypatch.setattr(store, "sync_dirs", eio)
+    # P0 regression: persistent EIO/EROFS on dir fsync across multiple retries must NEVER commit or delete hot file,
+    # even though the target file already landed on disk with matching size and SHA-256!
+    monkeypatch.setattr(os, "fsync", real_fsync)
     h12_ms = H10 + 7200_000
     h12 = "chunks/phone/2026-10-02/12.ogg"
-    audio.save("phone", h12_ms, tone(1, 700), "audio/ogg")
+    body12 = tone(1, 700)
+    audio.save("phone", h12_ms, body12, "audio/ogg")
+
+    def dir_eio(fd):
+        if os.fstat(fd).st_mode & 0o040000:
+            raise OSError(errno.EIO, "Input/output error")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", dir_eio)
+    for _ in range(3):
+        T().store_retry.clear()
+        seal.step()
+        assert (cold / "local" / h12).is_file(), "file landed before dir fsync failed"
+        assert rows()[-1]["path"] == h12 and (T().recordings / h12).is_file(), \
+            "must NEVER switch DB or delete hot file while parent dir fsync fails"
+        assert obj(h12)["state"] == "sealing" and obj(h12)["intent"] is not None
+
+    # Once EIO clears, retry re-syncs parent chain, commits via landed(), and deletes hot file
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    T().store_retry.clear()
     seal.step()
-    assert rows()[-1]["path"] == h12 and (T().recordings / h12).is_file()
+    assert rows()[-1]["path"] == "cold:" + h12 and not (T().recordings / h12).exists()
+    assert obj(h12)["state"] == "sealed" and audio.read(rows()[-1]) == body12
+
+    # Same P0 protection on late-piece merge: persistent EROFS keeps staging and old generation intact until recovered
+    late12 = h12_ms + 60_000
+    body_late = tone(1, 750)
+    audio.save("phone", late12, body_late, "audio/ogg")
+    staged12 = "staging/chunks/phone/2026-10-02/12.0.ogg"
+    h12_g1 = "chunks/phone/2026-10-02/12.g1.ogg"
+
+    def dir_erofs(fd):
+        if os.fstat(fd).st_mode & 0o040000:
+            raise OSError(errno.EROFS, "Read-only file system")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", dir_erofs)
+    for _ in range(3):
+        T().store_retry.clear()
+        seal.step()
+        assert (cold / "local" / h12_g1).is_file()
+        assert (T().recordings / staged12).is_file(), "staging must NOT be deleted while dir fsync fails"
+        assert (cold / "local" / h12).is_file(), "old generation must NOT be deleted while dir fsync fails"
+        assert rows()[-1]["path"] == staged12
+
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    T().store_retry.clear()
+    seal.step()
+    assert {p["path"] for p in rows() if p["start_ms"] >= h12_ms} == {"cold:" + h12_g1}
+    assert not (T().recordings / staged12).exists() and not (cold / "local" / h12).exists()
+
+    # _sync_cold_dirs must never silently skip a missing required directory
+    with pytest.raises(store.Unreachable):
+        store_opendal._sync_cold_dirs([cold / "nonexistent-required-dir"])
 
 
 def test_generation_merge_multiple_rounds_and_concurrent_reader(cold):
@@ -504,3 +558,243 @@ def test_cold_dir_tenants_apart(cold, tmp_path):
     tenant.enter(a)
     same(kept)
     assert audio.read(p) != other[H10]
+
+
+def test_mid_operation_unmount_no_write_through_and_early_return_checks(cold, tmp_path, monkeypatch):
+    """P1-1: Construction validates marker; read ops never create .alldayrec-tmp; mid-operation unmount / directory
+    swap during write never writes through to empty SSD mountpoint; mid-op unmount on read/head/verify/delete
+    (including missing-key early returns) raises store.Unreachable; remounting rebuilds handle cleanly."""
+    if not store_opendal._POSIX_DIR_FD:
+        pytest.skip("POSIX dir_fd mount-handle test")
+    # 1. Construction rejects missing marker immediately
+    unmounted = tmp_path / "unmounted-dir"
+    unmounted.mkdir()
+    with pytest.raises(store.Unreachable, match="marker missing"):
+        store_opendal.OpenDALDirStore(unmounted)
+    assert not (unmounted / ".alldayrec-tmp").exists()
+
+    # 2. Read / head / verify / delete on a clean cold dir NEVER create .alldayrec-tmp
+    s = store.cold()
+    assert not (cold / ".alldayrec-tmp").exists()
+    assert s.head("cold:chunks/none.ogg") is None
+    assert not s.verify("cold:chunks/none.ogg", 1, "0" * 64)
+    assert s.read("cold:chunks/none.ogg", 0, 0) == b""
+    s.delete("cold:chunks/none.ogg")
+    assert not (cold / ".alldayrec-tmp").exists(), "read/head/verify/delete must never create .alldayrec-tmp"
+
+    # 3. Write succeeds, then simulate mid-write mountpoint swap (drive unmounted -> empty SSD dir at same path)
+    s.write("cold:chunks/a.ogg", b"alpha")
+    assert (cold / "local/chunks/a.ogg").is_file()
+
+    moved_hdd = tmp_path / "detached-hdd"
+    real_open_chain = s._open_dir_chain
+    swapped = []
+
+    def swap_mid_write(op_fd, dir_parts, *, create):
+        if create and not swapped:
+            swapped.append(True)
+            cold.rename(moved_hdd)
+            cold.mkdir()  # empty SSD mountpoint at original path!
+        return real_open_chain(op_fd, dir_parts, create=create)
+
+    monkeypatch.setattr(s, "_open_dir_chain", swap_mid_write)
+    with pytest.raises(store.Unreachable):
+        s.write("cold:chunks/b.ogg", b"beta-never-on-ssd")
+    assert list(cold.rglob("*")) == [], "ZERO files or dirs may ever be written into the empty SSD mountpoint!"
+
+    # Restore HDD mount: handle rebuilds automatically on remount
+    cold.rmdir()
+    moved_hdd.rename(cold)
+    monkeypatch.setattr(s, "_open_dir_chain", real_open_chain)
+    s.write("cold:chunks/c.ogg", b"gamma-after-remount")
+    assert s.read("cold:chunks/c.ogg", 0, 19) == b"gamma-after-remount"
+
+    # 4. Mid-operation unmount during read / head / verify / delete (including missing-key early returns!)
+    for op_name, fn in (
+        ("read-zero", lambda: s.read("cold:chunks/c.ogg", 0, 0)),
+        ("read-missing", lambda: s.read("cold:chunks/missing.ogg", 0, 5)),
+        ("head-missing", lambda: s.head("cold:chunks/missing.ogg")),
+        ("verify-missing", lambda: s.verify("cold:chunks/missing.ogg", 5, "0" * 64)),
+        ("delete-missing", lambda: s.delete("cold:chunks/missing.ogg")),
+        ("read-hit", lambda: s.read("cold:chunks/c.ogg", 0, 5)),
+        ("head-hit", lambda: s.head("cold:chunks/c.ogg")),
+        ("delete-hit", lambda: s.delete("cold:chunks/c.ogg")),
+    ):
+        if not (cold / store.COLD_MARKER).exists():
+            (cold / store.COLD_MARKER).write_text("mounted\n")
+        if op_name == "delete-hit" and not (cold / "local/chunks/c.ogg").exists():
+            s.write("cold:chunks/c.ogg", b"gamma-after-remount")
+        real_acq = s._acquire_mount
+
+        def drop_marker_after_acquire():
+            op_fd, mid = real_acq()
+            (cold / store.COLD_MARKER).unlink()
+            return op_fd, mid
+
+        monkeypatch.setattr(s, "_acquire_mount", drop_marker_after_acquire)
+        with pytest.raises(store.Unreachable, match="unmounted|marker|mount"):
+            fn()
+        monkeypatch.setattr(s, "_acquire_mount", real_acq)
+        (cold / store.COLD_MARKER).write_text("mounted\n")
+
+
+def test_trim_pending_purge_protected_across_late_merge(cold, monkeypatch):
+    """P1-2: After trim.apply_one marks 10.ogg as 'trimmed' (pending 24h / backup purge), a late piece merging
+    into 10.g1.ogg must NOT delete 10.ogg prematurely; later trim.purge() retires only 10.ogg while keeping
+    10.g1.ogg and its store_objects metadata intact."""
+    monkeypatch.setattr(infer, "StreamVad", EnergyVad)
+    for i in range(6):
+        assert audio.save("phone", H10 + i * 10_000, tone(10) if i == 0 else silence(10), "audio/ogg") > 9.9
+    db.conn().execute("UPDATE pieces SET received_ms = start_ms")
+    seal.step()
+    assert {p["path"] for p in rows()} == {"cold:" + HOUR}
+
+    db.put_kv("finalized_to:phone", dt.datetime.fromtimestamp(H10 / 1000 + 3600).isoformat())
+    out = io.StringIO()
+    trim.vad((0, 1), int(time.time() * 1000), out)
+    vads = {v["path"]: v for v in map(json.loads, out.getvalue().splitlines())}
+    (h,) = [x for x in trim.plan(vads, int(time.time() * 1000)) if x["path"] == "cold:" + HOUR]
+    assert trim.apply_one(h)
+    copy_path = trim.copy_of("cold:" + HOUR)
+    assert (cold / "local" / HOUR).is_file(), "original must remain until backup-gated purge"
+
+    # Before 24h/backup purge, a late piece arrives and merges into 10.g1.ogg
+    late_ms = H10 + 90_000
+    late_body = tone(2, 820)
+    audio.save("phone", late_ms, late_body, "audio/ogg")
+    seal.step()
+
+    assert (cold / "local" / HOUR_G1).is_file(), "late merge created new generation 10.g1.ogg"
+    assert (cold / "local" / HOUR).is_file(), "trimmed original 10.ogg MUST stay protected before 24h/backup purge"
+    assert obj(HOUR)["obj_path"] == HOUR_G1
+    assert rows()[-1]["path"] == "cold:" + HOUR_G1 and audio.read(rows()[-1]) == late_body
+
+    # Repeated seal.step() / sweep() still must NOT delete protected 10.ogg
+    seal.sweep()
+    seal.step()
+    assert (cold / "local" / HOUR).is_file()
+
+    # Now 24h + backup confirmation passes: trim.purge() retires ONLY 10.ogg and preserves 10.g1.ogg + store_objects!
+    assert purge() == {"purged": 1, "kept": 0, "waiting": 0}
+    assert not (cold / "local" / HOUR).exists(), "purged trimmed original deleted"
+    assert (cold / "local" / HOUR_G1).is_file(), "active generation 10.g1.ogg preserved"
+    o = obj(HOUR)
+    assert o["state"] == "sealed" and o["obj_path"] == HOUR_G1 and o["stale_objs"] is None
+    assert {p["path"] for p in rows()} == {copy_path, "cold:" + HOUR_G1}
+    assert audio.read(rows()[-1]) == late_body
+
+    # Subsequent late piece still merges cleanly onto preserved 10.g1.ogg -> 10.g2.ogg
+    late2_ms = H10 + 120_000
+    late2_body = tone(2, 920)
+    audio.save("phone", late2_ms, late2_body, "audio/ogg")
+    seal.step()
+    assert obj(HOUR)["obj_path"] == HOUR_G2 and (cold / "local" / HOUR_G2).is_file()
+    assert not (cold / "local" / HOUR_G1).exists()
+    assert audio.read(rows()[-1]) == late2_body
+
+
+def test_initial_seal_conflict_preserves_unknown_file_and_uses_fresh_gen(cold):
+    """P1-3: If an unknown file with the exact same byte length (different content) already exists at 10.ogg,
+    initial seal preserves the unknown file, seals to fresh 10.g1.ogg without looping forever, and cleans hot file."""
+    body = tone(2, 440)
+    audio.save("phone", H10, body, "audio/ogg")
+    unknown = b"U" * len(body)
+    assert len(unknown) == len(body) and unknown != body
+    existing = cold / "local" / HOUR
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_bytes(unknown)
+
+    seal.step()
+    assert existing.read_bytes() == unknown, "unknown pre-existing file must be preserved untouched"
+    assert rows()[0]["path"] == "cold:" + HOUR_G1
+    assert obj(HOUR)["state"] == "sealed" and obj(HOUR)["obj_path"] == HOUR_G1
+    assert not (T().recordings / HOUR).exists()
+    assert audio.read(rows()[0]) == body
+
+
+def test_consecutive_generation_moves_read_and_snapshot_retry(cold, monkeypatch):
+    """P2-1: Consecutive double generation switches (10.ogg -> 10.g1.ogg -> 10.g2.ogg) succeed in audio.read() and
+    audio.piece_file() (resetting output between retries), and final_parity.snapshot() retries consistently when a
+    concurrent merge deletes an old generation between index query and file download."""
+    import final_parity
+
+    kept = sealed_hour()
+    stale = rows()[0]  # points to cold:...10.ogg
+    assert stale["path"] == "cold:" + HOUR
+
+    # Simulate two consecutive generation switches during audio.read() and audio.piece_file()
+    late1 = H10 + 60_000
+    kept[late1] = tone(2, 620)
+    audio.save("phone", late1, kept[late1], "audio/ogg")
+    seal.step()  # 10.ogg -> 10.g1.ogg
+
+    late2 = H10 + 120_000
+    kept[late2] = tone(2, 740)
+    audio.save("phone", late2, kept[late2], "audio/ogg")
+
+    # Hook read() so reading 10.g1.ogg triggers merge to 10.g2.ogg (forcing a 2nd hop!)
+    real_read = store_opendal.OpenDALDirStore.read
+    triggered = []
+
+    def move_again_on_g1(self, path, pos, size):
+        if path == "cold:" + HOUR_G1 and not triggered:
+            triggered.append(True)
+            seal.step()  # deletes 10.g1.ogg, creates 10.g2.ogg
+        return real_read(self, path, pos, size)
+
+    monkeypatch.setattr(store_opendal.OpenDALDirStore, "read", move_again_on_g1)
+    assert audio.read(stale) == kept[H10]
+    assert (cold / "local" / HOUR_G2).is_file() and not (cold / "local" / HOUR_G1).exists()
+
+    # Also test audio.piece_file() resetting output across 2 mid-copy chunk moves
+    monkeypatch.setattr(audio, "COPY_BYTES", 500)
+    late3 = H10 + 180_000
+    kept[late3] = tone(2, 860)
+    audio.save("phone", late3, kept[late3], "audio/ogg")
+    stale_g2 = rows()[0]
+    assert stale_g2["path"] == "cold:" + HOUR_G2
+    hops = []
+
+    def move_mid_piece_file(self, path, pos, size):
+        if pos > 0 and len(hops) == 0:
+            hops.append(1)
+            seal.step()  # 10.g2 -> 10.g3 mid-copy!
+            late4 = H10 + 240_000
+            kept[late4] = tone(2, 960)
+            audio.save("phone", late4, kept[late4], "audio/ogg")
+        elif pos > 0 and len(hops) == 1:
+            hops.append(2)
+            seal.step()  # 10.g3 -> 10.g4 mid-copy!
+        return real_read(self, path, pos, size)
+
+    monkeypatch.setattr(store_opendal.OpenDALDirStore, "read", move_mid_piece_file)
+    with audio.piece_file(stale_g2) as src:
+        src.seek(0)
+        assert src.read() == kept[H10]
+    assert len(hops) == 2
+
+    # final_parity.snapshot() retries consistently when a concurrent merge deletes the old generation mid-export
+    monkeypatch.setattr(store_opendal.OpenDALDirStore, "read", real_read)
+    late5 = H10 + 300_000
+    kept[late5] = tone(2, 1060)
+    audio.save("phone", late5, kept[late5], "audio/ogg")
+    real_sealed = final_parity.sealed
+    snap_race = []
+
+    def race_once(c, store_path, recordings, path):
+        if not snap_race:
+            snap_race.append(True)
+            seal.step()  # switches generation and deletes old path right before download!
+        return real_sealed(c, store_path, recordings, path)
+
+    monkeypatch.setattr(final_parity, "sealed", race_once)
+    buf = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(buf))
+    final_parity.snapshot(str(T().db), str(T().recordings), "phone", "2026-10-02T09:00", "2026-10-02T11:00")
+    sys.stdout.flush()
+    assert snap_race == [True]
+    with tarfile.open(fileobj=io.BytesIO(buf.getvalue())) as tf:
+        pcs = json.loads(tf.extractfile("pieces.json").read())["pieces"]
+        for p in pcs:
+            raw = tf.extractfile(f"recordings/{p['path']}").read()
+            assert raw[p["pos"]:p["pos"] + p["size"]] == kept[p["start_ms"]]
