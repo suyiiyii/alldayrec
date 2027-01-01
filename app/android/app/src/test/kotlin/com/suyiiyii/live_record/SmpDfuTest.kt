@@ -344,6 +344,10 @@ class SmpDfuTest {
         private val disconnectAtUploadChunk: Int? = null,
         private val timeoutAtUploadChunk: Int? = null,
         private val disconnectOnReset: Boolean = true,
+        private val disconnectBeforeResetWriteCommit: Boolean = false,
+        private val delayedDisconnectAfterResetMs: Long? = null,
+        private val advanceClock: ((Long) -> Unit)? = null,
+        private val onWaitForDisconnect: (() -> Unit)? = null,
     ) : SmpGattTransport {
         private sealed class FakeEvent {
             class Data(val bytes: ByteArray) : FakeEvent()
@@ -353,12 +357,14 @@ class SmpDfuTest {
         private val rxReassembler = SmpReassembler()
         private val notifyQueue = ArrayDeque<FakeEvent>()
         private var disconnected = false
+        private var waitingResetDisconnectElapsedMs = 0L
 
         var uploadPackets = 0
         var firstUploadDataLen = -1
         var receivedBytes = ByteArray(0)
         var stateWriteCalls = mutableListOf<Pair<ByteArray, Boolean>>()
         var resetCalls = 0
+        var waitForDisconnectCalls = 0
         private var uploadedHash: ByteArray? = preloadedSlot1Hash
         private var slot1Pending = false
         private var slot1Permanent = false
@@ -366,6 +372,13 @@ class SmpDfuTest {
         override fun writeChunk(chunk: ByteArray) {
             if (disconnected) throw SmpDisconnectedException("link dropped")
             assertTrue("Uplink write chunk exceeds ATT MTU-3", chunk.size <= SmpDfu.attPayloadSize(mtu))
+            if (disconnectBeforeResetWriteCommit && chunk.size >= SmpDfu.HEADER_SIZE) {
+                val hdr = runCatching { SmpHeader.decode(chunk) }.getOrNull()
+                if (hdr != null && hdr.group == SmpDfu.GROUP_OS && hdr.commandId == SmpDfu.CMD_OS_RESET) {
+                    disconnected = true
+                    throw SmpDisconnectedException("link dropped before Reset write commit")
+                }
+            }
             val fullFrame = rxReassembler.feed(chunk) ?: return
             handleRequest(fullFrame)
         }
@@ -382,6 +395,28 @@ class SmpDfuTest {
                     throw SmpDisconnectedException("link dropped")
                 }
             }
+        }
+
+        override fun waitForDisconnect(timeoutMs: Long): Boolean {
+            waitForDisconnectCalls++
+            onWaitForDisconnect?.invoke()
+            if (disconnected) return true
+            val delay = delayedDisconnectAfterResetMs
+            if (delay != null) {
+                val step = minOf(timeoutMs, delay - waitingResetDisconnectElapsedMs)
+                if (step > 0) {
+                    waitingResetDisconnectElapsedMs += step
+                    advanceClock?.invoke(step)
+                }
+                if (waitingResetDisconnectElapsedMs >= delay) {
+                    disconnected = true
+                    return true
+                }
+                return false
+            }
+            // Peripheral never disconnects: consume full remaining timeout on fake monotonic clock.
+            advanceClock?.invoke(timeoutMs)
+            return false
         }
 
         private fun handleRequest(frameBytes: ByteArray) {
@@ -850,6 +885,484 @@ class SmpDfuTest {
         )
         val incEx = assertThrowsSmp { SmpDfu.extractPackage(incompleteZip, "LR-R2C", "20270101.120000-abcdef0", null) }
         assertEquals("zip", incEx.code)
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. P1-1: OS Reset commit-state & 15s remote disconnect wait (all 4 orders)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun resetFourOrderingsCommitAndDisconnectWait() {
+        val img = validVectorImage("valid_basic")
+
+        // (1) Reply first, then delayed remote disconnect after 500 ms -> SUCCESS;
+        //     keeps busy=true and GATT open while waiting, marks dfuDone & bleFw only after disconnect.
+        run {
+            var nowMs = 1000L
+            var busy = false
+            var gattClosed = false
+            var busyDuringWait = false
+            var gattOpenDuringWait = false
+            var savedFw: String? = null
+            var lastState: String? = null
+            var finishedDfu = 0
+            var relinked = 0
+            val peripheral = FakeSmpPeripheral(
+                mtu = 247,
+                preloadedSlot1Hash = img.mcubootHash,
+                disconnectOnReset = false,
+                delayedDisconnectAfterResetMs = 500L,
+                advanceClock = { nowMs += it },
+                onWaitForDisconnect = {
+                    busyDuringWait = busy
+                    gattOpenDuringWait = !gattClosed
+                    assertNull("bleFw must not be written before remote disconnect", savedFw)
+                },
+            )
+            val log = DfuLog("LR-R2C-1234", "old", "new-ver", img.bytes.size, img.fileSha256Hex, 90, out = { _, _, _, _ -> })
+            SmpDfu.runManagedUpgrade(
+                image = img,
+                log = log,
+                setState = { lastState = it["code"] as String },
+                setBusy = { busy = it },
+                onCompleteVersion = { savedFw = it },
+                finishDfu = { finishedDfu++ },
+                relink = { relinked++ },
+                connectAndRun = { onReady, runClient ->
+                    onReady()
+                    try {
+                        runClient(peripheral)
+                    } finally {
+                        gattClosed = true
+                    }
+                },
+                clientFactory = { t -> SmpClient(t, clockMs = { nowMs }) },
+            )
+            assertTrue("Must stay busy while waiting for remote disconnect", busyDuringWait)
+            assertTrue("Must keep GATT open while waiting for remote disconnect", gattOpenDuringWait)
+            assertEquals(1, peripheral.waitForDisconnectCalls)
+            assertEquals(1500L, nowMs)
+            assertEquals("dfuDone", lastState)
+            assertEquals("new-ver", savedFw)
+            assertFalse(busy)
+            assertTrue(gattClosed)
+            assertEquals(1, finishedDfu)
+            assertEquals(1, relinked)
+        }
+
+        // (2) Reply first, NO disconnect within 15 s -> FAILURE (reset_no_disconnect),
+        //     must NOT mark dfuDone or persist bleFw, must still clean up after 15 s.
+        run {
+            var nowMs = 2000L
+            var busy = false
+            var savedFw: String? = null
+            var lastState: String? = null
+            var finishedDfu = 0
+            var relinked = 0
+            val peripheral = FakeSmpPeripheral(
+                mtu = 247,
+                preloadedSlot1Hash = img.mcubootHash,
+                disconnectOnReset = false,
+                delayedDisconnectAfterResetMs = null,
+                advanceClock = { nowMs += it },
+            )
+            val log = DfuLog("LR-R2C-1234", "old", "new-ver", img.bytes.size, img.fileSha256Hex, 90, out = { _, _, _, _ -> })
+            SmpDfu.runManagedUpgrade(
+                image = img,
+                log = log,
+                setState = { lastState = it["code"] as String },
+                setBusy = { busy = it },
+                onCompleteVersion = { savedFw = it },
+                finishDfu = { finishedDfu++ },
+                relink = { relinked++ },
+                connectAndRun = { onReady, runClient ->
+                    onReady()
+                    runClient(peripheral)
+                },
+                clientFactory = { t -> SmpClient(t, clockMs = { nowMs }) },
+            )
+            assertEquals("Must wait full 15s monotonic deadline", 2000L + SmpDfu.TIMEOUT_RESET_DISCONNECT_MS, nowMs)
+            assertEquals("dfuFailed", lastState)
+            assertNull("Must NOT persist bleFw when device never disconnected", savedFw)
+            assertFalse(busy)
+            assertEquals(1, finishedDfu)
+            assertEquals(1, relinked)
+        }
+
+        // (3) Disconnect BEFORE Reset write commits -> FAILURE (must NOT swallow disconnect).
+        run {
+            var savedFw: String? = null
+            var lastState: String? = null
+            var finishedDfu = 0
+            var relinked = 0
+            val peripheral = FakeSmpPeripheral(
+                mtu = 247,
+                preloadedSlot1Hash = img.mcubootHash,
+                disconnectBeforeResetWriteCommit = true,
+            )
+            val log = DfuLog("LR-R2C-1234", "old", "new-ver", img.bytes.size, img.fileSha256Hex, 90, out = { _, _, _, _ -> })
+            SmpDfu.runManagedUpgrade(
+                image = img,
+                log = log,
+                setState = { lastState = it["code"] as String },
+                setBusy = {},
+                onCompleteVersion = { savedFw = it },
+                finishDfu = { finishedDfu++ },
+                relink = { relinked++ },
+                connectAndRun = { onReady, runClient ->
+                    onReady()
+                    runClient(peripheral)
+                },
+            )
+            assertEquals(0, peripheral.resetCalls)
+            assertEquals("dfuFailed", lastState)
+            assertNull("Must NOT persist bleFw on pre-commit disconnect", savedFw)
+            assertEquals(1, finishedDfu)
+            assertEquals(1, relinked)
+        }
+
+        // (4) Reset write commits, then remote disconnects immediately without reply -> SUCCESS.
+        run {
+            var savedFw: String? = null
+            var lastState: String? = null
+            var finishedDfu = 0
+            var relinked = 0
+            val peripheral = FakeSmpPeripheral(
+                mtu = 247,
+                preloadedSlot1Hash = img.mcubootHash,
+                disconnectOnReset = true,
+            )
+            val log = DfuLog("LR-R2C-1234", "old", "new-ver", img.bytes.size, img.fileSha256Hex, 90, out = { _, _, _, _ -> })
+            SmpDfu.runManagedUpgrade(
+                image = img,
+                log = log,
+                setState = { lastState = it["code"] as String },
+                setBusy = {},
+                onCompleteVersion = { savedFw = it },
+                finishDfu = { finishedDfu++ },
+                relink = { relinked++ },
+                connectAndRun = { onReady, runClient ->
+                    onReady()
+                    runClient(peripheral)
+                },
+            )
+            assertEquals(1, peripheral.resetCalls)
+            assertEquals(0, peripheral.waitForDisconnectCalls)
+            assertEquals("dfuDone", lastState)
+            assertEquals("new-ver", savedFw)
+            assertEquals(1, finishedDfu)
+            assertEquals(1, relinked)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. P1-2: Positive Legacy DFU ZIP validation (blocks Nordic start on bad/mixed)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun legacyPositiveValidationAcceptsRealLegacyAndRejectsCrossChannelMixedOrCorruptBeforeNordic() {
+        val img = validVectorImage("valid_basic")
+
+        fun tryLegacyFlow(payload: ByteArray): Pair<String?, Boolean> {
+            var nordicStarted = false
+            return try {
+                SmpDfu.validateLegacyDfuPackage(payload)
+                nordicStarted = true
+                null to nordicStarted
+            } catch (e: SmpException) {
+                e.code to nordicStarted
+            }
+        }
+
+        // Valid real legacy DFU package (transport omitted & transport="legacy_dfu")
+        val realLegacyZip = makeZip(
+            mapOf(
+                "manifest.json" to """{"manifest":{"application":{"bin_file":"zephyr.bin","dat_file":"zephyr.dat"}}}""".toByteArray(),
+                "zephyr.bin" to byteArrayOf(0x00, 0x20, 0x00, 0x20, 0x01, 0x02),
+                "zephyr.dat" to byteArrayOf(0x10, 0x20, 0x30),
+            ),
+        )
+        assertEquals(null to true, tryLegacyFlow(realLegacyZip))
+
+        val explicitLegacyZip = makeZip(
+            mapOf(
+                "manifest.json" to """{"transport":"legacy_dfu","manifest":{"application":{"bin_file":"zephyr.bin","dat_file":"zephyr.dat"}}}""".toByteArray(),
+                "zephyr.bin" to byteArrayOf(0x00, 0x20, 0x00, 0x20),
+                "zephyr.dat" to byteArrayOf(0x10, 0x20),
+            ),
+        )
+        assertEquals(null to true, tryLegacyFlow(explicitLegacyZip))
+
+        // Cross-channel & mixed packages MUST return transportMismatch and NEVER start Nordic
+        assertEquals("transportMismatch" to false, tryLegacyFlow(img.bytes))
+
+        val smpZip = makeZip(
+            mapOf(
+                "manifest.json" to """{"transport":"mcumgr_smp","files":[{"file":"app.bin"}]}""".toByteArray(),
+                "app.bin" to img.bytes,
+            ),
+        )
+        assertEquals("transportMismatch" to false, tryLegacyFlow(smpZip))
+
+        val mixedZip = makeZip(
+            mapOf(
+                "manifest.json" to """{"manifest":{"application":{"bin_file":"app.bin","dat_file":"app.dat"}},"files":[{"file":"app.bin"}]}""".toByteArray(),
+                "app.bin" to byteArrayOf(1, 2, 3, 4),
+                "app.dat" to byteArrayOf(5, 6),
+            ),
+        )
+        assertEquals("transportMismatch" to false, tryLegacyFlow(mixedZip))
+
+        val unknownTransportZip = makeZip(
+            mapOf(
+                "manifest.json" to """{"transport":"future_ota","manifest":{"application":{"bin_file":"app.bin","dat_file":"app.dat"}}}""".toByteArray(),
+                "app.bin" to byteArrayOf(1, 2, 3, 4),
+                "app.dat" to byteArrayOf(5, 6),
+            ),
+        )
+        assertEquals("transportMismatch" to false, tryLegacyFlow(unknownTransportZip))
+
+        val mcubootDisguisedAsLegacyZip = makeZip(
+            mapOf(
+                "manifest.json" to """{"manifest":{"application":{"bin_file":"zephyr.bin","dat_file":"zephyr.dat"}}}""".toByteArray(),
+                "zephyr.bin" to img.bytes,
+                "zephyr.dat" to byteArrayOf(1, 2, 3),
+            ),
+        )
+        assertEquals("transportMismatch" to false, tryLegacyFlow(mcubootDisguisedAsLegacyZip))
+
+        // Corrupted / unreadable / incomplete packages MUST return zip and NEVER start Nordic
+        assertEquals("zip" to false, tryLegacyFlow(byteArrayOf()))
+        assertEquals("zip" to false, tryLegacyFlow("not a zip".toByteArray()))
+        assertEquals("zip" to false, tryLegacyFlow(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0xFF.toByte(), 0xFF.toByte())))
+
+        val missingManifestZip = makeZip(mapOf("zephyr.bin" to byteArrayOf(1, 2, 3)))
+        assertEquals("zip" to false, tryLegacyFlow(missingManifestZip))
+
+        val badJsonZip = makeZip(mapOf("manifest.json" to "{not-json".toByteArray()))
+        assertEquals("zip" to false, tryLegacyFlow(badJsonZip))
+
+        val missingAppZip = makeZip(mapOf("manifest.json" to """{"manifest":{}}""".toByteArray()))
+        assertEquals("zip" to false, tryLegacyFlow(missingAppZip))
+
+        val missingDatZip = makeZip(
+            mapOf(
+                "manifest.json" to """{"manifest":{"application":{"bin_file":"zephyr.bin","dat_file":"zephyr.dat"}}}""".toByteArray(),
+                "zephyr.bin" to byteArrayOf(1, 2, 3, 4),
+            ),
+        )
+        assertEquals("zip" to false, tryLegacyFlow(missingDatZip))
+
+        val traversalLegacyZip = makeZip(
+            mapOf(
+                "manifest.json" to """{"manifest":{"application":{"bin_file":"../zephyr.bin","dat_file":"zephyr.dat"}}}""".toByteArray(),
+                "zephyr.dat" to byteArrayOf(1, 2),
+            ),
+        )
+        assertEquals("zip" to false, tryLegacyFlow(traversalLegacyZip))
+
+        // Duplicate manifest.json entry in ZIP (patch placeholder name in raw ZIP bytes to bypass ZipOutputStream guard)
+        val rawTwoManifests = makeZip(
+            mapOf(
+                "manifest.json" to """{"manifest":{"application":{"bin_file":"a.bin","dat_file":"a.dat"}}}""".toByteArray(),
+                "manif2st.json" to """{"transport":"mcumgr_smp"}""".toByteArray(),
+                "a.bin" to byteArrayOf(1, 2, 3, 4),
+                "a.dat" to byteArrayOf(5, 6),
+            ),
+        )
+        val dupManifestZip = String(rawTwoManifests, Charsets.ISO_8859_1)
+            .replace("manif2st.json", "manifest.json")
+            .toByteArray(Charsets.ISO_8859_1)
+        assertEquals("zip" to false, tryLegacyFlow(dupManifestZip))
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. P1-3: Post-takeDfu() handoff, log I/O exception, and thread start failure
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun postTakeDfuCleanupRunsExactlyOnceOnLogIoAndThreadStartFailures() {
+        val img = validVectorImage("valid_basic")
+
+        // (1) DfuLog construction throws IOException before worker handoff
+        run {
+            var busy = true
+            var finishedDfu = 0
+            var relinked = 0
+            var lastState: String? = null
+            var threw = false
+            try {
+                SmpDfu.launchWithOwnershipHandoff(
+                    setState = { lastState = it["code"] as String },
+                    setBusy = { busy = it },
+                    finishDfu = { finishedDfu++ },
+                    relink = { relinked++ },
+                ) {
+                    throw java.io.IOException("disk full writing DfuLog")
+                }
+            } catch (_: java.io.IOException) {
+                threw = true
+            }
+            assertTrue(threw)
+            assertEquals("dfuFailed", lastState)
+            assertFalse(busy)
+            assertEquals(1, finishedDfu)
+            assertEquals(1, relinked)
+        }
+
+        // (2) Worker thread start throws AND log.fail() also throws IOException:
+        //     shared cleanupOnce guarantees busy=false, finishDfu(), relink() each execute EXACTLY once.
+        run {
+            var busy = true
+            var finishedDfu = 0
+            var relinked = 0
+            var lastState: String? = null
+            var logCalls = 0
+            val throwingLog = DfuLog("LR-R2C-1234", "old", "new", img.bytes.size, img.fileSha256Hex, 80, out = { _, _, _, _ ->
+                logCalls++
+                if (logCalls > 1) throw java.io.IOException("log sink I/O error")
+            })
+            var threw = false
+            try {
+                SmpDfu.launchWithOwnershipHandoff(
+                    setState = { lastState = it["code"] as String },
+                    setBusy = { busy = it },
+                    finishDfu = { finishedDfu++ },
+                    relink = { relinked++ },
+                ) { cleanupOnce ->
+                    SmpDfu.startManagedWorker(
+                        image = img,
+                        log = throwingLog,
+                        setState = { lastState = it["code"] as String },
+                        setBusy = { busy = it },
+                        onCompleteVersion = {},
+                        finishDfu = { finishedDfu++ },
+                        relink = { relinked++ },
+                        connectAndRun = { _, _ -> fail("worker should not have started") },
+                        cleanupOnce = cleanupOnce,
+                        startThread = { throw OutOfMemoryError("unable to create native thread") },
+                    )
+                }
+            } catch (_: OutOfMemoryError) {
+                threw = true
+            }
+            assertTrue(threw)
+            assertEquals("dfuFailed", lastState)
+            assertFalse(busy)
+            assertEquals(1, finishedDfu)
+            assertEquals(1, relinked)
+        }
+
+        // (3) Worker runs and log.done() / log.progress() throw IOException:
+        //     must NOT block dfuDone state or cleanup; cleanup still runs EXACTLY once.
+        run {
+            var busy = true
+            var finishedDfu = 0
+            var relinked = 0
+            var lastState: String? = null
+            var logCalls = 0
+            val throwingLog = DfuLog("LR-R2C-1234", "old", "new", img.bytes.size, img.fileSha256Hex, 80, out = { _, _, _, _ ->
+                logCalls++
+                if (logCalls > 1) throw java.io.IOException("log I/O broken during run")
+            })
+            SmpDfu.launchWithOwnershipHandoff(
+                setState = { lastState = it["code"] as String },
+                setBusy = { busy = it },
+                finishDfu = { finishedDfu++ },
+                relink = { relinked++ },
+            ) { cleanupOnce ->
+                SmpDfu.startManagedWorker(
+                    image = img,
+                    log = throwingLog,
+                    setState = { lastState = it["code"] as String },
+                    setBusy = { busy = it },
+                    onCompleteVersion = {},
+                    finishDfu = { finishedDfu++ },
+                    relink = { relinked++ },
+                    connectAndRun = { onReady, runClient ->
+                        onReady()
+                        runClient(FakeSmpPeripheral(mtu = 247))
+                    },
+                    cleanupOnce = cleanupOnce,
+                    startThread = { r -> r.run() }, // synchronous handoff in test
+                )
+            }
+            assertEquals("dfuDone", lastState)
+            assertFalse(busy)
+            assertEquals(1, finishedDfu)
+            assertEquals(1, relinked)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Unsigned 64-bit bounds checks (prevent 64 -> 32 truncation)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun rejectsOutOfRangeUint64FieldsWithoutLow32Truncation() {
+        // CBOR uint64 with high bit set (>= 2^63)
+        val exCbor = assertThrowsSmp { SmpCbor.decode(SmpDfu.fromHex("1b8000000000000000")) }
+        assertEquals("bad_cbor", exCbor.code)
+
+        // SMP v1 rc = 2^32 (0x1_0000_0000L): toInt() would truncate to 0! Must throw smp_error.
+        val exRc = assertThrowsSmp { SmpDfu.checkSmpError(mapOf("rc" to 0x1_0000_0000L)) }
+        assertEquals("smp_error", exRc.code)
+
+        // SMP v2 err.rc = 2^32: toInt() would truncate to 0! Must throw smp_error.
+        val exV2Rc = assertThrowsSmp { SmpDfu.checkSmpError(mapOf("err" to mapOf("group" to 1L, "rc" to 0x1_0000_0000L))) }
+        assertEquals("smp_error", exV2Rc.code)
+
+        // SMP v2 err.group > 0xFFFF: must throw bad_frame.
+        val exGroup = assertThrowsSmp { SmpDfu.checkSmpError(mapOf("err" to mapOf("group" to 0x1_0001L, "rc" to 0L))) }
+        assertEquals("bad_frame", exGroup.code)
+
+        // Image State Read slot = 0x1_0000_0001L (low 32 bits == 1) -> must reject as bad_frame!
+        val spoofedSlotTransport = object : SmpGattTransport {
+            override val mtu = 247
+            private val q = ArrayDeque<ByteArray>()
+            override fun writeChunk(chunk: ByteArray) {
+                val (hdr, _) = SmpFrame.decode(chunk)
+                val body = mapOf(
+                    "images" to listOf(
+                        mapOf(
+                            "slot" to 0x1_0000_0001L,
+                            "hash" to ByteArray(32) { 0x11 },
+                            "active" to true,
+                            "confirmed" to true,
+                        ),
+                    ),
+                )
+                q.addLast(SmpFrame.encode(SmpDfu.SMP_VER_V2, hdr.op + 1, hdr.group, hdr.seq, hdr.commandId, body))
+            }
+            override fun readNotifyChunk(timeoutMs: Long): ByteArray? = q.pollFirst()
+            override fun waitForDisconnect(timeoutMs: Long): Boolean = true
+        }
+        val exSlot = assertThrowsSmp { SmpClient(spoofedSlotTransport).readImageState() }
+        assertEquals("bad_frame", exSlot.code)
+
+        // Image Upload off = 0x1_0000_0040L (low 32 bits == 64) -> must reject as invalid_offset!
+        val img = validVectorImage("valid_basic")
+        val spoofedOffTransport = object : SmpGattTransport {
+            override val mtu = 247
+            private val q = ArrayDeque<ByteArray>()
+            override fun writeChunk(chunk: ByteArray) {
+                val (hdr, _) = SmpFrame.decode(chunk)
+                val body: Map<String, Any?> = if (hdr.commandId == SmpDfu.CMD_IMAGE_STATE) {
+                    mapOf(
+                        "images" to listOf(
+                            mapOf("slot" to 0, "hash" to ByteArray(32) { 0x10 }, "active" to true, "confirmed" to true, "bootable" to true),
+                        ),
+                    )
+                } else {
+                    mapOf("off" to 0x1_0000_0040L, "rc" to 0L)
+                }
+                q.addLast(SmpFrame.encode(SmpDfu.SMP_VER_V2, hdr.op + 1, hdr.group, hdr.seq, hdr.commandId, body))
+            }
+            override fun readNotifyChunk(timeoutMs: Long): ByteArray? = q.pollFirst()
+            override fun waitForDisconnect(timeoutMs: Long): Boolean = true
+        }
+        val exOff = assertThrowsSmp { SmpClient(spoofedOffTransport).upgrade(img) }
+        assertEquals("invalid_offset", exOff.code)
     }
 
     private fun assertThrowsSmp(block: () -> Unit): SmpException {

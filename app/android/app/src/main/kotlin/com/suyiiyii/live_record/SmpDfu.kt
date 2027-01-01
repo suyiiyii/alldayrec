@@ -22,6 +22,7 @@ import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipInputStream
 
 /** Machine-readable exception raised by the pure-Kotlin MCUboot/SMP client (docs/PROTOCOLS.md §10). */
@@ -431,6 +432,8 @@ interface SmpGattTransport {
     val mtu: Int
     fun writeChunk(chunk: ByteArray)
     fun readNotifyChunk(timeoutMs: Long): ByteArray?
+    /** Waits up to [timeoutMs] for remote disconnect on this same connection; returns true once disconnected. */
+    fun waitForDisconnect(timeoutMs: Long): Boolean
 }
 
 /** Pure-Kotlin SMP/MCUmgr AB dual-slot OTA state machine (docs/PROTOCOLS.md §10.3). */
@@ -439,6 +442,7 @@ class SmpClient(
     private val version: Int = SmpDfu.SMP_VER_V2,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val maxFrameBytes: Int = SmpDfu.DEFAULT_MAX_UPLINK_FRAME_BYTES,
+    private val resetDisconnectTimeoutMs: Long = SmpDfu.TIMEOUT_RESET_DISCONNECT_MS,
 ) {
     private var nextSeq = 1
     private val reassembler = SmpReassembler()
@@ -470,15 +474,34 @@ class SmpClient(
     fun confirmImage(hash: ByteArray): List<SmpImageSlot> = writeImageState(hash, confirm = true)
 
     fun reset() {
-        // Firmware may reboot and drop BLE immediately before the OS Reset response arrives.
-        exchange(
+        // Distinguish pre-commit disconnect (error) from post-commit disconnect (expected reboot):
+        // if the device disconnects before all Reset write chunks are committed, exchange() throws.
+        // If the device acknowledges Reset before rebooting (e.g. ~0.5 s later after closing storage),
+        // stay on the same GATT connection and wait up to resetDisconnectTimeoutMs (monotonic) for remote disconnect.
+        val rsp = exchange(
             op = SmpDfu.OP_WRITE_REQ,
             group = SmpDfu.GROUP_OS,
             commandId = SmpDfu.CMD_OS_RESET,
             body = emptyMap(),
             timeoutMs = SmpDfu.TIMEOUT_NORMAL_MS,
-            allowDisconnect = true,
+            allowDisconnectAfterCommit = true,
         )
+        if (rsp == null) {
+            return
+        }
+        val deadline = clockMs() + resetDisconnectTimeoutMs
+        while (true) {
+            val remaining = deadline - clockMs()
+            if (remaining <= 0L) {
+                throw SmpException(
+                    "reset_no_disconnect",
+                    "Device acknowledged OS Reset but did not disconnect within ${resetDisconnectTimeoutMs / 1000}s",
+                )
+            }
+            if (transport.waitForDisconnect(remaining)) {
+                return
+            }
+        }
     }
 
     /** Executes the safe AB dual-slot upgrade:
@@ -553,15 +576,18 @@ class SmpClient(
                 timeoutMs = timeout,
             ) ?: throw SmpException("disconnected", "Disconnected during Image Upload at offset $offset")
 
-            val nextOffNum = rsp["off"] as? Number
-                ?: throw SmpException("bad_frame", "Missing off in Image Upload response")
-            val nextOff = nextOffNum.toInt()
-            if (nextOff < 0 || nextOff > total || nextOff <= offset) {
+            val nextOffRaw = rsp["off"]
+            if (nextOffRaw !is Byte && nextOffRaw !is Short && nextOffRaw !is Int && nextOffRaw !is Long) {
+                throw SmpException("bad_frame", "Missing or non-integer off in Image Upload response")
+            }
+            val nextOffLong = (nextOffRaw as Number).toLong()
+            if (nextOffLong < 0L || nextOffLong > total.toLong() || nextOffLong <= offset.toLong()) {
                 throw SmpException(
                     "invalid_offset",
-                    "Invalid upload offset $nextOff (previous=$offset, total=$total)",
+                    "Invalid upload offset $nextOffLong (previous=$offset, total=$total)",
                 )
             }
+            val nextOff = nextOffLong.toInt()
 
             if (nextOff == total) {
                 when (val matchVal = rsp["match"]) {
@@ -585,7 +611,7 @@ class SmpClient(
         commandId: Int,
         body: Map<String, Any?>,
         timeoutMs: Long,
-        allowDisconnect: Boolean = false,
+        allowDisconnectAfterCommit: Boolean = false,
     ): Map<String, Any?>? {
         val seq = nextSeq and 0xFF
         nextSeq = (nextSeq + 1) and 0xFF
@@ -593,12 +619,12 @@ class SmpClient(
         val expectedRspOp = op + 1
 
         reassembler.reset()
+        // Never swallow disconnects while committing request write chunks.
         for (chunk in SmpDfu.fragmentFrame(frame, transport.mtu)) {
             try {
                 transport.writeChunk(chunk)
             } catch (e: SmpDisconnectedException) {
-                if (allowDisconnect) return null
-                throw SmpException("disconnected", e.message ?: "BLE disconnected")
+                throw SmpException("disconnected", e.message ?: "BLE disconnected before request commit")
             }
         }
 
@@ -611,7 +637,7 @@ class SmpClient(
             val notify = try {
                 transport.readNotifyChunk(remaining)
             } catch (e: SmpDisconnectedException) {
-                if (allowDisconnect) return null
+                if (allowDisconnectAfterCommit) return null
                 throw SmpException("disconnected", e.message ?: "BLE disconnected")
             } ?: throw SmpException("timeout", "SMP response timed out (group=$group id=$commandId seq=$seq)")
 
@@ -631,7 +657,7 @@ class SmpClient(
             ?: throw SmpException("bad_frame", "Missing images list in Image State response")
         return rawImages.map { item ->
             val m = item as? Map<*, *> ?: throw SmpException("bad_frame", "Invalid image slot entry")
-            val slot = (m["slot"] as? Number)?.toInt() ?: throw SmpException("bad_frame", "Missing slot number")
+            val slot = SmpDfu.requireUnsignedInt(m["slot"], "slot", maxValue = 0xFFFF)
             val hash = m["hash"] as? ByteArray ?: throw SmpException("bad_frame", "Missing slot hash")
             SmpImageSlot(
                 slot = slot,
@@ -678,6 +704,7 @@ object SmpDfu {
 
     const val TIMEOUT_NORMAL_MS = 10_000L
     const val TIMEOUT_FIRST_UPLOAD_MS = 20_000L
+    const val TIMEOUT_RESET_DISCONNECT_MS = 15_000L
 
     const val MCUBOOT_MAGIC = 0x96F3B83DL
     const val MCUBOOT_HEADER_MIN_SIZE = 32
@@ -738,22 +765,52 @@ object SmpDfu {
         return maxOf(minData, (budget / 8) * 8)
     }
 
-    /** Checks SMP v1 (`rc != 0`) and SMP v2 (`err.rc != 0`) error bodies. */
-    fun checkSmpError(body: Map<String, Any?>) {
-        val rc = (body["rc"] as? Number)?.toInt()
-        if (rc != null && rc != 0) {
-            throw SmpException("smp_error", "SMP error rc=$rc", errorCode = rc)
+    /** Validates that [value] is an integer within `0..maxValue` before narrowing to Int (no 64->32 truncation). */
+    internal fun requireUnsignedInt(value: Any?, field: String, maxValue: Int = Int.MAX_VALUE): Int {
+        if (value !is Byte && value !is Short && value !is Int && value !is Long) {
+            throw SmpException("bad_frame", "Missing or non-integer $field in SMP response")
         }
-        val err = body["err"] as? Map<*, *>
-        if (err != null) {
-            val errRc = (err["rc"] as? Number)?.toInt()
-            if (errRc != null && errRc != 0) {
-                val errGroup = (err["group"] as? Number)?.toInt()
-                throw SmpException(
-                    "smp_error",
-                    "SMP v2 error group=${errGroup ?: "?"} rc=$errRc",
-                    errorCode = errRc,
-                )
+        val v = (value as Number).toLong()
+        if (v < 0L || v > maxValue.toLong()) {
+            throw SmpException("bad_frame", "Out-of-range $field=$v in SMP response")
+        }
+        return v.toInt()
+    }
+
+    /** Checks SMP v1 (`rc != 0`) and SMP v2 (`err.rc != 0`) error bodies without 64-to-32 bit truncation. */
+    fun checkSmpError(body: Map<String, Any?>) {
+        if (body.containsKey("rc") && body["rc"] != null) {
+            val rcRaw = body["rc"]
+            if (rcRaw !is Byte && rcRaw !is Short && rcRaw !is Int && rcRaw !is Long) {
+                throw SmpException("bad_frame", "Non-integer rc in SMP response")
+            }
+            val rcLong = (rcRaw as Number).toLong()
+            if (rcLong != 0L) {
+                val rcInt = if (rcLong in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) rcLong.toInt() else null
+                throw SmpException("smp_error", "SMP error rc=$rcLong", errorCode = rcInt)
+            }
+        }
+        if (body.containsKey("err") && body["err"] != null) {
+            val err = body["err"] as? Map<*, *>
+                ?: throw SmpException("bad_frame", "Non-map err in SMP response")
+            if (err.containsKey("group") && err["group"] != null) {
+                requireUnsignedInt(err["group"], "err.group", maxValue = 0xFFFF)
+            }
+            if (err.containsKey("rc") && err["rc"] != null) {
+                val errRcRaw = err["rc"]
+                if (errRcRaw !is Byte && errRcRaw !is Short && errRcRaw !is Int && errRcRaw !is Long) {
+                    throw SmpException("bad_frame", "Non-integer err.rc in SMP response")
+                }
+                val errRcLong = (errRcRaw as Number).toLong()
+                if (errRcLong != 0L) {
+                    val errGroup = (err["group"] as? Number)?.toLong()
+                    val errRcInt = if (errRcLong in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) errRcLong.toInt() else null
+                    throw SmpException(
+                        "smp_error",
+                        "SMP v2 error group=${errGroup ?: "?"} rc=$errRcLong",
+                        errorCode = errRcInt,
+                    )
+                }
             }
         }
     }
@@ -850,17 +907,114 @@ object SmpDfu {
         return out
     }
 
-    /** Returns true if [payload] is a raw MCUboot `.bin` or a `.zip` whose `manifest.json` declares `mcumgr_smp`
-     *  (or an NCS `files` list without legacy `manifest`), preventing accidental cross-channel flash onto a legacy device. */
-    fun looksLikeMcubootPackage(payload: ByteArray): Boolean {
-        if (hasMcubootMagic(payload)) return true
-        if (!looksLikeZip(payload)) return false
-        return runCatching {
-            val manifestBytes = readSingleZipEntry(payload, "manifest.json", MAX_MANIFEST_BYTES) ?: return false
-            val obj = JSONObject(String(manifestBytes, Charsets.UTF_8))
-            val transport = obj.optString("transport", "")
-            transport == TRANSPORT_MCUMGR || (obj.has("files") && !obj.has("manifest"))
-        }.getOrDefault(false)
+    /** Positively validates a Legacy Adafruit/Nordic DFU ZIP package before [Ownership.takeDfu] and Nordic launch.
+     *  Requires: unique readable `manifest.json`, no top-level `files`, `transport` omitted or `"legacy_dfu"`,
+     *  `manifest.application` pointing to existing safe `bin_file` and `dat_file`, and `bin_file` not carrying
+     *  MCUboot image magic. Cross-channel/mixed packages throw `SmpException("transportMismatch", ...)`;
+     *  corrupted/unreadable packages throw `SmpException("zip", ...)`. */
+    fun validateLegacyDfuPackage(payload: ByteArray) {
+        if (payload.isEmpty() || payload.size > MAX_IMAGE_BYTES) {
+            throw SmpException("zip", "Legacy DFU package size invalid (${payload.size} bytes)")
+        }
+        if (hasMcubootMagic(payload)) {
+            throw SmpException("transportMismatch", "Raw MCUboot image cannot be flashed over $TRANSPORT_LEGACY")
+        }
+        if (!looksLikeZip(payload)) {
+            throw SmpException("zip", "Legacy DFU package is not a valid ZIP archive")
+        }
+        val entries = readZipEntriesSafe(payload)
+        val manifestBytes = entries["manifest.json"]
+            ?: throw SmpException("zip", "Legacy DFU ZIP missing manifest.json")
+        val manifest = try {
+            JSONObject(String(manifestBytes, Charsets.UTF_8))
+        } catch (e: Exception) {
+            throw SmpException("zip", "Invalid legacy DFU manifest.json: ${e.message}")
+        }
+
+        if (manifest.has("transport") && !manifest.isNull("transport")) {
+            val mTransport = manifest.opt("transport") as? String
+                ?: throw SmpException("zip", "Legacy DFU manifest transport must be a string")
+            if (mTransport != TRANSPORT_LEGACY) {
+                throw SmpException(
+                    "transportMismatch",
+                    "ZIP manifest transport is $mTransport, expected $TRANSPORT_LEGACY",
+                )
+            }
+        }
+        if (manifest.has("files")) {
+            throw SmpException("transportMismatch", "Ambiguous manifest with files list cannot run on $TRANSPORT_LEGACY")
+        }
+
+        val inner = manifest.optJSONObject("manifest")
+            ?: throw SmpException("zip", "Legacy DFU manifest.json requires manifest.application")
+        val app = inner.optJSONObject("application")
+            ?: throw SmpException("zip", "Legacy DFU manifest.json requires manifest.application")
+        val binFile = (app.opt("bin_file") as? String)?.takeIf { isSafeZipPath(it) }
+            ?: throw SmpException("zip", "Legacy DFU manifest requires valid bin_file")
+        val datFile = (app.opt("dat_file") as? String)?.takeIf { isSafeZipPath(it) }
+            ?: throw SmpException("zip", "Legacy DFU manifest requires valid dat_file")
+        val binBytes = entries[binFile]
+            ?: throw SmpException("zip", "Legacy DFU bin_file $binFile missing from ZIP")
+        val datBytes = entries[datFile]
+            ?: throw SmpException("zip", "Legacy DFU dat_file $datFile missing from ZIP")
+        if (binBytes.isEmpty() || binBytes.size > MAX_IMAGE_BYTES) {
+            throw SmpException("zip", "Legacy DFU bin_file size invalid")
+        }
+        if (datBytes.isEmpty() || datBytes.size > MAX_MANIFEST_BYTES) {
+            throw SmpException("zip", "Legacy DFU dat_file size invalid")
+        }
+        if (hasMcubootMagic(binBytes)) {
+            throw SmpException("transportMismatch", "Legacy DFU bin_file carries MCUboot magic")
+        }
+    }
+
+    /** Convenience helper: true when [payload] is rejected as cross-channel MCUboot/SMP on the legacy DFU path. */
+    fun looksLikeMcubootPackage(payload: ByteArray): Boolean = try {
+        validateLegacyDfuPackage(payload)
+        false
+    } catch (e: SmpException) {
+        e.code == "transportMismatch"
+    }
+
+    private fun readZipEntriesSafe(payload: ByteArray): LinkedHashMap<String, ByteArray> {
+        val entries = LinkedHashMap<String, ByteArray>()
+        var totalUncompressed = 0L
+        try {
+            ZipInputStream(ByteArrayInputStream(payload)).use { zis ->
+                var entry = zis.nextEntry
+                var count = 0
+                while (entry != null) {
+                    count++
+                    if (count > MAX_ZIP_ENTRIES) {
+                        throw SmpException("zip", "ZIP archive contains too many entries")
+                    }
+                    val name = entry.name
+                    if (!isSafeZipPath(name)) {
+                        throw SmpException("zip", "Unsafe ZIP entry path: $name")
+                    }
+                    if (!entry.isDirectory) {
+                        if (entries.containsKey(name)) {
+                            throw SmpException("zip", "Duplicate ZIP entry: $name")
+                        }
+                        val limit = if (name == "manifest.json") MAX_MANIFEST_BYTES else MAX_IMAGE_BYTES
+                        val bytes = readLimitedStream(zis, limit) { added ->
+                            totalUncompressed += added
+                            if (totalUncompressed > MAX_IMAGE_BYTES.toLong() + MAX_MANIFEST_BYTES.toLong()) {
+                                throw SmpException("zip", "ZIP uncompressed size limit exceeded")
+                            }
+                        }
+                        entries[name] = bytes
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+        } catch (e: SmpException) {
+            throw e
+        } catch (e: Exception) {
+            throw SmpException("zip", "Corrupted or unreadable ZIP archive: ${e.message}")
+        }
+        return entries
     }
 
     /** Extracts and strictly validates an MCUboot `.bin` or SMP `.zip` firmware package per docs/PROTOCOLS.md §10.4. */
@@ -893,37 +1047,7 @@ object SmpDfu {
         expectedModel: String?,
         expectedVersion: String?,
     ): McubootImage {
-        val entries = LinkedHashMap<String, ByteArray>()
-        var totalUncompressed = 0L
-        ZipInputStream(ByteArrayInputStream(payload)).use { zis ->
-            var entry = zis.nextEntry
-            var count = 0
-            while (entry != null) {
-                count++
-                if (count > MAX_ZIP_ENTRIES) {
-                    throw SmpException("zip", "ZIP archive contains too many entries")
-                }
-                val name = entry.name
-                if (!isSafeZipPath(name)) {
-                    throw SmpException("zip", "Unsafe ZIP entry path: $name")
-                }
-                if (!entry.isDirectory) {
-                    if (entries.containsKey(name)) {
-                        throw SmpException("zip", "Duplicate ZIP entry: $name")
-                    }
-                    val limit = if (name == "manifest.json") MAX_MANIFEST_BYTES else MAX_IMAGE_BYTES
-                    val bytes = readLimitedStream(zis, limit) { added ->
-                        totalUncompressed += added
-                        if (totalUncompressed > MAX_IMAGE_BYTES.toLong() + MAX_MANIFEST_BYTES.toLong()) {
-                            throw SmpException("zip", "ZIP uncompressed size limit exceeded")
-                        }
-                    }
-                    entries[name] = bytes
-                }
-                zis.closeEntry()
-                entry = zis.nextEntry
-            }
-        }
+        val entries = readZipEntriesSafe(payload)
 
         val manifestBytes = entries["manifest.json"]
             ?: throw SmpException("zip", "SMP ZIP missing manifest.json")
@@ -957,8 +1081,8 @@ object SmpDfu {
         for (i in 0 until files.length()) {
             val item = files.optJSONObject(i) ?: continue
             val idxObj = if (item.has("image_index")) item.get("image_index") else 0
-            if (idxObj is Boolean) continue
-            if ((idxObj as? Number)?.toInt() == 0) primary.add(item)
+            if (idxObj is Boolean || (idxObj !is Int && idxObj !is Long)) continue
+            if ((idxObj as Number).toLong() == 0L) primary.add(item)
         }
         if (primary.size != 1) {
             throw SmpException("zip", "MCUboot manifest must contain exactly one image_index=0 entry")
@@ -1014,23 +1138,6 @@ object SmpDfu {
             data[0] == 0x3D.toByte() && data[1] == 0xB8.toByte() &&
             data[2] == 0xF3.toByte() && data[3] == 0x96.toByte()
 
-    private fun readSingleZipEntry(payload: ByteArray, targetName: String, maxBytes: Int): ByteArray? {
-        ZipInputStream(ByteArrayInputStream(payload)).use { zis ->
-            var entry = zis.nextEntry
-            var count = 0
-            while (entry != null) {
-                count++
-                if (count > MAX_ZIP_ENTRIES) return null
-                if (!entry.isDirectory && entry.name == targetName) {
-                    return readLimitedStream(zis, maxBytes) {}
-                }
-                zis.closeEntry()
-                entry = zis.nextEntry
-            }
-        }
-        return null
-    }
-
     private fun readLimitedStream(
         input: java.io.InputStream,
         maxBytes: Int,
@@ -1065,8 +1172,38 @@ object SmpDfu {
         }
     }
 
+    /** Guards all post-[Ownership.takeDfu] initialization (DfuLog, temp files, worker/service launch) until
+     *  the background runner has successfully taken ownership. Guarantees [setBusy](false), [finishDfu], and [relink]
+     *  run exactly once even if logging or launch throws. */
+    internal fun launchWithOwnershipHandoff(
+        setState: (Map<String, Any?>) -> Unit,
+        setBusy: (Boolean) -> Unit,
+        finishDfu: () -> Unit,
+        relink: () -> Unit,
+        prepareAndStart: (cleanupOnce: () -> Unit) -> Unit,
+    ) {
+        val cleaned = AtomicBoolean(false)
+        val cleanupOnce: () -> Unit = {
+            if (cleaned.compareAndSet(false, true)) {
+                runCatching { setBusy(false) }
+                runCatching { finishDfu() }
+                runCatching { relink() }
+            }
+        }
+        var handedOff = false
+        try {
+            prepareAndStart(cleanupOnce)
+            handedOff = true
+        } catch (t: Throwable) {
+            runCatching { setState(say("dfuFailed", "detail" to (t.message ?: "$t"))) }
+            throw t
+        } finally {
+            if (!handedOff) cleanupOnce()
+        }
+    }
+
     /** Executes an SMP upgrade with guaranteed state/log/ownership/relink teardown on every exit path.
-     *  Extracted so JVM unit tests can assert cleanup guarantees under success, errors, timeouts, and disconnects. */
+     *  Log I/O errors never abort cleanup. Extracted so JVM unit tests can assert cleanup guarantees. */
     internal fun runManagedUpgrade(
         image: McubootImage,
         log: DfuLog?,
@@ -1076,7 +1213,17 @@ object SmpDfu {
         finishDfu: () -> Unit,
         relink: () -> Unit,
         connectAndRun: (onConnected: () -> Unit, runClient: (SmpGattTransport) -> Unit) -> Unit,
+        cleanupOnce: (() -> Unit)? = null,
+        clientFactory: (SmpGattTransport) -> SmpClient = { SmpClient(it) },
     ) {
+        val localCleaned = AtomicBoolean(false)
+        val doCleanup = cleanupOnce ?: {
+            if (localCleaned.compareAndSet(false, true)) {
+                runCatching { setBusy(false) }
+                runCatching { finishDfu() }
+                runCatching { relink() }
+            }
+        }
         setState(say("dfuPreparing"))
         setBusy(true)
         try {
@@ -1084,79 +1231,116 @@ object SmpDfu {
             connectAndRun(
                 {
                     setState(say("dfuStarting"))
-                    log?.reached("boot")
+                    runCatching { log?.reached("boot") }
                 },
                 { transport ->
-                    val client = SmpClient(transport)
+                    val client = clientFactory(transport)
                     client.upgrade(
                         image = image,
-                        onStage = { stage -> log?.reached(stage) },
+                        onStage = { stage -> runCatching { log?.reached(stage) } },
                         onProgress = { pct, kbps ->
                             val rounded = Math.round(kbps * 10) / 10.0
                             setState(say("dfuProgress", "pct" to pct, "kbps" to rounded))
-                            log?.progress(pct, kbps)
+                            runCatching { log?.progress(pct, kbps) }
                         },
                     )
                 },
             )
-            log?.done()
+            runCatching { log?.done() }
             setState(say("dfuDone"))
-            log?.let { onCompleteVersion(it.to) }
+            log?.let { runCatching { onCompleteVersion(it.to) } }
         } catch (e: SmpException) {
-            log?.fail(e.errorCode, e.message)
+            runCatching { log?.fail(e.errorCode, e.message) }
             setState(say("dfuFailed", "detail" to e.message))
             Log.w("live-record", "smp dfu failed [${e.code}]: ${e.message}")
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             val detail = e.message ?: "$e"
-            log?.fail(null, detail)
+            runCatching { log?.fail(null, detail) }
             setState(say("dfuFailed", "detail" to detail))
             Log.w("live-record", "smp dfu failed: $detail", e)
         } finally {
-            setBusy(false)
-            finishDfu()
-            relink()
+            doCleanup()
+        }
+    }
+
+    /** Creates and starts the SMP worker thread with full pre-handoff exception protection. */
+    internal fun startManagedWorker(
+        image: McubootImage,
+        log: DfuLog?,
+        setState: (Map<String, Any?>) -> Unit,
+        setBusy: (Boolean) -> Unit,
+        onCompleteVersion: (String) -> Unit,
+        finishDfu: () -> Unit,
+        relink: () -> Unit,
+        connectAndRun: (onConnected: () -> Unit, runClient: (SmpGattTransport) -> Unit) -> Unit,
+        cleanupOnce: (() -> Unit)? = null,
+        startThread: (Runnable) -> Unit = { r -> Thread(r, "smp-dfu").start() },
+    ) {
+        val localCleaned = AtomicBoolean(false)
+        val doCleanup = cleanupOnce ?: {
+            if (localCleaned.compareAndSet(false, true)) {
+                runCatching { setBusy(false) }
+                runCatching { finishDfu() }
+                runCatching { relink() }
+            }
+        }
+        setState(say("dfuPreparing"))
+        setBusy(true)
+        var handedOff = false
+        try {
+            startThread(
+                Runnable {
+                    runManagedUpgrade(
+                        image = image,
+                        log = log,
+                        setState = setState,
+                        setBusy = setBusy,
+                        onCompleteVersion = onCompleteVersion,
+                        finishDfu = finishDfu,
+                        relink = relink,
+                        connectAndRun = connectAndRun,
+                        cleanupOnce = doCleanup,
+                    )
+                },
+            )
+            handedOff = true
+        } catch (e: Throwable) {
+            val detail = e.message ?: "thread start failed"
+            runCatching { log?.fail(null, detail) }
+            runCatching { setState(say("dfuFailed", "detail" to detail)) }
+            Log.w("live-record", "smp dfu worker start failed: $detail", e)
+            throw e
+        } finally {
+            if (!handedOff) doCleanup()
         }
     }
 
     /** Starts an asynchronous BLE SMP/MCUmgr OTA session to [address].
      *  Caller must already have validated model/transport/battery/SHA-256 and acquired [Ownership.takeDfu]. */
     @SuppressLint("MissingPermission")
-    fun start(ctx: Context, address: String, name: String, image: McubootImage) {
+    fun start(ctx: Context, address: String, name: String, image: McubootImage, cleanupOnce: (() -> Unit)? = null) {
         val prefs = RecordingAccount.prefs(ctx)
         val session = RecordingAccount.epoch(ctx)
         val activeLog = Dfu.log
-        Dfu.state = say("dfuPreparing")
-        Dfu.busy = true
         Log.i("live-record", "smp dfu ${image.version} (${image.bytes.size} B, hash ${image.mcubootHashHex.take(8)}) to $name ($address)")
-
-        val worker = Thread({
-            runManagedUpgrade(
-                image = image,
-                log = activeLog,
-                setState = { Dfu.state = it },
-                setBusy = { Dfu.busy = it },
-                onCompleteVersion = { ver -> prefs.edit().putString("bleFw", ver).apply() },
-                finishDfu = { Ownership.finishDfu() },
-                relink = { if (RecordingAccount.epoch(ctx) == session) RecorderService.relink(ctx) },
-                connectAndRun = { onReady, runClient ->
-                    val sessionRunner = AndroidBleSmpSession(ctx, address)
-                    sessionRunner.use {
-                        sessionRunner.open()
-                        onReady()
-                        runClient(sessionRunner)
-                    }
-                },
-            )
-        }, "smp-dfu")
-        try {
-            worker.start()
-        } catch (e: Throwable) {
-            activeLog?.fail(null, e.message ?: "thread start failed")
-            Dfu.state = say("dfuFailed", "detail" to (e.message ?: "thread start failed"))
-            Dfu.busy = false
-            Ownership.finishDfu()
-            if (RecordingAccount.epoch(ctx) == session) RecorderService.relink(ctx)
-        }
+        startManagedWorker(
+            image = image,
+            log = activeLog,
+            setState = { Dfu.state = it },
+            setBusy = { Dfu.busy = it },
+            onCompleteVersion = { ver -> prefs.edit().putString("bleFw", ver).apply() },
+            finishDfu = { Ownership.finishDfu() },
+            relink = { if (RecordingAccount.epoch(ctx) == session) RecorderService.relink(ctx) },
+            connectAndRun = { onReady, runClient ->
+                val sessionRunner = AndroidBleSmpSession(ctx, address)
+                sessionRunner.use {
+                    sessionRunner.open()
+                    onReady()
+                    runClient(sessionRunner)
+                }
+            },
+            cleanupOnce = cleanupOnce,
+        )
     }
 
     /** Single-use Android BLE GATT session for SMP Write-Without-Response + Notify transport. */
@@ -1172,6 +1356,7 @@ object SmpDfu {
 
         private val notifications = LinkedBlockingQueue<NotifyItem>()
         private val connectedFuture = CompletableFuture<Unit>()
+        private val disconnectedFuture = CompletableFuture<Unit>()
         @Volatile private var mtuFuture: CompletableFuture<Int>? = null
         @Volatile private var servicesFuture: CompletableFuture<Unit>? = null
         @Volatile private var descriptorFuture: CompletableFuture<Unit>? = null
@@ -1189,6 +1374,7 @@ object SmpDfu {
                     connectedFuture.complete(Unit)
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                     disconnected = true
+                    disconnectedFuture.complete(Unit)
                     val err = SmpDisconnectedException("BLE disconnected (status=$status)")
                     connectedFuture.completeExceptionally(err)
                     mtuFuture?.completeExceptionally(err)
@@ -1308,6 +1494,19 @@ object SmpDfu {
             return when (item) {
                 is NotifyItem.Data -> item.bytes
                 is NotifyItem.Disconnected -> throw SmpDisconnectedException("BLE disconnected (status=${item.status})")
+            }
+        }
+
+        override fun waitForDisconnect(timeoutMs: Long): Boolean {
+            if (disconnected) return true
+            if (timeoutMs <= 0L) return false
+            return try {
+                disconnectedFuture.get(timeoutMs, TimeUnit.MILLISECONDS)
+                true
+            } catch (_: java.util.concurrent.TimeoutException) {
+                false
+            } catch (_: Exception) {
+                disconnected
             }
         }
 

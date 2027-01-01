@@ -711,25 +711,63 @@ class MainActivity : FlutterActivity() {
                         }
                         if (!Ownership.takeDfu()) result.error("permission_denied", null, null)
                         else {
-                            val events = DeviceLog.channel()
-                            Dfu.log = DfuLog(Ble.tag(p.getString("bleName", null) ?: model!!), p.getString("bleFw", null),
-                                             call.argument<String>("version") ?: "?", parsed.bytes.size, sha, call.argument<Int>("battery"),
-                                             out = { d, t, l, f -> events.app(d, "dfu", t, l, f) },
-                                             allowLowBattery = allowLowBattery)
-                            SmpDfu.start(this, addr!!, p.getString("bleName", null) ?: model!!, parsed); result.success(null)
+                            val session = RecordingAccount.epoch(this)
+                            try {
+                                SmpDfu.launchWithOwnershipHandoff(
+                                    setState = { Dfu.state = it },
+                                    setBusy = { Dfu.busy = it },
+                                    finishDfu = { Ownership.finishDfu() },
+                                    relink = { if (RecordingAccount.epoch(this) == session) RecorderService.relink(this) },
+                                ) { cleanupOnce ->
+                                    val events = DeviceLog.channel()
+                                    Dfu.log = DfuLog(Ble.tag(p.getString("bleName", null) ?: model!!), p.getString("bleFw", null),
+                                                     call.argument<String>("version") ?: "?", parsed.bytes.size, sha, call.argument<Int>("battery"),
+                                                     out = { d, t, l, f -> events.app(d, "dfu", t, l, f) },
+                                                     allowLowBattery = allowLowBattery)
+                                    SmpDfu.start(this, addr!!, p.getString("bleName", null) ?: model!!, parsed, cleanupOnce)
+                                }
+                                result.success(null)
+                            } catch (e: Throwable) {
+                                val detail = e.message ?: "$e"
+                                result.error("dfuFailed", detail, say("dfuFailed", "detail" to detail))
+                            }
                         }
-                    } else if (SmpDfu.looksLikeMcubootPackage(zip)) {
-                        val mismatch = say("transportMismatch", "want" to SmpDfu.TRANSPORT_MCUMGR, "device" to devTransport)
-                        result.error("transportMismatch", null, mismatch)
-                    } else if (!Ownership.takeDfu()) result.error("permission_denied", null, null)
-                    else {  // refusal() checked both
-                        val f = File(cacheDir, "$model.zip").apply { writeBytes(zip) }
-                        val events = DeviceLog.channel()
-                        Dfu.log = DfuLog(Ble.tag(p.getString("bleName", null) ?: model!!), p.getString("bleFw", null),
-                                         call.argument<String>("version") ?: "?", zip.size, sha, call.argument<Int>("battery"),
-                                         out = { d, t, l, f -> events.app(d, "dfu", t, l, f) },
-                                         allowLowBattery = allowLowBattery)
-                        Dfu.start(this, addr!!, p.getString("bleName", null) ?: model!!, f); result.success(null)
+                    } else {
+                        try {
+                            SmpDfu.validateLegacyDfuPackage(zip)
+                        } catch (e: SmpException) {
+                            if (e.code == "transportMismatch") {
+                                val mismatch = say("transportMismatch", "want" to SmpDfu.TRANSPORT_MCUMGR, "device" to devTransport)
+                                result.error("transportMismatch", e.message, mismatch)
+                            } else {
+                                result.error("zip", e.message, say("zip", "detail" to e.message))
+                            }
+                            return@setMethodCallHandler
+                        }
+                        if (!Ownership.takeDfu()) result.error("permission_denied", null, null)
+                        else {  // refusal() and positive legacy ZIP validation passed
+                            val session = RecordingAccount.epoch(this)
+                            try {
+                                SmpDfu.launchWithOwnershipHandoff(
+                                    setState = { Dfu.state = it },
+                                    setBusy = { Dfu.busy = it },
+                                    finishDfu = { Ownership.finishDfu() },
+                                    relink = { if (RecordingAccount.epoch(this) == session) RecorderService.relink(this) },
+                                ) { _ ->
+                                    val f = File(cacheDir, "$model.zip").apply { writeBytes(zip) }
+                                    val events = DeviceLog.channel()
+                                    Dfu.log = DfuLog(Ble.tag(p.getString("bleName", null) ?: model!!), p.getString("bleFw", null),
+                                                     call.argument<String>("version") ?: "?", zip.size, sha, call.argument<Int>("battery"),
+                                                     out = { d, t, l, f -> events.app(d, "dfu", t, l, f) },
+                                                     allowLowBattery = allowLowBattery)
+                                    Dfu.start(this, addr!!, p.getString("bleName", null) ?: model!!, f)
+                                }
+                                result.success(null)
+                            } catch (e: Throwable) {
+                                val detail = e.message ?: "$e"
+                                result.error("dfuFailed", detail, say("dfuFailed", "detail" to detail))
+                            }
+                        }
                     }
                 }
                 "app" -> result.success(packageManager.getPackageInfo(packageName, 0).longVersionCode)  // this build
