@@ -172,7 +172,15 @@ static int n_erase(uint32_t sector)
     return op(0x06) ?: xfer(c, 4, NULL, 0, NULL, 0) ?: wait_ready(600, true);
 }
 
-static const struct nor_ops ops = {n_read, n_program, n_erase};
+static int n_erase_block(uint32_t addr)
+{
+    const uint8_t c[4] = {0xD8, (uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr};
+    wake();
+    /* 64 KB Block Erase (D8h): typical 150-250 ms, max 2-3 s over temperature and wear. */
+    return op(0x06) ?: xfer(c, 4, NULL, 0, NULL, 0) ?: wait_ready(5000, true);
+}
+
+static const struct nor_ops ops = {n_read, n_program, n_erase, n_erase_block};
 
 static int chip_init(uint32_t *nsectors)
 {
@@ -537,6 +545,25 @@ int format_sd_card(uint32_t kb, void *work, uint32_t len, bool force)
     }
     return 0;
 }
+
+#ifdef CONFIG_LR_TENANT_AUTH
+int sd_wipe(uint8_t *work, uint32_t len)
+{
+    uint32_t nsectors = 0;
+    unmount_sd_card();
+    int err = chip_init(&nsectors) ?: nor_wipe(&ops, nsectors, work, len);
+    doze();
+    return err;
+}
+
+int sd_blank(uint8_t *work, uint32_t len)
+{
+    uint32_t n = lr_sd_sectors ? 1u << jedec_id[2] : 0;
+    int err = n ? nor_blank(&ops, 0, n, work, len) : -ENODEV;
+    doze();
+    return err;
+}
+#endif
 
 void sd_idle_clocks(void)
 {

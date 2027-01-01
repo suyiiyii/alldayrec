@@ -1,7 +1,7 @@
 name: firmware-check
 on:
   pull_request:  # only on PRs: main gets what a green PR ran
-    paths: ['firmware/devkit/**', 'firmware/selftest/**', 'fixtures/**', 'docs/test-vectors/mcumgr_smp_v1.json', '.github/workflows/firmware-check.yml', '.github/scripts/firmware-setup-ncs.sh']
+    paths: ['firmware/devkit/**', 'firmware/selftest/**', 'fixtures/**', 'docs/test-vectors/mcumgr_smp_v1.json', 'docs/test-vectors/tenant_cert_auth_v2.json', '.github/workflows/firmware-check.yml', '.github/scripts/firmware-setup-ncs.sh']
 
 permissions:
   contents: read
@@ -51,6 +51,9 @@ jobs:
           mkdir -p $d/zephyr/settings $d/zephyr/drivers/clock_control $d/haly && touch $d/zephyr/settings/settings.h $d/zephyr/devicetree.h $d/hal/nrf_pdm.h $d/haly/nrfy_gpio.h
           touch $d/zephyr/device.h $d/zephyr/drivers/gpio.h $d/zephyr/drivers/clock_control/nrf_clock_control.h $d/nrfx_pdm.h
           cc -w -pthread -I$d -o $d/gain_check test/gain_check.c && $d/gain_check  # the mic's gain: at once, NVS after, a bad record, a GAIN during PDM init (src/mic_gain.c, src/mic.c)
+          mkdir -p $d/zephyr/{bluetooth,random,settings} && touch $d/ocrypto_{ed25519,sha256}.h $d/zephyr/bluetooth/hci.h
+          cc -Wall -Wextra -Wno-unused-parameter -Werror -O1 -I$d -o $d/auth_check test/auth_check.c -lcrypto
+          python3 test/auth_vectors.py | $d/auth_check  # the tenant certificate handshake: shared vectors, power cuts, whole links (src/lr_auth.c, src/lr_auth_logic.h)
           cc -w -I$d -o $d/raw_pcm_check test/raw_pcm_check.c && $d/raw_pcm_check  # E1's raw PCM: frames the mic ring or the host queue lost are a gap in seq (src/raw_pcm.c)
       - run: |  # DCDC is Kconfig's alone (SOC_DCDC_NRF52X*, lr_release.py's FIT): no code writes DCDCEN or DCDCEN0
           if git grep -n -i dcdcen -- '*.c' '*.h'; then echo "::error::set DCDC in Kconfig, not in code"; exit 1; fi
@@ -117,6 +120,7 @@ jobs:
           if [ "$VARIANT" = n5s ] || [ "${VARIANT%-mcuboot}" = r2c ]; then grep -qx CONFIG_LR_SWITCH_KEY=y "$c"; grep -qx CONFIG_LR_SWITCH_KEY_LONG_MS=2000 "$c"
             grep -qx CONFIG_LR_SWITCH_KEY_OFF_MV=3600 "$c"
           elif grep -q '^CONFIG_LR_SWITCH_KEY=y' "$c"; then exit 1; fi
+          if [ "${VARIANT%-mcuboot}" != r2c ] && grep -q '^CONFIG_LR_TENANT_AUTH=y' "$c"; then exit 1; fi
           if [ "${VARIANT%-rawpcm}" = n4 ]; then  # what lr_release.py checks before an LR-N4 upload
             python3 -c 'import lr_release, sys; sys.exit(lr_release.unfit("n4", open(sys.argv[1]).read()) or None)' "$c"
           elif [ "$VARIANT" = n5s ]; then  # LR-N5-S's first boards: LDOs, the buzzer silent by default
@@ -128,6 +132,8 @@ jobs:
             grep -qx CONFIG_SOC_DCDC_NRF52X=y "$c"
             if grep -q '^CONFIG_SOC_DCDC_NRF52X_HV=y' "$c"; then exit 1; fi
             grep -qx CONFIG_LR_NOR=y "$c"
+            grep -qx CONFIG_BT_SMP_MIN_ENC_KEY_SIZE=16 "$c"
+            grep -qx CONFIG_LR_TENANT_AUTH=y "$c"  # docs/PROTOCOLS.md 9: a phone without its tenant's certificate gets nothing
             grep -qx CONFIG_LR_SPIM3_PM=y "$c"
             grep -qx CONFIG_LR_OFFLINE_VAD=y "$c"
             grep -qx CONFIG_LR_PRECODEC_VAD=y "$c"

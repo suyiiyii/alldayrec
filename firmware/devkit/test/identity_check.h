@@ -8,7 +8,7 @@
 #define NRF_FICR (&ficr)
 static struct { uint32_t DEVICEADDR[1]; } ficr = {{0x1234beef}};
 struct bt_le_adv_param { uint8_t id; unsigned options; };
-typedef int atomic_t;
+typedef int atomic_t, atomic_val_t;
 #define atomic_get(a) (*(a))
 #define atomic_set(a, v) (*(a) = (v))
 #define atomic_clear(a) atomic_set(a, 0)

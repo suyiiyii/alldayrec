@@ -151,6 +151,13 @@ config LR_NOR_SPI_HZ
     depends on LR_NOR
     default 16000000
 
+config LR_TENANT_AUTH
+    bool "The recorder belongs to a tenant: each connection proves itself with the tenant's certificate before it pairs or gets anything, and another tenant's claim erases the recordings first (lr_auth.h, docs/PROTOCOLS.md 9)"
+    depends on LR_NOR && BT_SMP && NRF_OBERON
+    select BT_GATT_AUTHORIZATION_CUSTOM
+    select BT_SMP_APP_PAIRING_ACCEPT
+    select BT_SMP_SC_PAIR_ONLY
+
 config OMI_ENABLE_ACCELEROMETER
     bool "Accelerometer Support"
     help

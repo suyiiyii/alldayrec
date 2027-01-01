@@ -441,6 +441,9 @@ EVENTS = {
     38: ("GAIN", lambda x, a, b: {0: f"mic gain {code_db(a):+.1f} -> {code_db(b):+.1f} dB",
                                   1: f"mic gain {code_db(b):+.1f} dB not kept in NVS: {err(a)} (the next boot takes NVS's)",
                                   2: f"NVS's mic gain record bad ({a} B: {b:08x}), the default 0 dB in force"}.get(x, f"x {x}")),
+    39: ("AUTH", lambda x, a, b: (f"refused at message {a}: status {x}" if x else
+         f"let in: {['as before', 'claimed', 'same tenant back, recordings kept', 'another tenant, erased'][a] if a < 4 else a}")
+         + f", owner state {b}"),
 }
 
 

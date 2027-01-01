@@ -22,6 +22,7 @@
 #include "utils.h"
 // #include "nfc.h"
 #include "button.h"
+#include "lr_auth.h"
 #include "lib/battery/battery.h"
 #include "mic.h"
 #include "sdcard.h"
@@ -255,12 +256,14 @@ static char lr_name[CONFIG_BT_DEVICE_NAME_MAX + 1];
 
 // The recorder's state for a phone that is only scanning (the app's device list): company 0xFFFF (for tests), then
 // bit 0 bound to a phone, bit 1 a phone connected, bit 2 recording paused, bits 3-4 lr_charge() (0 on battery,
-// 1 charging, 2 full, 3 usb_idle); the battery, mV / 20 (BAS's ~1 minute average; 0: not read yet); the card, the store's error
+// 1 charging, 2 full, 3 usb_idle), bits 5-6 below; the battery, mV / 20 (BAS's ~1 minute average; 0: not read yet); the card, the store's error
 // negated (lr_store_err: 0 recording to it, 19 none, 28 full, 16 busy/legacy, others failed). A phone that cannot
 // connect still sees it alive, and how; one that reads only the first byte (apps before it) is not affected
 #define LR_BOUND BIT(0)
 #define LR_CONNECTED BIT(1)
 #define LR_PAUSED BIT(2)
+#define LR_AUTHS BIT(5)    // CONFIG_LR_TENANT_AUTH: the handshake first (lr_auth.h)
+#define LR_CLAIMED BIT(6)  // and it has, or had, an owner
 static uint8_t lr_status[5] = {0xFF, 0xFF};
 static uint8_t lr_mv20;  // the battery work's
 
@@ -303,6 +306,7 @@ static void lr_set_name(void)
 // ponytail: mic and codec run while nothing is kept; turn the mic off (and sync the clock again after) to save power.
 //
 
+#ifndef CONFIG_LR_TENANT_AUTH  // with it no pairing but the handshake's, and lr_auth.c times the link
 #define UNENCRYPTED_S 30
 #define SEC_REQ_DELAY_MS 3000
 static void unencrypted_check(struct k_work *work);
@@ -318,9 +322,13 @@ static void sec_req_cb(struct k_work *work)
 }
 static K_WORK_DELAYABLE_DEFINE(sec_req_work, sec_req_cb);
 
+#endif
+
 void lr_cancel_sec_req(void)
 {
+#ifndef CONFIG_LR_TENANT_AUTH
     k_work_cancel_delayable(&sec_req_work);
+#endif
 }
 
 volatile uint8_t lr_led_paired;  // main.c: half-seconds of the green "paired" blinks left
@@ -335,6 +343,11 @@ static void count_bond(const struct bt_bond_info *info, void *n)
 
 int lr_bond_count(void)
 {
+#ifdef CONFIG_LR_TENANT_AUTH
+    if (!(lr_owner_flags() & LR_OWNER_BOUND)) {  // a bond without an owner (not proven yet, or from before) binds nobody
+        return 0;
+    }
+#endif
     return atomic_get(&bonds);
 }
 
@@ -345,7 +358,7 @@ bool lr_paused(void)
 
 bool lr_capturing(void)
 {
-    return atomic_get(&bonds) && !lr_paused();
+    return lr_bond_count() && !lr_paused();
 }
 
 static bool capturing(void)
@@ -361,8 +374,11 @@ static bool status_now(void)
 {
     uint8_t was[3];
     memcpy(was, lr_status + 2, 3);
-    lr_status[2] = (atomic_get(&bonds) ? LR_BOUND : 0) | (current_connection ? LR_CONNECTED : 0) |
+    lr_status[2] = (lr_bond_count() ? LR_BOUND : 0) | (current_connection ? LR_CONNECTED : 0) |
                    (lr_paused() ? LR_PAUSED : 0) | lr_charge() << 3;
+#ifdef CONFIG_LR_TENANT_AUTH
+    lr_status[2] |= LR_AUTHS | (lr_owner_flags() & LR_OWNER_CLAIMED ? LR_CLAIMED : 0);
+#endif
     lr_status[3] = lr_mv20;
     lr_status[4] = MIN(-lr_store_err(), 255);
     return memcmp(was, lr_status + 2, 3);
@@ -430,7 +446,7 @@ static void adv_restart(struct k_work *work)
     int err;
 #if CONFIG_BT_ID_MAX > 1
     if (atomic_get(&identity.pending)) {
-        err = lr_identity_rotate(&identity);
+        err = lr_owner_forget() ?: lr_identity_rotate(&identity);  // first on record, so a power cut cannot undo it
         if (err) {
             if (err != -EAGAIN) {
                 LOG_WRN("identity rotation: %d", err);
@@ -439,12 +455,23 @@ static void adv_restart(struct k_work *work)
             return;
         }
         atomic_clear(&bonds);
+#ifdef CONFIG_LR_TENANT_AUTH
+        lr_store_vad_flush();  // the last second too is the owner's to come back for
+#endif
     } else
 #endif
     {
         bt_le_adv_stop();
     }
     status_now();
+#ifdef CONFIG_LR_TENANT_AUTH
+    if (!(lr_owner_flags() & LR_OWNER_READY)) {  // whose it is not known yet, or an erase due: lr_owner_changed() after
+#ifdef CONFIG_BOOTLOADER_MCUBOOT
+        adv_up = false;
+#endif
+        return;
+    }
+#endif
 #ifdef CONFIG_LR_POWER_DEBUG
     if (current_connection || lr_debug_holding) {
         err = debug_adv();
@@ -491,8 +518,20 @@ static void adv_refresh(void)
     k_work_reschedule(&adv_work, K_NO_WAIT);
 }
 
+#ifdef CONFIG_LR_TENANT_AUTH
+static bool adv_started;  // transport_start() got as far as advertising
+
+void lr_owner_changed(void)
+{
+    if (adv_started) {
+        adv_refresh();
+    }
+}
+#endif
+
 void lr_forget_all(void)
 {
+    lr_auth_revoke();
 #if CONFIG_BT_ID_MAX > 1
     atomic_set(&identity.pending, 1);
     atomic_clear(&bonds);  // stop keeping audio even if the disconnect or NVS write takes time
@@ -754,8 +793,11 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
 
     // ask for encryption shortly after connect so a quick unencrypted LR_FIND identify write can finish without
     // popping an iOS/macOS pairing dialog; bonded/pairing clients encrypt immediately on encrypted GATT access or here
+#ifndef CONFIG_LR_TENANT_AUTH
     k_work_reschedule(&sec_req_work, K_MSEC(SEC_REQ_DELAY_MS));
     k_work_reschedule(&unencrypted_work, K_SECONDS(UNENCRYPTED_S));
+#endif
+    lr_auth_connected();
 
     is_connected = true;
     lr_link_connected(conn, info.le.interval, info.le.latency, info.le.timeout);
@@ -767,7 +809,8 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
 static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
 {
     is_connected = false;
-    k_work_cancel_delayable(&sec_req_work);
+    lr_cancel_sec_req();
+    lr_auth_disconnected(conn);
     lr_link_disconnected();
 
     LOG_INF("Transport disconnected");
@@ -826,7 +869,8 @@ static struct bt_gatt_cb gatt_cb = {.att_mtu_updated = att_mtu_updated};
 //
 // Pairing: every characteristic but battery and device info needs an encrypted link (LESC, Just Works). Any phone may
 // pair at any time; which recorder a phone binds, and not taking one bound to another phone, is the app's choice
-// (development: phones change often). Bonded phones reconnect with their keys, no pairing.
+// (development: phones change often). Bonded phones reconnect with their keys, no pairing. CONFIG_LR_TENANT_AUTH: only
+// a phone its owner's certificate lets in may pair, and a bond alone opens nothing (lr_auth.h).
 //
 
 static void pairing_complete(struct bt_conn *conn, bool bonded)
@@ -834,6 +878,7 @@ static void pairing_complete(struct bt_conn *conn, bool bonded)
     LOG_INF("paired, bonded %d", bonded);
     lr_log(LR_PAIRED, bonded, 0, 0);
     lr_led_paired = 4;  // main.c: green twice
+    lr_auth_bonded(conn);
     count_bonds();
     adv_refresh();
 }
@@ -870,6 +915,7 @@ static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_
 {
     LOG_INF("security level %d, err %d", level, err);
     lr_log(LR_SECURITY, level, err, 0);
+    lr_auth_security(conn, !err && level >= BT_SECURITY_L2);
     if (!err && level >= BT_SECURITY_L2) {
         lr_link_security(conn, true);
     }
@@ -884,6 +930,7 @@ static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_
 /* A link still unencrypted this long after connecting (a phone this recorder no longer knows, anything that connects
  * and never pairs) goes: it would hold the only connection. As long as SMP's own timeout, so a pairing waiting for a
  * person's tap is not cut. */
+#ifndef CONFIG_LR_TENANT_AUTH
 static void unencrypted_check(struct k_work *work)
 {
     struct bt_conn *conn = current_connection;
@@ -892,6 +939,7 @@ static void unencrypted_check(struct k_work *work)
         bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
     }
 }
+#endif
 
 static struct bt_conn_auth_info_cb auth_info_cb = {
     .pairing_complete = pairing_complete, .pairing_failed = pairing_failed, .bond_deleted = bond_deleted};
@@ -1134,9 +1182,19 @@ int transport_start()
 #else
     bt_gatt_service_register(&dfu_service);
 #endif
+    err = lr_auth_init();
+    if (err) {
+        return err;  // never open to anyone
+    }
     count_bonds();
 #ifdef CONFIG_LR_SWITCH_KEY
     lr_switch_finish_unpair();  // a stopped key clear must precede the first advertisement
+#endif
+#ifdef CONFIG_LR_TENANT_AUTH
+    if (lr_owner_flags() & LR_OWNER_REBIND && atomic_get(&bonds)) {
+        lr_forget_all();  // a power cut came between the record and the bonds
+    }
+    adv_started = true;
 #endif
     lr_adv_boost(LR_ADV_WAKE_BOOST_MS);
     adv_refresh();
@@ -1171,7 +1229,7 @@ struct bt_conn *get_current_connection()
     return current_connection;
 }
 
-#ifdef CONFIG_BOOTLOADER_MCUBOOT
+#if defined(CONFIG_BOOTLOADER_MCUBOOT) || defined(CONFIG_LR_TENANT_AUTH)
 struct bt_conn *lr_conn_ref(atomic_val_t *generation)
 {
     k_sched_lock();  // connected() and disconnected() swap it on cooperative threads: not halfway here, not meanwhile
