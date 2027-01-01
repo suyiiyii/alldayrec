@@ -81,7 +81,6 @@ extension _BridgeControls on _HomeState {
           fail('device_not_connected');
         }
       }
-      if (source != 'phone') await Recorder.verifySource();
       await commit();
       await _setSource(source == 'phone' ? 'mic' : 'ble');
       return recorderSummary(await _bridgeState());

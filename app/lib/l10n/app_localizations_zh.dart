@@ -246,7 +246,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get kickedChip => '配对已失效';
 
   @override
-  String get kickedHelp => '配对已失效。这台手机不再自动重连。请核对归属后重新添加。';
+  String get kickedHelp => '配对已失效，这台手机已停止自动重连。请确认设备在手边后重新添加。';
 
   @override
   String kickedIosForget(Object name) {
@@ -313,7 +313,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get unbindAfterSync => '正在取回卡上的录音，取完再解除';
 
   @override
-  String get unbindSub => '清除板端所有手机配对，保留录音和归属';
+  String get unbindSub => '清除设备上的手机配对，保留设备里的录音';
 
   @override
   String get listenWaiting => '等录音设备的声音和对时……';
@@ -614,53 +614,35 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get pairConfirm => '请核对设备名。若已获认领授权，将认领这台设备。普通配对会保留其他手机，但名额已满时可能挤掉旧配对。';
+  String get pairConfirmV2 =>
+      '请核对设备名。绑定后这台录音设备将归属当前账号，其他账号无法连接。若以后换绑到新账号，会先请你确认，再清除设备内的旧录音。';
 
   @override
-  String get beanConfirm => '请核对录音豆名称。若已获授权，将认领这颗录音豆。不会更改厂商绑定。';
+  String get pairConfirm => '请核对设备名。将通过普通蓝牙配对并连接使用，无需额外账号验证。';
+
+  @override
+  String get beanConfirm => '请核对录音豆名称。本机将直接通过蓝牙连接录音，不会更改原厂绑定。';
 
   @override
   String get sameName => '发现同名设备，请分开后重扫';
 
   @override
-  String get ownershipDenied => '无法确认使用权限。请核对账号、设备归属和服务器版本。';
+  String get ownershipDenied => '无法连接这台录音设备。请确认它已绑定当前账号，或先在原账号解除绑定后重试。';
 
   @override
   String get localRemove => '仅从本机移除';
 
   @override
-  String get localBody => '停止重连，保留配对、归属、录音和待传队列。';
+  String get localBody => '停止重连，保留设备配对、设备里的录音和本机待传队列。';
 
   @override
-  String get clearPending => '板端待确认';
+  String get clearPending => '设备尚未确认清除配对，请靠近设备后重试';
 
   @override
-  String get clearConfirmed => '板端已确认清除（兼容模式）';
+  String get clearConfirmed => '已清除设备上的配对';
 
   @override
-  String get managedClear => '板端已确认清除';
-
-  @override
-  String get transferDevice => '转让设备';
-
-  @override
-  String get transferQueue => '本机上传队列';
-
-  @override
-  String get transferBacklog => '设备尚未同步';
-
-  @override
-  String get transferUnknown => '未传数量未知，请先核对录音。';
-
-  @override
-  String get transferBody =>
-      '解除配对不会清除录音。请先同步，继续表示放弃尚未同步的部分。停止采集后，须在可信管理端核实媒介无残留、无新写入、旧配对已处理。请选择已核实的处理方式。';
-
-  @override
-  String get mediaCleared => '已核实清空';
-
-  @override
-  String get mediaReplaced => '已核实更换';
+  String get managedClear => '已清除设备上的配对';
 
   @override
   String get allow => '允许';
@@ -1785,7 +1767,13 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get findRecordersHelp =>
-      '列出附近扫描到的LR录音豆，点一下即可让它蜂鸣并红绿爆闪；支持为每台设备设置别名方便区分。';
+      '列出附近扫描到的LR录音豆。当前已连接或未绑定的设备可点「响一下」蜂鸣并红绿爆闪；已被他人绑定的设备不能从外部点响。支持设置别名方便区分。';
+
+  @override
+  String get findBoundOther => '已被其他设备绑定，无法点响';
+
+  @override
+  String get findBoundDisconnected => '当前未连接，连上本机后可点响';
 
   @override
   String get findRing => '响一下';

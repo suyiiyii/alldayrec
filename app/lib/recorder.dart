@@ -129,12 +129,8 @@ class Recorder {
   static Future<String> version() async => (await _ch.invokeMethod('version')) as String;  // this build: 1.4.9+24
   // the BLE recorder: which one is bound, what it last said, how a firmware update goes (firmware.dart)
   static Future<Map> recorder() async => (await _ch.invokeMethod('recorder')) as Map;
-  static Future<void> verifySource() => _ch.invokeMethod('verifySource');
   static Future<void> localRemove(String device) async {
     await _ch.invokeMethod('local_remove', {'device': device});
-  }
-  static Future<void> release(String device, String media) async {
-    await _ch.invokeMethod('release', {'device': device, 'media': media});
   }
   /// Only a confirmed board clear removes the local selection too.
   static Future<String> unbind({String? device, String? session}) async {
