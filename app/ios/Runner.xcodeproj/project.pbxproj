@@ -28,6 +28,8 @@
 		A1B2C3D42F0000000000A009 /* DeviceLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A00A /* DeviceLog.swift */; };
 		D0F0D0F02F0000000000D001 /* Dfu.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0F0D0F02F0000000000D002 /* Dfu.swift */; };
 		D0F0D0F02F0000000000D003 /* DfuRun.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0F0D0F02F0000000000D004 /* DfuRun.swift */; };
+		D0F0D0F02F0000000000D008 /* SmpDfu.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0F0D0F02F0000000000D009 /* SmpDfu.swift */; };
+		D0F0D0F02F0000000000D00A /* SmpRun.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0F0D0F02F0000000000D00B /* SmpRun.swift */; };
 		D0F0D0F02F0000000000D005 /* NordicDFU in Frameworks */ = {isa = PBXBuildFile; productRef = D0F0D0F02F0000000000D006 /* NordicDFU */; };
 		A1B2C3D42F0000000000A00B /* Listen.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A00C /* Listen.swift */; };
 		A1B2C3D42F0000000000A00D /* Bean.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A00E /* Bean.swift */; };
@@ -125,6 +127,8 @@
 		A1B2C3D42F0000000000A00A /* DeviceLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceLog.swift; sourceTree = "<group>"; };
 		D0F0D0F02F0000000000D002 /* Dfu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dfu.swift; sourceTree = "<group>"; };
 		D0F0D0F02F0000000000D004 /* DfuRun.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DfuRun.swift; sourceTree = "<group>"; };
+		D0F0D0F02F0000000000D009 /* SmpDfu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmpDfu.swift; sourceTree = "<group>"; };
+		D0F0D0F02F0000000000D00B /* SmpRun.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmpRun.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A00C /* Listen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Listen.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A00E /* Bean.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Bean.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A010 /* BeanLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BeanLink.swift; sourceTree = "<group>"; };
@@ -276,6 +280,8 @@
 				A1B2C3D42F0000000000A00A /* DeviceLog.swift */,
 				D0F0D0F02F0000000000D002 /* Dfu.swift */,
 				D0F0D0F02F0000000000D004 /* DfuRun.swift */,
+				D0F0D0F02F0000000000D009 /* SmpDfu.swift */,
+				D0F0D0F02F0000000000D00B /* SmpRun.swift */,
 				A1B2C3D42F0000000000A00C /* Listen.swift */,
 				A1B2C3D42F0000000000A00E /* Bean.swift */,
 				A1B2C3D42F0000000000A010 /* BeanLink.swift */,
@@ -528,6 +534,8 @@
 				A1B2C3D42F0000000000A009 /* DeviceLog.swift in Sources */,
 				D0F0D0F02F0000000000D001 /* Dfu.swift in Sources */,
 				D0F0D0F02F0000000000D003 /* DfuRun.swift in Sources */,
+				D0F0D0F02F0000000000D008 /* SmpDfu.swift in Sources */,
+				D0F0D0F02F0000000000D00A /* SmpRun.swift in Sources */,
 				A1B2C3D42F0000000000A00B /* Listen.swift in Sources */,
 				A1B2C3D42F0000000000A00D /* Bean.swift in Sources */,
 				A1B2C3D42F0000000000A00F /* BeanLink.swift in Sources */,

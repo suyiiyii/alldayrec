@@ -2,8 +2,8 @@
 // of firmware/devkit/lr_sync.py's selftest: mirror (LIVE with holes READ again), pieces dated by the nearest 'T', frames
 // held for a boot without one, closed files finished and deletable once their pieces are uploaded; the recorder's
 // event log (Runner/DeviceLog.swift, DeviceLogTest.kt's case); what a firmware update checks first and leaves in the
-// device log (Runner/Dfu.swift); and listening on the phone (Runner/Listen.swift). Foundation only, so CI runs it on Linux:
-//   cd app/ios && swiftc -o /tmp/storecheck Runner/Store.swift Runner/DeviceLog.swift Runner/Dfu.swift Runner/Listen.swift "$PWD/StoreCheck/main.swift" && /tmp/storecheck
+// device log (Runner/Dfu.swift); the whole update of a recorder with MCUboot (Runner/SmpDfu.swift); and listening on the phone (Runner/Listen.swift). Foundation only, so CI runs it on Linux:
+//   cd app/ios && swiftc -o /tmp/storecheck Runner/Store.swift Runner/DeviceLog.swift Runner/Dfu.swift Runner/Listen.swift Runner/SmpDfu.swift "$PWD/StoreCheck/main.swift" && /tmp/storecheck
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -1627,6 +1627,356 @@ do {
   let (newerCfg, newerChanged) = CaptureUploadStore.applySnapshotResult(p204, raw: ["batch_max": 5], requestStartedAtMs: 9001, token: nil)
   check(newerChanged, true, "strictly newer nil token at t=9001 applies")
   check(newerCfg.batchMax, 5, "newer nil token updated config")
+}
+
+// an update the recorder takes another way than its package is made for never starts
+do {
+  let id = UUID().uuidString, sha = String(repeating: "ab", count: 32)
+  func no(_ transport: String?, _ takes: String?, want: String = "LR-R2C", battery: Int? = nil) -> [String: Any]? {
+    Dfu.refusal(want: want, model: "LR-R2C", id: id, linked: false, sha256: sha, expected: sha, version: "b", running: "a",
+                transport: transport, otaTransport: takes, battery: battery)
+  }
+  check(no("mcumgr_smp", "mcumgr_smp") == nil, true, "SMP onto SMP")
+  check(no("legacy_dfu", "legacy_dfu") == nil, true, "legacy onto legacy")
+  check(no(nil, nil) == nil, true, "an older server and a recorder never read anew: legacy")
+  check(no(nil, "legacy_dfu") == nil && no("legacy_dfu", nil) == nil, true, "one of them unsaid: legacy")
+  for (made, takes) in [("mcumgr_smp", "legacy_dfu"), ("mcumgr_smp", nil), ("legacy_dfu", "mcumgr_smp"), (nil, "mcumgr_smp"), ("other", "mcumgr_smp")] {
+    check(no(made, takes)?["code"] as? String, "transportMismatch", "\(made ?? "-") onto \(takes ?? "-")")
+  }
+  check(no("mcumgr_smp", "legacy_dfu")?["transport"] as? String, "legacy_dfu", "says what the recorder takes")
+  check(no("mcumgr_smp", "mcumgr_smp", want: "LR-P3")?["code"] as? String, "model", "the other checks hold for SMP too")
+  check(no("mcumgr_smp", "mcumgr_smp", battery: 19)?["code"] as? String, "lowBattery", "the battery floor too")
+}
+
+/// A vector's value: through JSONDecoder, which tells true from 1 on Linux as on a Mac.
+extension Cbor: Decodable {
+  public init(from d: Decoder) throws {
+    let c = try d.singleValueContainer()
+    if c.decodeNil() { self = .null }
+    else if let b = try? c.decode(Bool.self) { self = .bool(b) }
+    else if let n = try? c.decode(Int.self) { self.init(n) }
+    else if let s = try? c.decode(String.self) { self = .text(s) }
+    else if let a = try? c.decode([Cbor].self) { self = .array(a) }
+    else {
+      let m = try c.decode([String: Cbor].self)
+      if case .text(let h)? = m["$bytes_hex"] { self = .bytes([UInt8](hex(h))) }
+      else { self = .map(Dictionary(uniqueKeysWithValues: m.map { (.text($0.key), $0.value) })) }
+    }
+  }
+}
+
+// the update of a recorder with MCUboot, byte by byte as docs/test-vectors/mcumgr_smp_v1.json has it for every end
+do {
+  let url = fixtureURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("docs/test-vectors/mcumgr_smp_v1.json")
+  let v = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+  func list(_ k: String, _ count: Int) -> [[String: Any]] {
+    let l = v[k] as! [[String: Any]]
+    check(l.count, count, "\(k): all of them")
+    return l
+  }
+  func bytes(_ x: Any?) -> [UInt8] { [UInt8](hex(x as! String)) }
+  func value(_ x: Any) -> Cbor { try! JSONDecoder().decode([Cbor].self, from: JSONSerialization.data(withJSONObject: [x]))[0] }
+  func code(_ f: () throws -> Void) -> String? {
+    do { try f(); return nil } catch { return (error as? SmpError)?.code ?? "\(error)" }
+  }
+  /// FIPS 180-4, for Linux, which has no CryptoKit; the vectors' digests check it.
+  func sha256(_ m: [UInt8]) -> [UInt8] {
+    func root(_ p: Int, _ e: Double) -> UInt32 { let r = pow(Double(p), e); return UInt32((r - r.rounded(.down)) * 4294967296) }
+    let primes = (2...311).filter { n in !(2..<n).contains { n % $0 == 0 } }
+    let k = primes.map { root($0, 1.0 / 3) }
+    var h = primes.prefix(8).map { root($0, 0.5) }
+    let bits = UInt64(m.count * 8)
+    let b = m + [0x80] + [UInt8](repeating: 0, count: (119 - m.count % 64) % 64) + (0..<8).map { UInt8(truncatingIfNeeded: bits >> (56 - 8 * UInt64($0))) }
+    func rot(_ x: UInt32, _ n: UInt32) -> UInt32 { x >> n | x << (32 - n) }
+    for at in stride(from: 0, to: b.count, by: 64) {
+      var w = (0..<16).map { i in (0..<4).reduce(UInt32(0)) { $0 << 8 | UInt32(b[at + 4 * i + $1]) } }
+      for i in 16..<64 {
+        let x = w[i - 15], y = w[i - 2]
+        w.append(w[i - 16] &+ (rot(x, 7) ^ rot(x, 18) ^ x >> 3) &+ w[i - 7] &+ (rot(y, 17) ^ rot(y, 19) ^ y >> 10))
+      }
+      var s = h
+      for i in 0..<64 {
+        let t1 = s[7] &+ (rot(s[4], 6) ^ rot(s[4], 11) ^ rot(s[4], 25)) &+ (s[4] & s[5] ^ ~s[4] & s[6]) &+ k[i] &+ w[i]
+        let t2 = (rot(s[0], 2) ^ rot(s[0], 13) ^ rot(s[0], 22)) &+ (s[0] & s[1] ^ s[0] & s[2] ^ s[1] & s[2])
+        s = [t1 &+ t2, s[0], s[1], s[2], s[3] &+ t1, s[4], s[5], s[6]]
+      }
+      h = zip(h, s).map { $0 &+ $1 }
+    }
+    return h.flatMap { x in (0..<4).map { UInt8(truncatingIfNeeded: x >> (24 - 8 * UInt32($0))) } }
+  }
+
+  // CBOR
+  for c in list("cbor_vectors", 33) {
+    let name = c["name"] as! String, want = value(c["value"]!)
+    check(want.encoded, bytes(c["cbor_hex"]), "encode \(name)")
+    check(try Cbor.decode(bytes(c["cbor_hex"])), want, "decode \(name)")
+  }
+  for c in list("cbor_decode_only_vectors", 2) { check(try Cbor.decode(bytes(c["cbor_hex"])), value(c["expected"]!), c["name"] as! String) }
+  check(try Cbor.decode([0xF7]), .null, "undefined is null")
+  check(try Cbor.decode([0x9F, 0x01, 0xBF, 0xFF, 0xFF]), .array([1, .map([:])]), "containers without a length, nested")
+  check(Cbor.uint(.max).encoded, [0x1B] + [UInt8](repeating: 0xFF, count: 8), "u64 max")
+  check(try Cbor.decode(Cbor.uint(.max).encoded).int, nil, "u64 max is no Int, and no crash")
+  for (bad, why) in [("", "empty"), ("18", "length cut"), ("44dead", "bytes cut"), ("5bffffffffffffffff", "a huge length"), ("9bffffffffffffffff", "a huge array"),
+                     ("9f01", "no break"), ("ff", "a lone break"), ("81ff", "a break in an array of one"), ("bf01ff", "a key alone"), ("a201010102", "a key twice"),
+                     ("0000", "two values"), ("61ff", "not UTF-8"), ("c000", "a tag"), ("f90000", "a float"), ("1c", "a reserved length"), ("5fff", "bytes without a length"),
+                     (String(repeating: "9f", count: 4000), "nested 4000 deep")] {
+    check(code { _ = try Cbor.decode(bytes(bad)) }, "bad_cbor", why)
+  }
+
+  // frames, both versions
+  var frames: [String: [UInt8]] = [:]
+  for f in list("smp_frames", 21) {
+    let name = f["name"] as! String
+    guard case .map(let body) = value(f["body"]!) else { fatalError(name) }
+    let want = SmpFrame(ver: UInt8(f["ver"] as! Int), op: UInt8(f["op"] as! Int), group: UInt16(f["group"] as! Int), seq: UInt8(f["seq"] as! Int),
+                        id: UInt8(f["id"] as! Int), body: body)
+    frames[name] = bytes(f["frame_hex"])
+    check(want.encoded, frames[name], "encode \(name)")
+    check(try SmpFrame.decode(frames[name]!), want, "decode \(name)")
+    check(Cbor.map(body).encoded, bytes(f["body_cbor_hex"]), "body \(name)")
+  }
+  for r in list("reassembly_vectors", 4) {
+    var rx = SmpReassembly(), got: [UInt8]?
+    let err = code { for c in r["chunks_hex"] as! [String] { check(got, nil, "whole only with the last"); got = try rx.feed(bytes(c)) } }
+    check(err, r["expected_error"] as? String, r["name"] as! String)
+    check(got, (r["expected_frame_hex"] as? String).map { bytes($0) }, r["name"] as! String)
+    if err != nil { check(try rx.feed(frames["os_reset_rsp_v2"]!), frames["os_reset_rsp_v2"], "a bad frame leaves nothing behind") }
+  }
+  let writes = list("write_fragmentation_vectors", 2)
+  for w in writes { check(SmpFrame.pieces(bytes(w["frame_hex"]), w["att_payload"] as! Int), (w["write_chunks_hex"] as! [String]).map { bytes($0) }, w["name"] as! String) }
+
+  // images
+  var images: [String: SmpImage] = [:], raw: [String: [UInt8]] = [:]
+  for i in list("mcuboot_images", 6) {
+    let name = i["name"] as! String
+    raw[name] = bytes(i["image_hex"])
+    check(code { images[name] = try SmpImage(raw[name]!, sha256: sha256) }, i["expected_error"] as? String, name)
+    check(images[name]?.hash, (i["mcuboot_hash_hex"] as? String).map { bytes($0) }, "\(name) hash")
+    check(images[name]?.fileSha, (i["file_sha256_hex"] as? String).map { bytes($0) }, "\(name) file sha")
+  }
+  let image = images["valid_basic"]!, bin = image.bin
+  for n in 0..<bin.count { check(code { _ = try SmpImage([UInt8](bin[..<n]), sha256: sha256) }, "truncated", "cut to \(n) B") }
+  /// bin with its TLV area replaced
+  func tlvs(_ t: [UInt8]) -> [UInt8] { bin[..<96] + [0x07, 0x69, UInt8(t.count + 4), 0] + t }
+  let shaTlv = [0x10, 0, 32, 0] + image.hash
+  check(code { _ = try SmpImage(tlvs(shaTlv), sha256: sha256) }, nil, "the hash alone")
+  check(code { _ = try SmpImage(tlvs([1, 0, 1, 0, 9]), sha256: sha256) }, "no_sha256", "no hash")
+  check(code { _ = try SmpImage(tlvs(shaTlv + shaTlv), sha256: sha256) }, "no_sha256", "two hashes")
+  check(code { _ = try SmpImage(tlvs(shaTlv + [1, 0, 9, 0]), sha256: sha256) }, "truncated", "a TLV past its area")
+
+  // packages
+  let good: [String: Any] = ["file": "app_update.bin", "image_index": 0, "size": bin.count, "sha256": SmpImage.hex(image.fileSha), "mcuboot_hash": SmpImage.hex(image.hash)]
+  func package(_ top: [String: Any] = [:], _ file: [String: Any] = [:], hash: String? = nil, files: [String: [UInt8]] = ["app_update.bin": bin]) -> String? {
+    var m: [String: Any] = ["transport": "mcumgr_smp", "format": "mcuboot_zip", "model": "LR-R2C", "version": "v2",
+                            "files": [good.merging(file) { $1 }.filter { !($0.value is NSNull) }]]
+    m = m.merging(top) { $1 }.filter { !($0.value is NSNull) }
+    var all = files
+    all["manifest.json"] = [UInt8](try! JSONSerialization.data(withJSONObject: m))
+    return code {
+      let got = try SmpImage.package([0x50, 0x4B], model: "LR-R2C", version: "v2", hash: hash, sha256: sha256) { name, _ in all[name] }
+      check(got, image, "the package's image")
+    }
+  }
+  check(package(), nil, "a good package")
+  check(package(hash: SmpImage.hex(image.hash).uppercased()), nil, "the listed hash")
+  check(package(hash: String(repeating: "0", count: 64)), "bad_package", "another hash than the listed one")
+  check(package(["model": NSNull(), "version": NSNull(), "format": NSNull()]), nil, "what may be left out")
+  for (k, bad) in [("model", "LR-P3"), ("version", "v1"), ("format", "zip")] { check(package([k: bad]), "bad_package", "another \(k)") }
+  for bad in [NSNull(), "legacy_dfu"] as [Any] { check(package(["transport": bad]), "transportMismatch", "transport \(bad)") }
+  check(package(["files": [good, good]]), "bad_package", "two main images")
+  check(package(["files": [Any]()]), "bad_package", "no image")
+  check(package([:], ["image_index": 1]), "bad_package", "only a second core's image")
+  for k in ["file", "size", "sha256", "mcuboot_hash"] { check(package([:], [k: NSNull()]), "bad_package", "no \(k)") }
+  check(package([:], ["size": bin.count + 1]), "bad_package", "another size")
+  for k in ["sha256", "mcuboot_hash"] { check(package([:], [k: String(repeating: "0", count: 64)]), "bad_package", "another \(k)") }
+  for bad in ["../app_update.bin", "/app_update.bin", "a/../b", "a\\b", "a//b", ""] { check(package([:], ["file": bad], files: [bad: bin]), "bad_package", "path \(bad)") }
+  check(package(files: [:]), "bad_package", "the image missing")
+  check(package(files: ["app_update.bin": raw["invalid_tampered_sha256"]!]), "sha256_mismatch", "the image damaged")
+  check(code { check(try SmpImage.package(bin, model: nil, version: nil, hash: nil, sha256: sha256) { _, _ in nil }, image, "a bare .bin") }, nil, "a bare .bin")
+  check(code { _ = try SmpImage.package([1, 2], model: nil, version: nil, hash: nil, sha256: sha256) { _, _ in nil } }, "bad_package", "neither")
+  let old = [UInt8](#"{"manifest":{"application":{"bin_file":"a.bin","dat_file":"a.dat"}}}"#.utf8)
+  check(SmpImage.isSmp(bin) { _, _ in nil }, true, "a bare .bin is for SMP")
+  check(SmpImage.isSmp([0x50]) { _, _ in old }, false, "a legacy package is not")
+  check(SmpImage.isSmp([0x50]) { _, _ in [UInt8](#"{"transport":"mcumgr_smp"}"#.utf8) }, true, "a package that says SMP is")
+  check(code { _ = try SmpImage.package([0x50], model: nil, version: nil, hash: nil, sha256: sha256) { _, _ in old } }, "transportMismatch", "a legacy package sent as SMP")
+
+  /// A recorder: takes requests in pieces, answers in Zephyr's containers without a length and in small notifications.
+  final class Board: SmpLink {
+    var payload = 244
+    var running: [Cbor: Cbor] = ["slot": 0, "version": "1.0.0", "hash": .bytes([UInt8](repeating: 0x10, count: 32)), "bootable": true,
+                                 "pending": false, "confirmed": true, "active": true, "permanent": false]
+    var second: [Cbor: Cbor]?
+    var flash: [UInt8] = [], sha: [UInt8] = [], len = 0
+    var asked: [SmpFrame] = [], raw: [[UInt8]] = [], pieces: [[UInt8]] = []  // what came: frames, their bytes, the writes
+    var answer: (SmpFrame, [Cbor: Cbor]) -> [Cbor: Cbor]? = { $1 }  // changes an answer, nil: none
+    var late = false, drops = true, silent = false  // an old answer first; the link goes down on a reset; no answer to the reset
+    private var rx: [UInt8] = [], out: [[UInt8]] = [], down = false
+    let parse: ([UInt8]) -> [UInt8]?  // the hash in a whole image
+    init(_ parse: @escaping ([UInt8]) -> [UInt8]?) { self.parse = parse }
+
+    static func open(_ c: Cbor) -> [UInt8] {
+      switch c {
+      case .array(let a): return [0x9F] + a.flatMap(open) + [0xFF]
+      case .map(let m): return [0xBF] + m.flatMap { $0.key.encoded + open($0.value) } + [0xFF]
+      default: return c.encoded
+      }
+    }
+    var slots: [Cbor: Cbor] { ["images": .array([.map(running)] + (second.map { [.map($0)] } ?? [])), "splitStatus": 0] }
+
+    func write(_ p: [UInt8]) throws {
+      if down { throw SmpError.dropped }
+      check(p.count <= max(20, payload), true, "a write no longer than the link takes")
+      pieces.append(p)
+      rx += p
+      guard rx.count >= 8, rx.count == 8 + Int(rx[2]) << 8 + Int(rx[3]) else { return }
+      let f = try SmpFrame.decode(rx)
+      raw.append(rx); asked.append(f); rx = []
+      check(raw.last!.count <= 384, true, "a request no longer than Zephyr's buffer")
+      var a: [Cbor: Cbor] = [:]
+      switch (f.op, f.group, f.id) {
+      case (0, 1, 0): a = slots
+      case (2, 1, 1):
+        guard case .bytes(let d)? = f.body["data"], let off = f.body["off"]?.int else { fatalError("upload without data") }
+        if off == 0, case .bytes(let s)? = f.body["sha"] {
+          check(d.count >= 32, true, "the image's header whole in the first request")
+          if s != sha { sha = s; len = f.body["len"]!.int!; flash = [] }
+        }
+        if off == flash.count { flash += d }
+        check(d.count % 8 == 0 || off + d.count == len, true, "whole words for the flash but for the last")
+        a = ["off": Cbor(flash.count)]
+        if flash.count == len, let h = parse(flash) {
+          a["match"] = true
+          second = ["slot": 1, "version": "1.2.3", "hash": .bytes(h), "bootable": true, "pending": false, "confirmed": false, "active": false, "permanent": false]
+        }
+      case (2, 1, 0):
+        second?["pending"] = true
+        second?["permanent"] = f.body["confirm"]
+        a = slots
+      case (2, 0, 5):
+        down = drops
+        if silent { return }
+      default: fatalError("unknown request")
+      }
+      guard let b = answer(f, a).map({ Board.open(.map($0)) }) else { return }
+      if late { out.append([0x08 | f.op + 1, 0, 0, 5, 0, UInt8(f.group), f.seq &- 1, f.id, 0xA1, 0x62, 0x72, 0x63, 3]) }  // refused: {"rc": 3}
+      out += SmpFrame.pieces([(f.seq % 2) << 3 | f.op + 1, 0, UInt8(b.count >> 8), UInt8(b.count & 255), 0, UInt8(f.group), f.seq, f.id] + b, 20)
+    }
+    func notification(_ s: TimeInterval) throws -> [UInt8] {
+      if !out.isEmpty { return out.removeFirst() }
+      throw down ? SmpError.dropped : SmpError.timeout
+    }
+    var steps: String { asked.map { ($0.op, $0.group, $0.id) == (0, 1, 0) ? "r" : ($0.op, $0.group, $0.id) == (2, 1, 1) ? "u" : $0.group == 0 ? "R" : "t" }.joined() }
+  }
+  let parse: ([UInt8]) -> [UInt8]? = { b in b.count > 32 ? (try? SmpImage(b, sha256: sha256))?.hash : nil }
+  func run(_ img: SmpImage = image, _ set: (Board) -> Void = { _ in }) -> (Board, String?, [Int]) {
+    let b = Board(parse)
+    set(b)
+    var sent: [Int] = []
+    let err = code { try SmpDfu(b).upgrade(img) { s, t in check(t, img.bin.count, "of the whole"); sent.append(s) } }
+    return (b, err, sent)
+  }
+
+  // all of it
+  var (b, err, sent) = run()
+  check(err, nil, "an update")
+  check(b.steps, "ruurtR", "state, upload, state again, trial, restart")
+  check(b.flash, bin, "every byte of it")
+  check(sent.last, bin.count, "progress to the end")
+  check(b.raw[0], frames["image_state_read_req_v2"], "the first request, as the vector")
+  check(b.asked[1].body["sha"], .bytes(image.fileSha), "the file's hash names the upload")
+  check(b.asked[2].body.keys.sorted { $0.encoded.count < $1.encoded.count }, ["off", "data"], "later requests: only where and what")
+  check(b.asked[4].body, ["hash": .bytes(image.hash), "confirm": false], "a trial, never for good")
+  // an image of 100 KB, over the narrowest link and the widest
+  var big = [UInt8](bin[..<32]) + (0..<100_003).map { UInt8(truncatingIfNeeded: $0 &* 31) }
+  big.replaceSubrange(12..<16, with: Store.le(UInt32(100_003)))
+  big += [0x07, 0x69, 40, 0, 0x10, 0, 32, 0] + sha256(big)
+  let large = try SmpImage(big, sha256: sha256)
+  let short = Board({ $0.count == big.count ? large.hash : nil })
+  short.payload = 512
+  try SmpDfu(short).upgrade(large) { _, _ in }
+  check(short.flash == big, true, "100 KB arrived")
+  check(short.pieces.count, short.asked.count, "one write a request where the link is wide")
+  check(short.asked.count < 300, true, "near 350 B a request, not small ones")
+  // MTU 23: the first request is the vector's, in the vector's writes
+  (b, err, sent) = run { $0.payload = 20 }
+  check(err, nil, "an update at MTU 23")
+  check(b.raw[1], bytes(writes[0]["frame_hex"]), "the first upload at MTU 23, as the vector")
+  check([[UInt8]](b.pieces[1...6]), (writes[0]["write_chunks_hex"] as! [String]).map { bytes($0) }, "and its writes")
+  check(b.flash, bin, "every byte of it at MTU 23")
+  // cut before, goes on
+  (b, err, sent) = run { $0.sha = image.fileSha; $0.len = bin.count; $0.flash = [UInt8](bin[..<128]) }
+  check(err, nil, "an update that was cut")
+  check(sent.first, 128, "goes on where the recorder kept it")
+  check(b.asked[2].body["off"], 128, "asked from there")
+  check(b.flash, bin, "and is whole")
+  // there already
+  (b, err, _) = run { $0.second = ["slot": 1, "hash": .bytes(image.hash), "bootable": true] }
+  check([err, b.steps], [nil, "rtR"], "in the second slot already: no upload")
+  (b, err, _) = run { $0.second = ["slot": 1, "hash": .bytes(image.hash), "bootable": false] }
+  check([err, b.steps], [nil, "ruurtR"], "there but not bootable: again")
+  // on trial itself
+  for flag in ["confirmed", "active"] as [Cbor] {
+    (b, err, _) = run { $0.running[flag] = false }
+    check([err, b.steps], ["not_confirmed", "r"], "the running firmware not \(flag): untouched")
+  }
+  // the last answer: match false ends it there; true or left out goes on
+  for (name, want) in [("match_true", nil), ("match_false", "match_false"), ("match_omitted", nil)] as [(String, String?)] {
+    let last = try SmpFrame.decode(frames["image_upload_final_rsp_v2_\(name)"]!).body
+    (b, err, _) = run { $0.answer = { $1["off"]?.int == bin.count ? last : $1 } }
+    check([err, b.steps], [want, want == nil ? "ruurtR" : "ruu"], "the last answer: \(name)")
+  }
+  // refused, in SMP's two ways
+  for (name, rc) in [("image_upload_err_v1_rc", 3), ("image_upload_err_v2_group_err", 20), ("image_upload_err_v2_invalid_hash", 24)] {
+    let no = try SmpFrame.decode(frames[name]!).body
+    let board = Board(parse)
+    board.answer = { $0.id == 1 ? no : $1 }
+    do { try SmpDfu(board).upgrade(image) { _, _ in }; check(true, false, name) } catch let e as SmpError { check([e.rc, e.code == "rejected" ? 1 : 0], [rc, 1], name) }
+    check(board.steps, "ru", "\(name): nothing after it")
+  }
+  for (at, steps) in [(0, "r"), (4, "ruurt"), (5, "ruurtR")] {
+    (b, err, _) = run { x in x.answer = { x.asked.count == at + 1 ? ["rc": 10] : $1 } }
+    check([err, b.steps], ["rejected", steps], "refused at request \(at)")
+  }
+  // not what was sent, in the second slot
+  (b, err, _) = run { x in x.answer = { if $0.op == 0 { x.second?["hash"] = .bytes([1]) }; return $0.op == 0 ? x.slots : $1 } }
+  check([err, b.steps], ["slot_mismatch", "ruur"], "another image in the second slot: no trial, no restart")
+  (b, err, _) = run { x in x.answer = { $0.op == 0 ? ["images": .array([.map(x.running)])] : $1 } }
+  check([err, b.steps], ["slot_mismatch", "ruur"], "nothing in the second slot")
+  // the trial not taken, or taken for good
+  for (k, bad) in [("pending", false), ("permanent", true)] as [(Cbor, Cbor)] {
+    (b, err, _) = run { x in x.answer = { if ($0.op, $0.group, $0.id) == (2, 1, 0) { x.second?[k] = bad; return x.slots }; return $1 } }
+    check([err, b.steps], ["not_pending", "ruurt"], "\(k) \(bad): no restart")
+  }
+  // offsets that lead nowhere
+  (b, err, _) = run { $0.answer = { $0.id == 1 && $0.group == 1 ? ["off": 64] : $1 } }
+  check(err, "bad_offset", "the same offset for ever")
+  check(b.steps.count, 8, "given up after five")
+  for off in [Cbor(bin.count + 1), -1, .null] {
+    (b, err, _) = run { $0.answer = { $0.id == 1 && $0.group == 1 ? ["off": off] : $1 } }
+    check([err, b.steps], ["bad_offset", "ru"], "offset \(off)")
+  }
+  // lost pieces: back to what the recorder has
+  (b, err, _) = run { x in
+    var lost = false
+    x.payload = 20
+    x.answer = { if $0.id == 1, $0.group == 1, x.flash.count == 64, !lost { lost = true; x.flash.removeLast(8); return ["off": 56] }; return $1 }
+  }
+  check([err, b.flash == bin ? "whole" : "not"], [nil, "whole"], "a piece lost is sent again")
+  // late answers, silence, a link lost
+  (b, err, _) = run { $0.late = true }
+  check(err, nil, "answers to an earlier request are passed over")
+  (b, err, _) = run { $0.answer = { $0.id == 1 ? nil : $1 } }
+  check([err, b.steps], ["timeout", "ru"], "no answer")
+  (b, err, _) = run { $0.silent = true }
+  check(err, nil, "restarted before it answered")
+  (b, err, _) = run { $0.drops = false }
+  check(err, "dfuNoReboot", "answered but never restarted")
+  // for good: only when asked outright
+  let again = Board(parse)
+  again.second = ["slot": 1, "hash": .bytes(image.hash), "bootable": true]
+  try SmpDfu(again).mark(image.hash, confirm: true)
+  check(again.asked[0].body, ["hash": .bytes(image.hash), "confirm": true], "confirm")
+  print("smp vectors ok")
 }
 
 print("storecheck ok")

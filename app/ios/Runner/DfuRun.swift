@@ -13,21 +13,47 @@ import NordicDFU
 
 extension Dfu {
   private static var run: DfuRun?  // the library holds its delegates weakly
+  private static var lastGlancePct: Int?
+  private static var lastGlanceAt = Date.distantPast
 
   static func sha256(_ d: Data) -> String { SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
 
   /// Updates the recorder with peripheral identifier `id`; throws when `zip` is no DFU package.
   static func start(_ id: UUID, _ zip: Data) throws {
+    if isSmp(zip) { throw SmpError.transport }
     let fw = try DFUFirmware(zipFile: zip)
+    begin(id, zip.count)
+    run = DfuRun(id, fw)
+  }
+
+  static func begin(_ id: UUID, _ bytes: Int) {
     state = ["code": "dfuPreparing"]
     busy = true
     endedAt = nil
-    NSLog("live-record dfu %d B to %@", zip.count, id.uuidString)
-    run = DfuRun(id, fw)
+    lastGlancePct = nil
+    lastGlanceAt = .distantPast
+    NSLog("live-record dfu %d B to %@", bytes, id.uuidString)
     if #available(iOS 17.0, *) { Glance.requestTick(urgent: true) }
   }
 
-  fileprivate static func end(_ s: [String: Any]) {
+  static func progress(_ pct: Int, bytesPerSecond: Double) {
+    state = ["code": "dfuProgress", "pct": pct, "kbps": (bytesPerSecond / 100).rounded() / 10]  // KB/s, Android's B/ms
+    log?.progress(pct, kbps: bytesPerSecond / 1000)
+    let now = Date()
+    if GlanceModel.shouldPushDfuProgress(pct: pct, lastPct: lastGlancePct, now: now, lastPush: lastGlanceAt) {
+      lastGlancePct = pct
+      lastGlanceAt = now
+      if #available(iOS 17.0, *) { Glance.requestTick(urgent: true) }
+    }
+  }
+
+  static func done() {
+    log?.done()
+    if let to = log?.to { Recorder.defaults.set(to, forKey: "bleFw") }  // what the page shows until the link reads it
+    end(["code": "dfuDone"])
+  }
+
+  private static func end(_ s: [String: Any]) {
     state = s
     busy = false
     endedAt = Recorder.now()
@@ -38,7 +64,7 @@ extension Dfu {
   }
 
   /// `why`: the app's own reason (a code the page words, DfuRun.said its device log text), nil: the library's `text`.
-  fileprivate static func failed(_ why: String?, _ text: String, detail: String? = nil, code: Int? = nil) {
+  static func failed(_ why: String?, _ text: String, detail: String? = nil, code: Int? = nil) {
     log?.fail(code, text)
     end(["code": "dfuFailed", "why": why ?? NSNull(), "detail": detail ?? NSNull()])
   }
@@ -46,7 +72,7 @@ extension Dfu {
 
 /// One update, on the main thread: connect to the recorder (iOS encrypts with the bond: the control point takes only a
 /// bonded phone), write 0x06, and once it has dropped the link, find the bootloader and hand it to the library.
-private final class DfuRun: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, DFUServiceDelegate, DFUProgressDelegate, LoggerDelegate {
+final class DfuRun: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, DFUServiceDelegate, DFUProgressDelegate, LoggerDelegate {
   static let service = CBUUID(string: "00001530-1212-EFDE-1523-785FEABCD123"), cp = CBUUID(string: "00001531-1212-EFDE-1523-785FEABCD123")
   private let id: UUID, fw: DFUFirmware
   private var central: CBCentralManager?
@@ -54,8 +80,6 @@ private final class DfuRun: NSObject, CBCentralManagerDelegate, CBPeripheralDele
   private var wrote = false
   private var deadline: DispatchWorkItem?
   private var controller: DFUServiceController?
-  private var lastGlancePct: Int?
-  private var lastGlanceAt = Date.distantPast
 
   private func notifyGlance() {
     if #available(iOS 17.0, *) { Glance.requestTick(urgent: true) }
@@ -156,10 +180,7 @@ private final class DfuRun: NSObject, CBCentralManagerDelegate, CBPeripheralDele
       Dfu.log?.reached("boot")
       notifyGlance()
     case .uploading: Dfu.log?.reached("send")
-    case .completed:  // no .aborted: nothing here aborts (Android's notification can)
-      Dfu.log?.done()
-      if let to = Dfu.log?.to { Recorder.defaults.set(to, forKey: "bleFw") }  // what the page shows until the link reads it
-      Dfu.end(["code": "dfuDone"])
+    case .completed: Dfu.done()  // no .aborted: nothing here aborts (Android's notification can)
     default: break
     }
   }
@@ -170,14 +191,7 @@ private final class DfuRun: NSObject, CBCentralManagerDelegate, CBPeripheralDele
   }
 
   func dfuProgressDidChange(for part: Int, outOf totalParts: Int, to progress: Int, currentSpeedBytesPerSecond: Double, avgSpeedBytesPerSecond: Double) {
-    Dfu.state = ["code": "dfuProgress", "pct": progress, "kbps": (avgSpeedBytesPerSecond / 100).rounded() / 10]  // KB/s, Android's B/ms
-    Dfu.log?.progress(progress, kbps: avgSpeedBytesPerSecond / 1000)
-    let now = Date()
-    if GlanceModel.shouldPushDfuProgress(pct: progress, lastPct: lastGlancePct, now: now, lastPush: lastGlanceAt) {
-      lastGlancePct = progress
-      lastGlanceAt = now
-      notifyGlance()
-    }
+    Dfu.progress(progress, bytesPerSecond: avgSpeedBytesPerSecond)
   }
 
   func logWith(_ level: LogLevel, message: String) {

@@ -17,6 +17,7 @@ enum Ble {
   static let store = uuid(0), time = uuid(1), ctrl = uuid(2), data = uuid(3), live = uuid(4), find = uuid(5), auth = uuid(6), secure = uuid(7)
   static let bas = CBUUID(string: "180F"), battery = CBUUID(string: "2A19")
   static let dis = CBUUID(string: "180A"), model = CBUUID(string: "2A24"), fwRev = CBUUID(string: "2A26")
+  static let smp = CBUUID(string: "8D53DC1D-1DB7-4CD3-868B-8A527460AA84"), smpChr = CBUUID(string: "DA2E7828-FBCE-4E01-AE9E-261174997C48")
   static let timeEveryMs: Int64 = 10 * 60_000  // the phone's clock into the stream again: the board's drifts
 
   /// A unit's full name (LR-P1-XXXX: board and address).
@@ -849,7 +850,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     let name = access.name, adding = access.explicit
     do {
       try step("services", "读取设备服务") {
-        _ = try op(p, "services") { p.p.discoverServices([Ble.store, Ble.bas, Ble.dis]) }
+        _ = try op(p, "services") { p.p.discoverServices([Ble.store, Ble.bas, Ble.dis, Ble.smp]) }
         for s in q.sync(execute: { p.p.services ?? [] }) { _ = try op(p, "characteristics") { p.p.discoverCharacteristics(nil, for: s) } }
       }
       guard let chars = q.sync(execute: { p.p.services?.first { $0.uuid == Ble.store }?.characteristics })
@@ -898,6 +899,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         return
       }
       try access.select()
+      // for its next update (Recorder's "recorder" and "dfu"): MCUboot's recorders have SMP in place of the legacy DFU service
+      prefs.set((try? chr(p, Ble.smp, Ble.smpChr)) == nil ? Dfu.legacy : Dfu.smp, forKey: "bleOtaTransport")
       tag = Ble.tag(name)
       jobs.clear(); live.clear(); ctrl.clear(); data.clear()
       syncDoneKb = 0; syncTotalKb = 0; syncLiveKb = 0

@@ -20,13 +20,13 @@ CI runs `flutter analyze` and `flutter test -j 4`. If the pub host is unreachabl
 
 ## T1: native host and protocol checks
 
-Run when changing Swift protocol glue (`ios/Runner/Store.swift`, `DeviceLog.swift`, `Dfu.swift`, `Listen.swift`, `UploadQueue.swift`, `Bean.swift`, `BeanSync.swift`) or Android JVM code. These need no device.
+Run when changing Swift protocol glue (`ios/Runner/Store.swift`, `DeviceLog.swift`, `Dfu.swift`, `SmpDfu.swift`, `Listen.swift`, `UploadQueue.swift`, `Bean.swift`, `BeanSync.swift`) or Android JVM code. These need no device.
 
 `storecheck` is Foundation-only and runs on Linux or macOS (CI's `app` job runs it on `ubuntu-24.04`); `uploadcheck` uses CryptoKit to verify account ownership. `beancheck` uses CryptoKit/CommonCrypto and runs on macOS only (CI's `bean-check` job runs on `macos-15`):
 
 ```bash
 cd app
-swiftc -o "${TMPDIR:-/tmp}/storecheck" ios/Runner/Store.swift ios/Runner/DeviceLog.swift ios/Runner/Dfu.swift ios/Runner/Listen.swift "$PWD/ios/StoreCheck/main.swift" && "${TMPDIR:-/tmp}/storecheck"
+swiftc -o "${TMPDIR:-/tmp}/storecheck" ios/Runner/Store.swift ios/Runner/DeviceLog.swift ios/Runner/Dfu.swift ios/Runner/Listen.swift ios/Runner/SmpDfu.swift "$PWD/ios/StoreCheck/main.swift" && "${TMPDIR:-/tmp}/storecheck"
 # macOS only
 swiftc -o "${TMPDIR:-/tmp}/uploadcheck" ios/Runner/UploadQueue.swift ios/Runner/Store.swift "$PWD/ios/UploadCheck/main.swift" && "${TMPDIR:-/tmp}/uploadcheck"
 swiftc -o "${TMPDIR:-/tmp}/beancheck" ios/Runner/Bean.swift ios/Runner/BeanSync.swift ios/Runner/Store.swift "$PWD/ios/BeanCheck/main.swift" && "${TMPDIR:-/tmp}/beancheck"
