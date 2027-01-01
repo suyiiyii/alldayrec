@@ -94,6 +94,20 @@ enum Ble {
     return FindLogEntry(device: device, text: text, level: level, path: path, target: shownTarget, seconds: sec, ms: elapsed, error: error)
   }
 
+  /// Why a recorder's certificate check failed (TenantCertAuth.swift): codes only, nothing of the exchange.
+  static func authFailed(_ name: String, _ error: Error) {
+    let text: String, fields: [String: Any]
+    switch error as? TenantAuthError {
+    case .rejected(let status, let failed)?:
+      text = status == 8 ? "这个录音设备属于另一个账号，没有连接" : "录音设备拒绝了归属验证（状态 \(status)，步骤 \(failed)）"
+      fields = ["status": status, "failedType": failed]
+    case .noCertificate?: (text, fields) = ("手机上没有当前账号的设备证书，也没能从服务器取到：联网后再连一次", ["reason": "no_certificate"])
+    case .notConfirmed?: (text, fields) = ("录音设备等待重新认领，没有得到确认", ["reason": "not_confirmed"])
+    case nil: (text, fields) = ("归属验证没有完成", ["reason": "incomplete"])
+    }
+    DeviceLog.app(tag(name), "tenant_auth", text, level: "warn", fields: fields)
+  }
+
   static func logFind(path: String, target: String?, seconds: Int, ms: Int, error: String?) {
     let e = findLogEntry(path: path, target: target, seconds: seconds, ms: ms, error: error, fallbackDevice: DeviceLog.mine())
     var fields: [String: Any] = ["path": e.path, "target": e.target, "seconds": e.seconds, "ms": e.ms, "ok": e.error == nil]
@@ -257,7 +271,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     trial = result; identify = find; permit = access
     defer { stop() }
     q.sync { central = CBCentralManager(delegate: self, queue: q) }
-    try requireOwnership(result.poll(100) == true)
+    try requireOwnership(result.poll(access.offline ? 240 : 100) == true)  // a recorder of another account is erased first
   }
 
   private func prove(_ c: Conn, _ access: Ownership) throws -> Data {
@@ -269,7 +283,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }, receive: { timeout in
       guard let bytes = auth.poll(timeout) else { throw OwnershipError.denied }
       return bytes
-    })
+    }, alive: { alive(c) })
   }
 
   private static func mono() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -615,7 +629,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         try a.open(repair: repair)
         q.async { [self] in
           checking = false
-          guard on, a.valid, prefs.string(forKey: "bleName") == name,
+          guard on, a.valid, prefs.string(forKey: "bleName") == name, !prefs.bool(forKey: "bleKicked"),
                 repair ? repairForeground : prefs.string(forKey: "bleId") == a.address else { a.close(); return }
           permit = a
           connect(p, auto: false)
@@ -728,7 +742,6 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
   /// The recorder no longer knows this phone: no pairing behind the person's back, no reconnecting. Must run on q.
   private func kicked(_ p: CBPeripheral, _ why: String) {
-    guard p === peripheral else { return }
     Ble.log("kicked: \(why)")
     clearRepairProbe(connected: false)
     prefs.set(true, forKey: "bleKicked")
@@ -860,7 +873,17 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       if access.managed {
         try requireOwnership(a?.properties.contains([.indicate, .write]) == true && b?.properties.contains(.write) == true)
         try subscribe(p, Ble.auth)
-        try access.commit(prove(p, access))
+        if access.offline {
+          pairingFailed = true  // set first: a refusal ends with the recorder dropping the link (gone())
+          try step(adding ? "pairingDialog" : "encrypting", "验证归属并建立加密连接") {
+            let result = try prove(p, access), outcome = Int(result[1])
+            try access.commit(result)
+            let what = ["录音设备认出了这个账号", "录音设备已归这个账号", "录音设备重新配对，原有录音都在", "录音设备换到这个账号，旧录音已清除"]
+            DeviceLog.app(Ble.tag(name), "tenant_auth", what[outcome], fields: ["outcome": outcome])
+          }
+          staleNote = nil
+          pairingFailed = false
+        } else { try access.commit(prove(p, access)) }
         if !access.committed { trial?.put(true); return }
       } else {
         // the first encrypted read: iOS pairs here if it has no keys for the recorder (its dialog: up to the recorder's
@@ -1001,7 +1024,20 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     } catch is Gone {
     } catch {
       if !access.committed {
-        q.async { [self] in
+        q.sync {
+          // The recorder drops the link right after its refusal: gone() may have been here first. What it said still
+          // counts for the bound recorder.
+          if trial == nil, on, conn === p || peripheral === p.p
+              || (conn == nil && prefs.string(forKey: "bleName") == name && prefs.string(forKey: "bleId") == access.address) {
+            if case .rejected(8, _)? = error as? TenantAuthError {
+              return kicked(p.p, "belongs to another account")  // asking again changes nothing
+            }
+            if access.offline && BleLink.stale(error) {
+              forgotten(p.p)
+              central?.cancelPeripheralConnection(p.p)
+              return
+            }
+          }
           guard alive(p) else { return }
           state = ["code": "linkError", "detail": "permission_denied"]
           central?.cancelPeripheralConnection(p.p)

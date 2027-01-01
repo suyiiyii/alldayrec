@@ -6,6 +6,33 @@ func requireOwnership(_ condition: Bool) throws {
   if !condition { throw OwnershipError.denied }
 }
 
+// Strict JSON fields of the ownership and certificate answers; binary is canonical unpadded Base64url.
+extension Data {
+  var encoded: String {
+    base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+  }
+}
+extension Dictionary where Key == String, Value == Any {
+  func id(_ key: String) throws -> String {
+    guard let s = self[key] as? String, (1...64).contains(s.utf8.count),
+          s.range(of: "[^A-Za-z0-9_-]", options: .regularExpression) == nil else { throw OwnershipError.denied }
+    return s
+  }
+  func number(_ k: String) throws -> Int {
+    guard let n = self[k] as? NSNumber, ["q", "i", "s"].contains(String(cString: n.objCType)),
+          let value = self[k] as? Int else { throw OwnershipError.denied }
+    return value
+  }
+  func binary(_ k: String, _ size: Int) throws -> Data {
+    guard let s = self[k] as? String,
+          let b = Data(base64Encoded: s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                        + String(repeating: "=", count: (3 - size % 3) % 3)), b.count == size, b.encoded == s
+    else { throw OwnershipError.denied }
+    return b
+  }
+}
+
 enum RecorderAccess {
   static func canUse(_ state: String, use: Bool, shared: Bool) -> Bool {
     use && (state == "owned_by_me" || state == "shared_with_me" && shared)

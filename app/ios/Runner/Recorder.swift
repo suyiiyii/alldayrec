@@ -49,6 +49,42 @@ enum Recorder {
     slicer?.activeCapture
   }
 
+  private static var eraseAlert: UIAlertController?  // main: one such question at a time
+  /// Before a recorder of another account is taken over: everything on it goes. Blocks the link's thread for the
+  /// answer. No answer in time, nobody at the screen, or the link or account gone (`stillValid`) is a no.
+  static func confirmErase(_ name: String, _ seconds: Double, stillValid: () -> Bool) -> Bool {
+    guard seconds > 1 else { return false }
+    let answer = DispatchSemaphore(value: 0), until = DispatchTime.now() + seconds
+    let over = Shared(wrappedValue: false)  // said at once: main may be busy, its queue still holding the question
+    var yes = false, alert: UIAlertController?  // main
+    DispatchQueue.main.async {
+      let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive }
+      guard !over.wrappedValue, eraseAlert == nil, var top = scene?.keyWindow?.rootViewController else { answer.signal(); return }
+      while let p = top.presentedViewController { top = p }
+      if top.isBeingPresented || top.isBeingDismissed || top is UIAlertController { answer.signal(); return }
+      let a = UIAlertController(title: NSLocalizedString("Erase this recorder?", comment: ""),
+                                message: String(format: NSLocalizedString("%@ was used with another account. Continuing permanently erases the recordings still on it.", comment: ""), name),
+                                preferredStyle: .alert)
+      func end(_ erase: Bool) { eraseAlert = nil; yes = erase; answer.signal() }
+      a.addAction(UIAlertAction(title: NSLocalizedString("Cancel", comment: ""), style: .cancel) { _ in end(false) })
+      a.addAction(UIAlertAction(title: NSLocalizedString("Erase and use", comment: ""), style: .destructive) { _ in end(true) })
+      alert = a
+      eraseAlert = a
+      top.present(a, animated: true) { if over.wrappedValue { a.dismiss(animated: true) } }
+    }
+    while answer.wait(timeout: min(until, .now() + 0.25)) == .timedOut {
+      if .now() < until && stillValid() { continue }
+      over.wrappedValue = true
+      DispatchQueue.main.async {  // still coming up: taken down once it is there (above)
+        guard let a = alert, eraseAlert === a else { return }
+        eraseAlert = nil
+        if a.presentingViewController != nil && !a.isBeingPresented { a.dismiss(animated: true) }
+      }
+      return false
+    }
+    return yes
+  }
+
   /// Main thread only. An already running producer never learns another owner's paths.
   private static func selectAccount(_ a: [String: Any], resumeQueue: Bool) {
     defer { Ownership.updateLogin(queue, a["ownershipBearer"] as? String) }

@@ -1,7 +1,7 @@
 name: app
 on:
   pull_request:  # only on PRs: main gets what a green PR ran
-    paths: ['app/**', 'fixtures/**', '.github/workflows/app.yml', '.github/scripts/apk-toolchain.sh']
+    paths: ['app/**', 'fixtures/**', 'docs/test-vectors/tenant_cert_auth_v2.json', '.github/workflows/app.yml', '.github/scripts/apk-toolchain.sh']
 
 concurrency:  # a new push to a PR cancels its run still going
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -75,3 +75,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: swiftc -o "$RUNNER_TEMP/uploadcheck" ios/Runner/UploadQueue.swift ios/Runner/Store.swift "$PWD/ios/UploadCheck/main.swift" && "$RUNNER_TEMP/uploadcheck"
       - run: swiftc -o "$RUNNER_TEMP/beancheck" ios/Runner/Bean.swift ios/Runner/BeanSync.swift ios/Runner/Store.swift "$PWD/ios/BeanCheck/main.swift" && "$RUNNER_TEMP/beancheck"
+      # tenant certificates (TenantCertAuth.swift) against the shared vectors and a fake recorder, then the ownership client
+      - run: swiftc -o "$RUNNER_TEMP/certcheck" ios/Runner/RecorderAuth.swift ios/Runner/TenantCertAuth.swift ios/CertCheck/FakeBoard.swift "$PWD/ios/CertCheck/main.swift" && "$RUNNER_TEMP/certcheck"
+      - run: python3 ios/OwnershipClientCheck/check.py
