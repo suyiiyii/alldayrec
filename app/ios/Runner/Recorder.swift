@@ -152,7 +152,8 @@ enum Recorder {
       case "captureUpload":
         let raw = a["config"] as? [String: Any]
         let reqAt = (a["requestedAt"] as? NSNumber)?.int64Value ?? 0
-        CaptureUploadStore.applySnapshot(defaults, raw: raw, requestStartedAtMs: reqAt)
+        let (_, changed) = CaptureUploadStore.applySnapshotResult(defaults, raw: raw, requestStartedAtMs: reqAt)
+        if changed { reportPhoneStatus() }
         result(CaptureUploadStore.statusReport(defaults, activeCapture: activeCaptureParams))
       case "status": result(status().merging(["oldestQueued": Uploader.oldestQueued(dir) ?? NSNull()]) { $1 })
       case "takeLink":
@@ -769,8 +770,16 @@ enum Recorder {
     defaults.removeObject(forKey: "endAt")  // a new recording carries on: no end for the last stop
     defaults.removeObject(forKey: "endDevice")
     upload()
+    if defaults.string(forKey: "source") != "ble" { reportPhoneStatus() }
     syncWidgetRecordingState(feedback: nil)
     return nil
+  }
+
+  /// Reports phone-mic `hw.capture_upload` status to `/api/device-status` when pure phone-mic recording is active.
+  static func reportPhoneStatus() {
+    guard activeCaptureParams != nil else { return }
+    let dev = defaults.string(forKey: "device") ?? "phone"
+    uploader?.report(dev, [:])
   }
 
   private static func startLink() {
@@ -1006,6 +1015,8 @@ enum Recorder {
       interruptedAt = micRecoveryAt
       defaults.set(now(), forKey: "micActiveAt")
       defaults.removeObject(forKey: "endAt")
+      upload()
+      reportPhoneStatus()
       defaults.removeObject(forKey: "endDevice")
       if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
       applyNotice(.clear)
@@ -1589,6 +1600,9 @@ enum Glance {
                                         syncStalled: syncStalled, behindDeferred: deferred,
                                         backlogBehindS: cu.recorderBacklogS, pendingBacklogAgeS: cu.pendingAgeS)
     func date(_ ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
+    // Compute warning flags at exact second resolution before rounding display values to whole minutes.
+    let behindWarn = GlanceModel.warnsBehind(behind, deferred: deferred, thresholdS: cu.recorderBacklogS)
+    let pendingWarn = pending > 0 && pendingAge >= cu.pendingAgeS
     // Whole minutes in the content state: seconds would change every tick and make the app push far too often.
     let behindMin = behind >= 60 ? behind / 60 * 60 : 0
     let pendingAgeMin = pendingAge >= 60 ? pendingAge / 60 * 60 : 0
@@ -1603,7 +1617,8 @@ enum Glance {
       behindDeferred: deferred && behindMin > 0,
       ownerKey: activeOwner, sessionGen: sessionGeneration,
       lowBatteryPct: cu.lowBatteryPct, backlogBehindS: cu.recorderBacklogS,
-      pendingBacklogAgeS: cu.pendingAgeS, pauseS: cu.pauseS)
+      pendingBacklogAgeS: cu.pendingAgeS, pauseS: cu.pauseS,
+      behindWarn: behindWarn, pendingWarn: pendingWarn)
     st.talk = parsedTalk
     return st
   }

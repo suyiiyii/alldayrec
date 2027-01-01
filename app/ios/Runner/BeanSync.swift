@@ -57,6 +57,7 @@ protocol BeanIo: AnyObject {
   /// Joins the bean's hotspot and opens its WebSocket (`endpoint`: the 1A/05 answer); send and receive go over it then,
   /// until wifiLeave() (FINISH, the hotspot forgotten).
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws
+  func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8], config: BeanHotspotConfig) throws
   func wifiLeave()
   /// reconnect_s (SU-722): the WebSocket closed and a new one on the same hotspot, within about 5 s, or it throws
   func wifiReconnect() throws
@@ -83,6 +84,9 @@ extension BeanIo {  // a link without Wi-Fi (the checks' fakes unless they say o
   func fastKept() -> BeanSync.Kept { .none }
   func fastProgress(_ doneKb: Int64, _ totalKb: Int64) {}
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws { throw Bean.Fail("no Wi-Fi") }
+  func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8], config: BeanHotspotConfig) throws {
+    try wifiJoin(ssid, password, endpoint)
+  }
   func wifiLeave() {}
   func wifiReconnect() throws { throw Bean.Fail("no Wi-Fi") }
   func wifiState() -> [String: Any] { [:] }
@@ -1124,7 +1128,7 @@ final class BeanSync {
     var t1 = io.monotonicNow(), why = "", rollover = false, note: String?
     Bean.Timeline.atJoin = tl
     do {
-      try io.wifiJoin(ssid, password, a.payload)
+      try io.wifiJoin(ssid, password, a.payload, config: wifiCfg)
       t1 = io.monotonicNow()
       wifiAt(["step": "transfer"])
       reader = Bean.Reader(); inbox = []
@@ -2067,7 +2071,7 @@ final class BeanSync {
     }
     let n = overWifi ? f.wifiTries : f.tries
     let limit = overWifi ? wifiCfg.fileRetries + 1 : io.hotspotConfig().dayTries
-    guard n == limit else { return }
+    guard n >= limit else { return }
     if !overWifi { f.tries = 0; f.wait = io.now() + 86_400_000 }  // the next day, its tries anew
     log("bean_xfer", "文件 \(id) 从单元 \(gap(f) ?? -1) 起\(overWifi ? "在 Wi-Fi 上" : "")取了 \(n) 次仍不全，" +
         (overWifi ? "这次快传不再取它，留给蓝牙" : "取不到，明天再试"), overWifi ? "warn" : "error", ["file": id, "gap": gap(f) ?? -1, "wifi": overWifi])
@@ -2231,7 +2235,7 @@ final class BeanSync {
   private func complete(_ x: Xfer, _ result: Int, _ why: String = "") {
     flush()
     xfer = nil
-    quietUntil = io.now() + Int64(io.hotspotConfig().fileGapMs)
+    quietUntil = io.now() + Int64(overWifi ? wifiCfg.fileGapMs : io.hotspotConfig().fileGapMs)
     let f = files[x.file]
     // what of it never came, to where it was to end (the debug read's `to`, rest()'s cut, else the file's end): nil unknown
     let end = x.until >= 1 ? x.until : f?.total ?? -1

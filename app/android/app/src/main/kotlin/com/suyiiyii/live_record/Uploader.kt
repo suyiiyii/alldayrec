@@ -151,7 +151,8 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                 continue
             }
             if (note?.get("code") == "connectionRequired") note = null
-            val cfg = CaptureUploadStore.effective(prefs)
+            val snap = CaptureUploadStore.snapshot(prefs)
+            val cfg = snap.config
             if (haltedAt > 0) {  // over the cooldown the refusal is over, whatever the retry gets: uploadOnly's drain reads it
                 if (System.currentTimeMillis() - haltedAt < cfg.refusedCooldownMs) { retry.tryAcquire(2, java.util.concurrent.TimeUnit.SECONDS); continue }
                 haltedAt = 0
@@ -162,25 +163,40 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
             ends(q)
             if (q.isEmpty()) { sleep(200); continue }
             val b = batch(q, cfg.batchMax, cfg.batchGapMs.toLong())
+            // Read local queue bytes separately so local file I/O errors never trigger capture_upload auto-fallback.
+            val body = try {
+                b.fold(ByteArray(0)) { acc, f -> acc + f.readBytes() }
+            } catch (e: Exception) {
+                if (!current(account)) continue
+                Log.w("live-record", "local queue read failed (${fails + 1}): ${e.message}")
+                if (++fails == 1) {
+                    failedAt = System.currentTimeMillis()
+                    events.app(deviceOf(b[0]).ifEmpty { device }, "upload_fail", "上传失败：${e.message}", "error")
+                }
+                note = say("uploadFailed", "detail" to e.message)
+                retry.tryAcquire(cfg.retryDelayMs(fails), java.util.concurrent.TimeUnit.MILLISECONDS)
+                continue
+            }
+            if (!current(account)) continue  // account changed during queue or file I/O
+            var uploadDoneOk = false
             try {
                 // the hold with every upload while there is one: the server lets go when an upload comes without it
                 val held = hold(deviceOf(b[0]))
                 var got: ByteArray? = null
-                val body = b.fold(ByteArray(0)) { acc, f -> acc + f.readBytes() }
-                if (!current(account)) continue  // account changed during queue or file I/O
                 val gQuery = glanceQuery(RecorderService.glance, prefs)
-                val reqStartedAt = System.currentTimeMillis()
+                val reqToken = CaptureUploadStore.beginRequest()
                 val code = post(account, "/api/chunks?device=${enc(deviceOf(b[0]).ifEmpty { device })}&start=${startMs(b[0])}" +
                                 (held?.let { "&hold=$it" } ?: "") + (if (deviceOf(b[0]).isEmpty()) "&capture_gain_db=${gainDbOf(b[0])}" else "") +
                                 gQuery,
-                                body, "audio/ogg") { got = it }
+                                body, "audio/ogg",
+                                connectTimeoutMs = cfg.connectTimeoutMs, readTimeoutMs = cfg.readTimeoutMs) { got = it }
                 // A stale success cannot remove a frozen file or publish its conversation in a new account.
                 if (!current(account)) continue
                 val a = answer(code, got)
                 if (a == Answer.OK) synchronized(changes) {
                     if (current(account)) {
-                        CaptureUploadStore.onUploadNonRetryableOutcome(prefs)
-                        got?.let { slices(it); captureUpload(it, reqStartedAt); talk(it, polledGlance = gQuery.isNotEmpty()) }
+                        CaptureUploadStore.onUploadNonRetryableOutcome(prefs, snap.sessionGen, snap.signature)
+                        got?.let { slices(it); captureUpload(it, reqToken); talk(it, polledGlance = gQuery.isNotEmpty()) }
                     }
                 }
                 if (!current(account)) continue
@@ -188,10 +204,9 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                 if (a == Answer.OK || a == Answer.BAD_AUDIO) { if (held != null) holding += deviceOf(b[0]) else holding -= deviceOf(b[0]) }  // the server took the hold either way
                 when (a) {
                     Answer.OK -> {
+                        uploadDoneOk = true
                         note = null
                         okAt = System.currentTimeMillis()
-                        b.forEach { RecordingToday.recordUploaded(prefs, it); keep(it, okAt) }
-                        sent += b.size
                         if (fails > 0) {
                             val s = (okAt - failedAt) / 1000
                             events.app(deviceOf(b[0]).ifEmpty { device }, "upload_ok", "上传恢复（之前连续失败 $fails 次，${if (s < 120) "$s 秒" else "${s / 60} 分钟"}）",
@@ -200,7 +215,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                         fails = 0
                     }
                     Answer.BAD_AUDIO -> {  // quarantine the bytes without blocking later pieces
-                        CaptureUploadStore.onUploadNonRetryableOutcome(prefs)
+                        CaptureUploadStore.onUploadNonRetryableOutcome(prefs, snap.sessionGen, snap.signature)
                         val bytes = b.sumOf { it.length() }
                         events.app(deviceOf(b[0]).ifEmpty { device }, "upload_rejected", "服务端无法解码 ${b.size} 块" +
                             "（起于 ${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(startMs(b[0])))}，${bytes / 1024} KB），留在手机上",
@@ -213,7 +228,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                         note = say("rejected")
                     }
                     Answer.AUTH, Answer.REFUSED -> {  // not the server's "not audio": a proxy's, a token's; the pieces stay
-                        CaptureUploadStore.onUploadNonRetryableOutcome(prefs)
+                        CaptureUploadStore.onUploadNonRetryableOutcome(prefs, snap.sessionGen, snap.signature)
                         synchronized(changes) {
                             if (current(account)) {
                                 haltedAt = System.currentTimeMillis()
@@ -231,21 +246,37 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                 if (!current(account)) continue
                 Log.w("live-record", "upload failed (${fails + 1}): ${e.message}")
                 val reason = e.message ?: e.javaClass.simpleName
-                CaptureUploadStore.onUploadRetryableFailure(prefs, reason) { count, why ->
-                    events.app(deviceOf(b[0]).ifEmpty { device }, "capture_upload_fallback",
+                val reportDev = deviceOf(b[0]).ifEmpty { device }
+                CaptureUploadStore.onUploadRetryableFailure(prefs, reason, snap.sessionGen, snap.signature) { count, why ->
+                    events.app(reportDev, "capture_upload_fallback",
                         "下发参数连续上传失败 $count 次，已自动退回内置默认值（$why）", "warn",
                         mapOf("failures" to count, "reason" to why))
+                    report(reportDev, emptyMap())
                 }
                 if (++fails == 1) {
                     failedAt = System.currentTimeMillis()
-                    events.app(deviceOf(b[0]).ifEmpty { device }, "upload_fail", "上传失败：${e.message}", "error")
+                    events.app(reportDev, "upload_fail", "上传失败：${e.message}", "error")
                 }
                 note = say("uploadFailed", "detail" to e.message)
                 val retryCfg = CaptureUploadStore.effective(prefs)
                 retry.tryAcquire(retryCfg.retryDelayMs(fails), java.util.concurrent.TimeUnit.MILLISECONDS)
             }
+            if (uploadDoneOk) {
+                // Local archive/cleanup runs outside network retryable-failure accounting.
+                try {
+                    b.forEach { RecordingToday.recordUploaded(prefs, it); keep(it, okAt) }
+                    sent += b.size
+                } catch (e: Exception) {
+                    if (!current(account)) continue
+                    Log.w("live-record", "local archive failed (${fails + 1}): ${e.message}")
+                    if (++fails == 1) failedAt = System.currentTimeMillis()
+                    retry.tryAcquire(CaptureUploadStore.effective(prefs).retryDelayMs(fails), java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
+            }
         }
     }
+
+    internal var phoneInfoProvider: () -> Map<String, Any?> = { DeviceLog.phone() }
 
     /** What the phone last read from its BLE recorder, for the server's progress page, with the phone's own state and
      *  this recorder's upload queue; best effort, off this thread. */
@@ -254,15 +285,15 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         try { post(account, "/api/device-status?device=${enc(device)}", statusPayload(device, hw).toString().toByteArray(), "application/json") } catch (_: Exception) {}
     }.start()
 
-    internal fun statusPayload(device: String, hw: Map<String, Any?>, phone: Map<String, Any?> = DeviceLog.phone()): org.json.JSONObject {
-        val cu = CaptureUploadStore.statusReport(prefs, RecorderService.slicer?.activeCapture)
+    internal fun statusPayload(device: String, hw: Map<String, Any?>, phone: Map<String, Any?> = phoneInfoProvider()): org.json.JSONObject {
+        val cu = CaptureUploadStore.statusReport(prefs, RecorderService.activeMicCapture())
         return org.json.JSONObject(hw + phone + queued(device) + ("capture_upload" to cu))
     }
 
     /** `device`'s pieces waiting (how many, KB, the oldest's age in s) and how uploads go: failures in a row, s since the
      *  last one the server took (null: none since the app started). */
     fun queued(device: String, now: Long = System.currentTimeMillis()): Map<String, Any?> {
-        val q = queue(dir).filter { deviceOf(it) == device }
+        val q = queue(dir).filter { deviceOf(it).ifEmpty { this.device } == device }
         return mapOf("queue_n" to q.size, "queue_kb" to q.sumOf { it.length() } / 1024, "queue_age_s" to q.firstOrNull()?.let { (now - startMs(it)) / 1000 },
                      "upload_fails" to fails, "upload_ok_s" to okAt.takeIf { it > 0 }?.let { (now - it) / 1000 })
     }
@@ -329,10 +360,13 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
 
     /** Independently parses `capture_upload` from the upload's HTTP 200 JSON (works in background/screen-off
      *  without Dart or `slice` succeeding). Missing/null/empty restores built-in defaults. */
-    private fun captureUpload(reply: ByteArray, requestStartedAtMs: Long) {
+    private fun captureUpload(reply: ByteArray, reqToken: CaptureUploadStore.RequestToken) {
         val root = try { org.json.JSONObject(String(reply)) } catch (_: Exception) { return }
         val cu = root.optJSONObject("capture_upload")
-        CaptureUploadStore.applySnapshot(prefs, cu, requestStartedAtMs)
+        val (_, changed) = CaptureUploadStore.applySnapshotResult(prefs, cu, token = reqToken)
+        if (changed && RecorderService.activeMicCapture() != null) {
+            report(device, emptyMap())
+        }
     }
 
     /** The device's conversation in the answer (`talk`, SU-776 / SU-1772), plus upload-response live-summary fallback. */
@@ -388,11 +422,22 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
     }
 
     /** `reply` gets the body of the answer, whatever its code. */
-    private fun post(account: UploadTarget, url: String, body: ByteArray, type: String?, reply: (ByteArray) -> Unit = {}): Int {
+    private fun post(
+        account: UploadTarget,
+        url: String,
+        body: ByteArray,
+        type: String?,
+        connectTimeoutMs: Int? = null,
+        readTimeoutMs: Int? = null,
+        reply: (ByteArray) -> Unit = {},
+    ): Int {
         if (!current(account)) throw java.io.InterruptedIOException("Upload session changed")
-        val cfg = CaptureUploadStore.effective(prefs)
+        val cfg = if (connectTimeoutMs == null || readTimeoutMs == null) CaptureUploadStore.effective(prefs) else null
         val c = URL(account.server + url).openConnection() as HttpURLConnection
-        c.requestMethod = "POST"; c.connectTimeout = cfg.connectTimeoutMs; c.readTimeout = cfg.readTimeoutMs; c.doOutput = true
+        c.requestMethod = "POST"
+        c.connectTimeout = connectTimeoutMs ?: cfg!!.connectTimeoutMs
+        c.readTimeout = readTimeoutMs ?: cfg!!.readTimeoutMs
+        c.doOutput = true
         c.setRequestProperty("Authorization", "Bearer ${account.token}")
         if (type != null) c.setRequestProperty("Content-Type", type)
         c.outputStream.use { it.write(body) }

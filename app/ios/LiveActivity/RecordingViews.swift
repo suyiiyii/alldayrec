@@ -289,7 +289,8 @@ struct GlancePalette {
 private func severity(_ s: RecordingAttributes.ContentState) -> GlanceSeverity {
   GlanceModel.severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
                        behindDeferred: s.behindDeferred, dfuStage: s.dfuStage,
-                       lowBatteryPct: s.lowBatteryPct, backlogBehindS: s.backlogBehindS)
+                       lowBatteryPct: s.lowBatteryPct, backlogBehindS: s.backlogBehindS,
+                       behindWarn: s.behindWarn)
 }
 
 @available(iOS 17.0, *)

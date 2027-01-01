@@ -1422,9 +1422,9 @@ do {
   check(cfg.recorderBacklogS, 300, "recorderBacklogS accepted")
   check(cfg.pauseS, 86400, "pauseS clamped to 86400")
 
-  // Explicit 0 and 1 integer acceptance (never confused with false/true)
+  // Explicit 0 and 1 integer acceptance (never confused with false/true) and NSDecimalNumber float rejection
   let zeroOneObj = try! JSONSerialization.jsonObject(
-    with: Data(#"{"batch_max":1,"bean_file_retries":0,"bean_reopens":1,"phone_gain_db":0,"bean_day_tries":null}"#.utf8)
+    with: Data(#"{"batch_max":1,"bean_file_retries":0,"bean_reopens":1,"phone_gain_db":0,"bean_day_tries":null,"pause_s":1.00000000000000000000}"#.utf8)
   ) as! [String: Any]
   let zeroOneCfg = CaptureUploadConfig.parse(zeroOneObj)
   check(zeroOneCfg.batchMax, 1, "int 1 accepted")
@@ -1432,6 +1432,40 @@ do {
   check(zeroOneCfg.beanHotspot.reopens, 1, "int 1 accepted for reopens")
   check(zeroOneCfg.phoneGainDb, 0, "int 0 accepted for gain")
   check(zeroOneCfg.beanHotspot.dayTries, 10, "null rejected -> default")
+  check(zeroOneCfg.pauseS, 300, "high-precision decimal float 1.00000000000000000000 rejected -> default")
+
+  // Same-ms monotonic request token ordering, cross-config failure isolation, and sessionGen clear guard
+  let isoSuite = "storecheck.cu.iso.\(UUID().uuidString)"
+  let isoPrefs = UserDefaults(suiteName: isoSuite)!
+  defer { isoPrefs.removePersistentDomain(forName: isoSuite) }
+  CaptureUploadStore.resetSession()
+  let tok1 = CaptureUploadStore.beginRequest(startedAtMs: 5000)
+  let tok2 = CaptureUploadStore.beginRequest(startedAtMs: 5000)
+  _ = CaptureUploadStore.applySnapshot(isoPrefs, raw: ["batch_max": 20], token: tok2)
+  check(CaptureUploadStore.effective(isoPrefs).batchMax, 20, "newer seq adopted at same ms")
+  _ = CaptureUploadStore.applySnapshot(isoPrefs, raw: ["batch_max": 5], token: tok1)
+  check(CaptureUploadStore.effective(isoPrefs).batchMax, 20, "older seq rejected at same ms")
+
+  let snapA = CaptureUploadStore.snapshot(isoPrefs)
+  _ = CaptureUploadStore.applySnapshot(isoPrefs, raw: ["batch_max": 14], requestStartedAtMs: 6000)
+  let snapB = CaptureUploadStore.snapshot(isoPrefs)
+  check(snapA.signature != snapB.signature, true, "distinct config signatures")
+  for _ in 0..<3 {
+    check(CaptureUploadStore.onUploadRetryableFailure(isoPrefs, reason: "stale A",
+                                                      expectedSessionGen: snapA.sessionGen,
+                                                      expectedSignature: snapA.signature), false, "stale A fail ignored")
+  }
+  check(CaptureUploadStore.isFallback(isoPrefs), false, "B not degraded by A failures")
+  check(CaptureUploadStore.effective(isoPrefs).batchMax, 14, "B stays active")
+  check(CaptureUploadStore.onUploadRetryableFailure(isoPrefs, reason: "B1", expectedSessionGen: snapB.sessionGen, expectedSignature: snapB.signature), false, "B fail 1")
+  check(CaptureUploadStore.onUploadRetryableFailure(isoPrefs, reason: "B2", expectedSessionGen: snapB.sessionGen, expectedSignature: snapB.signature), false, "B fail 2")
+  check(CaptureUploadStore.onUploadRetryableFailure(isoPrefs, reason: "B3", expectedSessionGen: snapB.sessionGen, expectedSignature: snapB.signature), true, "B fail 3 triggers fallback")
+  check(CaptureUploadStore.isFallback(isoPrefs), true, "B fallback active")
+
+  let oldSessionTok = CaptureUploadStore.beginRequest(startedAtMs: 7000)
+  CaptureUploadStore.clear(isoPrefs)
+  _ = CaptureUploadStore.applySnapshot(isoPrefs, raw: ["batch_max": 9], token: oldSessionTok)
+  check(CaptureUploadStore.effective(isoPrefs), CaptureUploadConfig.defaultConfig, "stale session token cannot write after clear")
 
   // iOS effective omits connect_timeout_s and android_audio_source, includes widget_pending_age_s inside effective
   let eff = cfg.toEffectiveMap(activeCapture: nil)

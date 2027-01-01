@@ -21,7 +21,8 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
              private val onPieceHandoff: ((() -> File) -> Unit)? = null,
              val captureGainDb: Int = CAPTURE_GAIN_DB,
              val requestedAudioSource: String = "MIC",
-             val opusBitrateBps: Int = DEFAULT_OPUS_BITRATE_BPS) {
+             val opusBitrateBps: Int = DEFAULT_OPUS_BITRATE_BPS,
+             private val onCaptureReady: (() -> Unit)? = null) {
     private val events = DeviceLog.channel()
     @Volatile var actualAudioSource: String = requestedAudioSource
         private set
@@ -165,36 +166,52 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
     private fun micLoop() {
         val startWall = System.currentTimeMillis()
         val minBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val pcm = ByteArray(sr * 2 / 50)  // 20 ms
         val requestedCode = resolveAudioSource(requestedAudioSource)
         var rec: AudioRecord? = null
-        try {
-            val candidate = AudioRecord(requestedCode, sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 4)
-            if (candidate.state == AudioRecord.STATE_INITIALIZED) {
-                rec = candidate
-                actualAudioSource = if (requestedCode == MediaRecorder.AudioSource.MIC) "MIC" else requestedAudioSource
-            } else {
-                candidate.release()
+        var firstReadBytes = 0
+        if (requestedCode != MediaRecorder.AudioSource.MIC) {
+            var candidate: AudioRecord? = null
+            try {
+                candidate = AudioRecord(requestedCode, sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 4)
+                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    candidate.startRecording()
+                    val first = candidate.read(pcm, 0, pcm.size)
+                    if (first >= 0) {
+                        rec = candidate
+                        firstReadBytes = first
+                        actualAudioSource = requestedAudioSource
+                        candidate = null
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                if (candidate != null) {
+                    runCatching { candidate.stop() }
+                    runCatching { candidate.release() }
+                }
             }
-        } catch (_: Exception) {}
+        }
         if (rec == null) {
             actualAudioSource = "MIC"
             rec = AudioRecord(MediaRecorder.AudioSource.MIC, sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 4)
+            rec.startRecording()
         }
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
         try {
-            encode(rec, codec, startWall)
+            encode(rec, codec, startWall, pcm, firstReadBytes)
         } finally {
             try { muxer?.release() } finally { rec.release(); codec.release() }
         }
     }
 
-    private fun encode(rec: AudioRecord, codec: MediaCodec, startWall: Long) {
+    private fun encode(rec: AudioRecord, codec: MediaCodec, startWall: Long, pcm: ByteArray, initialBytes: Int) {
         codec.configure(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, sr, 1).apply {
             setInteger(MediaFormat.KEY_BIT_RATE, opusBitrateBps)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, sr * 2)  // one second of PCM
         }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         codec.start()
-        rec.startRecording()
+        onCaptureReady?.invoke()
         events.appChanged(device, "capture", "采集：App 增益 $captureGainDb dB · 音源 $actualAudioSource · 码率 ${opusBitrateBps / 1000} kbps",
             mapOf("capture_gain_db" to captureGainDb, "audio_source" to actualAudioSource, "opus_bitrate_bps" to opusBitrateBps))
         // The encoder's own header says pre-skip 104: its 6.5 ms lookahead counted at 16 kHz, in a 48 kHz field
@@ -202,7 +219,6 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
         // encoder runs on across pieces, so only the run's first piece has the delay to skip: 6.5 ms = 312 at 48 kHz.
         val rest = Ble.opusFormat(0)
         format = Ble.opusFormat(312)
-        val pcm = ByteArray(sr * 2 / 50)  // 20 ms
         var samples = 0L                  // fed to the encoder
         val info = MediaCodec.BufferInfo()
         var reads = 0
@@ -221,10 +237,7 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
             }
         }
 
-        while (running) {
-            val n = rec.read(pcm, 0, pcm.size)
-            if (++reads % 100 == 0) watch(rec)  // every 2 s
-            if (n <= 0) continue
+        fun feed(n: Int) {
             input.observe(pcm, n)
             CaptureUploadStore.applyPcmGain(pcm, n, captureGainDb)
             val i = codec.dequeueInputBuffer(100_000)
@@ -234,6 +247,17 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
                 samples += n / 2
             }
             drain(false)
+        }
+
+        if (initialBytes > 0) {
+            reads++
+            feed(initialBytes)
+        }
+        while (running) {
+            val n = rec.read(pcm, 0, pcm.size)
+            if (++reads % 100 == 0) watch(rec)  // every 2 s
+            if (n <= 0) continue
+            feed(n)
         }
         rec.stop()
         if (lost != null) { lost = null; events.app(device, "mic_back", "停止录音") }

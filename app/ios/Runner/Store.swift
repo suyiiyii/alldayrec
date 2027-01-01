@@ -748,13 +748,15 @@ struct CaptureUploadConfig: Equatable {
     if type(of: raw) == Bool.self { return nil }
     if let dec = raw as? NSDecimalNumber {
       if dec == NSDecimalNumber.notANumber { return nil }
-      var copy = dec.decimalValue
+      let d = dec.decimalValue
+      // Reject JSON floats like 1.00000000000000000000 (which Darwin decodes as NSDecimalNumber within 64-bit range).
+      // Pure JSON integers in [Int64.min, UInt64.max] decode as __NSCFNumber, never NSDecimalNumber.
+      guard d < Decimal(Int64.min) || d > Decimal(UInt64.max) else { return nil }
+      var copy = d
       var rounded = Decimal()
       NSDecimalRound(&rounded, &copy, 0, .plain)
-      guard rounded == dec.decimalValue else { return nil }
-      if dec.decimalValue < Decimal(lo) { return lo }
-      if dec.decimalValue > Decimal(hi) { return hi }
-      return dec.intValue
+      guard rounded == d else { return nil }
+      return d < Decimal(lo) ? lo : hi
     }
     if let num = raw as? NSNumber {
       #if canImport(Darwin)
@@ -781,13 +783,12 @@ struct CaptureUploadConfig: Equatable {
     if let v = raw as? UInt64 { return v > UInt64(hi) ? hi : max(lo, Int(v)) }
     if let d = raw as? Decimal {
       if d.isNaN { return nil }
+      guard d < Decimal(Int64.min) || d > Decimal(UInt64.max) else { return nil }
       var copy = d
       var rounded = Decimal()
       NSDecimalRound(&rounded, &copy, 0, .plain)
       guard rounded == d else { return nil }
-      if d < Decimal(lo) { return lo }
-      if d > Decimal(hi) { return hi }
-      return NSDecimalNumber(decimal: d).intValue
+      return d < Decimal(lo) ? lo : hi
     }
     return nil
   }
@@ -833,22 +834,56 @@ enum CaptureUploadStore {
   private static let keyFallback = "cu_fallback"
   private static let keyFails = "cu_consecutive_fails"
 
+  struct Snapshot: Equatable {
+    let config: CaptureUploadConfig
+    let signature: String
+    let sessionGen: Int64
+  }
+
+  struct RequestToken: Equatable {
+    let sessionGen: Int64
+    let startedAtMs: Int64
+    let seq: Int64
+  }
+
   private static let lock = NSLock()
+  private static var sessionGen: Int64 = 0
+  private static var requestSeq: Int64 = 0
   private static var lastAdoptedRequestMs: Int64 = 0
+  private static var lastAdoptedRequestSeq: Int64 = 0
 
   static func resetSession() {
     lock.lock()
     defer { lock.unlock() }
+    sessionGen += 1
     lastAdoptedRequestMs = 0
+    lastAdoptedRequestSeq = 0
   }
 
   static func clear(_ prefs: UserDefaults) {
     lock.lock()
     defer { lock.unlock() }
+    sessionGen += 1
     lastAdoptedRequestMs = 0
+    lastAdoptedRequestSeq = 0
     for k in [keyServerJson, keyServerSig, keyDisabledSig, keyFallback, keyFails] {
       prefs.removeObject(forKey: k)
     }
+  }
+
+  static func beginRequest(startedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> RequestToken {
+    lock.lock()
+    defer { lock.unlock() }
+    requestSeq += 1
+    return RequestToken(sessionGen: sessionGen, startedAtMs: startedAtMs, seq: requestSeq)
+  }
+
+  static func snapshot(_ prefs: UserDefaults) -> Snapshot {
+    lock.lock()
+    defer { lock.unlock() }
+    let cfg = effectiveLocked(prefs)
+    let sig = cfg.isDefault ? cfg.signature() : (prefs.string(forKey: keyServerSig) ?? cfg.signature())
+    return Snapshot(config: cfg, signature: sig, sessionGen: sessionGen)
   }
 
   static func effective(_ prefs: UserDefaults) -> CaptureUploadConfig {
@@ -882,22 +917,41 @@ enum CaptureUploadStore {
   }
 
   @discardableResult
-  static func applySnapshot(_ prefs: UserDefaults, raw: [String: Any]?, requestStartedAtMs: Int64 = 0) -> CaptureUploadConfig {
+  static func applySnapshot(_ prefs: UserDefaults, raw: [String: Any]?, requestStartedAtMs: Int64 = 0,
+                            token: RequestToken? = nil) -> CaptureUploadConfig {
+    applySnapshotResult(prefs, raw: raw, requestStartedAtMs: requestStartedAtMs, token: token).0
+  }
+
+  @discardableResult
+  static func applySnapshotResult(_ prefs: UserDefaults, raw: [String: Any]?, requestStartedAtMs: Int64 = 0,
+                                  token: RequestToken? = nil) -> (CaptureUploadConfig, Bool) {
     lock.lock()
     defer { lock.unlock() }
-    if requestStartedAtMs > 0 && requestStartedAtMs < lastAdoptedRequestMs {
-      return effectiveLocked(prefs)
+    if let token, token.sessionGen != sessionGen {
+      return (effectiveLocked(prefs), false)
     }
-    if requestStartedAtMs > lastAdoptedRequestMs {
-      lastAdoptedRequestMs = requestStartedAtMs
+    let reqMs = token?.startedAtMs ?? requestStartedAtMs
+    let reqSeq = token?.seq ?? Int64.max
+    if reqMs > 0 {
+      if reqMs < lastAdoptedRequestMs || (reqMs == lastAdoptedRequestMs && token != nil && reqSeq < lastAdoptedRequestSeq) {
+        return (effectiveLocked(prefs), false)
+      }
+      if reqMs > lastAdoptedRequestMs {
+        lastAdoptedRequestMs = reqMs
+        lastAdoptedRequestSeq = token != nil ? reqSeq : 0
+      } else if token != nil && reqSeq > lastAdoptedRequestSeq {
+        lastAdoptedRequestSeq = reqSeq
+      }
     }
+    let beforeEffective = effectiveLocked(prefs)
+    let beforeFallback = isFallbackLocked(prefs)
     let candidate = CaptureUploadConfig.parse(raw)
     let sig = candidate.signature()
     let prevSig = prefs.string(forKey: keyServerSig)
     let disabledSig = prefs.string(forKey: keyDisabledSig)
 
     if candidate.isDefault {
-      let hadState = prevSig != nil || disabledSig != nil || isFallbackLocked(prefs) || prefs.integer(forKey: keyFails) != 0
+      let hadState = prevSig != nil || disabledSig != nil || beforeFallback || prefs.integer(forKey: keyFails) != 0
       if hadState {
         prefs.removeObject(forKey: keyServerJson)
         prefs.removeObject(forKey: keyServerSig)
@@ -905,7 +959,7 @@ enum CaptureUploadStore {
         prefs.removeObject(forKey: keyFallback)
         prefs.removeObject(forKey: keyFails)
       }
-      return .defaultConfig
+      return (.defaultConfig, beforeEffective != .defaultConfig || beforeFallback)
     }
 
     if let disabledSig, sig == disabledSig {
@@ -916,11 +970,11 @@ enum CaptureUploadStore {
       prefs.set(sig, forKey: keyServerSig)
       prefs.set(true, forKey: keyFallback)
       prefs.set(0, forKey: keyFails)
-      return .defaultConfig
+      return (.defaultConfig, !beforeFallback || beforeEffective != .defaultConfig)
     }
 
-    if sig == prevSig && !isFallbackLocked(prefs) {
-      return candidate
+    if sig == prevSig && !beforeFallback {
+      return (candidate, false)
     }
 
     if let data = try? JSONSerialization.data(withJSONObject: candidate.toEffectiveMap(activeCapture: nil)),
@@ -931,26 +985,30 @@ enum CaptureUploadStore {
     prefs.removeObject(forKey: keyDisabledSig)
     prefs.set(false, forKey: keyFallback)
     prefs.set(0, forKey: keyFails)
-    return candidate
+    return (candidate, beforeEffective != candidate || beforeFallback)
   }
 
   @discardableResult
   static func onUploadRetryableFailure(_ prefs: UserDefaults, reason: String,
+                                       expectedSessionGen: Int64? = nil,
+                                       expectedSignature: String? = nil,
                                        onFallback: ((Int, String) -> Void)? = nil) -> Bool {
     var triggered = false
     lock.lock()
-    if !isFallbackLocked(prefs) {
+    if !isFallbackLocked(prefs), (expectedSessionGen == nil || expectedSessionGen == sessionGen) {
       let active = effectiveLocked(prefs)
       if !active.isDefault {
         let activeSig = prefs.string(forKey: keyServerSig) ?? active.signature()
-        let nextFails = prefs.integer(forKey: keyFails) + 1
-        if nextFails >= fallbackThreshold {
-          prefs.set(activeSig, forKey: keyDisabledSig)
-          prefs.set(true, forKey: keyFallback)
-          prefs.set(0, forKey: keyFails)
-          triggered = true
-        } else {
-          prefs.set(nextFails, forKey: keyFails)
+        if expectedSignature == nil || activeSig == expectedSignature {
+          let nextFails = prefs.integer(forKey: keyFails) + 1
+          if nextFails >= fallbackThreshold {
+            prefs.set(activeSig, forKey: keyDisabledSig)
+            prefs.set(true, forKey: keyFallback)
+            prefs.set(0, forKey: keyFails)
+            triggered = true
+          } else {
+            prefs.set(nextFails, forKey: keyFails)
+          }
         }
       }
     }
@@ -959,9 +1017,13 @@ enum CaptureUploadStore {
     return triggered
   }
 
-  static func onUploadNonRetryableOutcome(_ prefs: UserDefaults) {
+  static func onUploadNonRetryableOutcome(_ prefs: UserDefaults,
+                                          expectedSessionGen: Int64? = nil,
+                                          expectedSignature: String? = nil) {
     lock.lock()
     defer { lock.unlock() }
+    if let expectedSessionGen, expectedSessionGen != sessionGen { return }
+    if let expectedSignature, prefs.string(forKey: keyServerSig) != expectedSignature { return }
     if prefs.integer(forKey: keyFails) != 0 {
       prefs.set(0, forKey: keyFails)
     }

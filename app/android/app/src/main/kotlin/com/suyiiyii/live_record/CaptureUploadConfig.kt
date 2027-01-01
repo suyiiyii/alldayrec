@@ -173,7 +173,14 @@ data class CaptureUploadConfig(
             )
         }
 
+        /** Network parser: ignores internal storage-only keys such as `_pending_age_explicit`. */
         fun parse(raw: JSONObject?): CaptureUploadConfig {
+            if (raw == null) return DEFAULT
+            return normalize({ k -> if (raw.has(k)) raw.opt(k) else null }, null)
+        }
+
+        /** Local storage parser for persisted SharedPreferences JSON only. */
+        internal fun parseStored(raw: JSONObject?): CaptureUploadConfig {
             if (raw == null) return DEFAULT
             val storedExplicit = if (raw.has("_pending_age_explicit")) raw.optBoolean("_pending_age_explicit", false) else null
             return normalize({ k -> if (raw.has(k)) raw.opt(k) else null }, storedExplicit)
@@ -196,16 +203,35 @@ object CaptureUploadStore {
     private const val KEY_FAILS = "cu_consecutive_fails"
     private const val SOFT_KNEE = 0.9f
 
+    data class Snapshot(
+        val config: CaptureUploadConfig,
+        val signature: String,
+        val sessionGen: Long,
+    )
+
+    data class RequestToken(
+        val sessionGen: Long,
+        val startedAtMs: Long,
+        val seq: Long,
+    )
+
     private val lock = Any()
+    private var sessionGen: Long = 0L
+    private var requestSeq: Long = 0L
     private var lastAdoptedRequestMs: Long = 0L
+    private var lastAdoptedRequestSeq: Long = 0L
 
     fun resetSession() = synchronized(lock) {
+        sessionGen++
         lastAdoptedRequestMs = 0L
+        lastAdoptedRequestSeq = 0L
     }
 
     fun clear(prefs: SharedPreferences?) {
         synchronized(lock) {
+            sessionGen++
             lastAdoptedRequestMs = 0L
+            lastAdoptedRequestSeq = 0L
             if (prefs == null) return
             runCatching {
                 prefs.edit()
@@ -217,6 +243,18 @@ object CaptureUploadStore {
                     ?.commit()
             }
         }
+    }
+
+    fun beginRequest(startedAtMs: Long = System.currentTimeMillis()): RequestToken = synchronized(lock) {
+        requestSeq++
+        RequestToken(sessionGen = sessionGen, startedAtMs = startedAtMs, seq = requestSeq)
+    }
+
+    fun snapshot(prefs: SharedPreferences?): Snapshot = synchronized(lock) {
+        val cfg = effectiveLocked(prefs)
+        val sig = if (cfg.isDefault()) cfg.signature()
+        else runCatching { prefs?.getString(KEY_SERVER_SIG, null) }.getOrNull() ?: cfg.signature()
+        Snapshot(config = cfg, signature = sig, sessionGen = sessionGen)
     }
 
     fun effective(prefs: SharedPreferences?): CaptureUploadConfig = synchronized(lock) {
@@ -244,28 +282,47 @@ object CaptureUploadStore {
             val disabled = prefs.getString(KEY_DISABLED_SIG, null)
             if (sig == disabled) return CaptureUploadConfig.DEFAULT
             val raw = prefs.getString(KEY_SERVER_JSON, null) ?: return CaptureUploadConfig.DEFAULT
-            CaptureUploadConfig.parse(JSONObject(raw))
+            CaptureUploadConfig.parseStored(JSONObject(raw))
         }.getOrDefault(CaptureUploadConfig.DEFAULT)
     }
 
-    fun applySnapshot(prefs: SharedPreferences?, raw: JSONObject?, requestStartedAtMs: Long = 0L): CaptureUploadConfig =
-        applyCandidate(prefs, CaptureUploadConfig.parse(raw), requestStartedAtMs)
+    fun applySnapshot(prefs: SharedPreferences?, raw: JSONObject?, requestStartedAtMs: Long = 0L, token: RequestToken? = null): CaptureUploadConfig =
+        applyCandidate(prefs, CaptureUploadConfig.parse(raw), requestStartedAtMs, token).first
 
-    fun applySnapshotMap(prefs: SharedPreferences?, raw: Map<*, *>?, requestStartedAtMs: Long = 0L): CaptureUploadConfig =
-        applyCandidate(prefs, CaptureUploadConfig.parseMap(raw), requestStartedAtMs)
+    fun applySnapshotResult(prefs: SharedPreferences?, raw: JSONObject?, requestStartedAtMs: Long = 0L, token: RequestToken? = null): Pair<CaptureUploadConfig, Boolean> =
+        applyCandidate(prefs, CaptureUploadConfig.parse(raw), requestStartedAtMs, token)
+
+    fun applySnapshotMap(prefs: SharedPreferences?, raw: Map<*, *>?, requestStartedAtMs: Long = 0L, token: RequestToken? = null): CaptureUploadConfig =
+        applyCandidate(prefs, CaptureUploadConfig.parseMap(raw), requestStartedAtMs, token).first
+
+    fun applySnapshotMapResult(prefs: SharedPreferences?, raw: Map<*, *>?, requestStartedAtMs: Long = 0L, token: RequestToken? = null): Pair<CaptureUploadConfig, Boolean> =
+        applyCandidate(prefs, CaptureUploadConfig.parseMap(raw), requestStartedAtMs, token)
 
     private fun applyCandidate(
         prefs: SharedPreferences?,
         candidate: CaptureUploadConfig,
         requestStartedAtMs: Long,
-    ): CaptureUploadConfig = synchronized(lock) {
-        if (prefs == null) return CaptureUploadConfig.DEFAULT
-        if (requestStartedAtMs > 0L && requestStartedAtMs < lastAdoptedRequestMs) {
-            return effectiveLocked(prefs)
+        token: RequestToken?,
+    ): Pair<CaptureUploadConfig, Boolean> = synchronized(lock) {
+        if (prefs == null) return CaptureUploadConfig.DEFAULT to false
+        if (token != null && token.sessionGen != sessionGen) {
+            return effectiveLocked(prefs) to false
         }
-        if (requestStartedAtMs > lastAdoptedRequestMs) {
-            lastAdoptedRequestMs = requestStartedAtMs
+        val reqMs = token?.startedAtMs ?: requestStartedAtMs
+        val reqSeq = token?.seq ?: Long.MAX_VALUE
+        if (reqMs > 0L) {
+            if (reqMs < lastAdoptedRequestMs || (reqMs == lastAdoptedRequestMs && token != null && reqSeq < lastAdoptedRequestSeq)) {
+                return effectiveLocked(prefs) to false
+            }
+            if (reqMs > lastAdoptedRequestMs) {
+                lastAdoptedRequestMs = reqMs
+                lastAdoptedRequestSeq = if (token != null) reqSeq else 0L
+            } else if (token != null && reqSeq > lastAdoptedRequestSeq) {
+                lastAdoptedRequestSeq = reqSeq
+            }
         }
+        val beforeEffective = effectiveLocked(prefs)
+        val beforeFallback = isFallbackLocked(prefs)
         val sig = candidate.signature()
         val prevSig = runCatching { prefs.getString(KEY_SERVER_SIG, null) }.getOrNull()
         val disabledSig = runCatching { prefs.getString(KEY_DISABLED_SIG, null) }.getOrNull()
@@ -273,7 +330,7 @@ object CaptureUploadStore {
         if (candidate.isDefault()) {
             // Server withdrew capture_upload or returned built-in defaults: lift any fallback and reset.
             val hadState = prevSig != null || disabledSig != null ||
-                isFallbackLocked(prefs) || runCatching { prefs.getInt(KEY_FAILS, 0) }.getOrDefault(0) != 0
+                beforeFallback || runCatching { prefs.getInt(KEY_FAILS, 0) }.getOrDefault(0) != 0
             if (hadState) {
                 runCatching {
                     prefs.edit()
@@ -285,7 +342,8 @@ object CaptureUploadStore {
                         ?.commit()
                 }
             }
-            return CaptureUploadConfig.DEFAULT
+            val changed = beforeEffective != CaptureUploadConfig.DEFAULT || beforeFallback
+            return CaptureUploadConfig.DEFAULT to changed
         }
 
         if (disabledSig != null && sig == disabledSig) {
@@ -298,11 +356,11 @@ object CaptureUploadStore {
                     ?.putInt(KEY_FAILS, 0)
                     ?.commit()
             }
-            return CaptureUploadConfig.DEFAULT
+            return CaptureUploadConfig.DEFAULT to (!beforeFallback || beforeEffective != CaptureUploadConfig.DEFAULT)
         }
 
-        if (sig == prevSig && !isFallbackLocked(prefs)) {
-            return candidate
+        if (sig == prevSig && !beforeFallback) {
+            return candidate to false
         }
 
         // New valid non-default combination: lift previous fallback and reset consecutive failure count.
@@ -315,21 +373,27 @@ object CaptureUploadStore {
                 ?.putInt(KEY_FAILS, 0)
                 ?.commit()
         }
-        return candidate
+        val changed = beforeEffective != candidate || beforeFallback
+        return candidate to changed
     }
 
-    /** Records a retryable `/api/chunks` failure. Returns true when this failure triggers auto-fallback. */
+    /** Records a retryable `/api/chunks` failure for the exact snapshotted session & config signature.
+     *  Returns true when this failure triggers auto-fallback. */
     fun onUploadRetryableFailure(
         prefs: SharedPreferences?,
         reason: String,
+        expectedSessionGen: Long? = null,
+        expectedSignature: String? = null,
         onFallback: ((failures: Int, reason: String) -> Unit)? = null,
     ): Boolean {
         var triggered = false
         synchronized(lock) {
             if (prefs == null || isFallbackLocked(prefs)) return false
+            if (expectedSessionGen != null && expectedSessionGen != sessionGen) return false
             val active = effectiveLocked(prefs)
             if (active.isDefault()) return false
             val activeSig = runCatching { prefs.getString(KEY_SERVER_SIG, null) }.getOrNull() ?: active.signature()
+            if (expectedSignature != null && activeSig != expectedSignature) return false
             val nextFails = runCatching { prefs.getInt(KEY_FAILS, 0) }.getOrDefault(0) + 1
             if (nextFails >= FALLBACK_THRESHOLD) {
                 runCatching {
@@ -351,9 +415,18 @@ object CaptureUploadStore {
     }
 
     /** Resets consecutive retryable failure count on 200 OK or any non-retryable 4xx outcome. */
-    fun onUploadNonRetryableOutcome(prefs: SharedPreferences?) {
+    fun onUploadNonRetryableOutcome(
+        prefs: SharedPreferences?,
+        expectedSessionGen: Long? = null,
+        expectedSignature: String? = null,
+    ) {
         synchronized(lock) {
             if (prefs == null) return
+            if (expectedSessionGen != null && expectedSessionGen != sessionGen) return
+            if (expectedSignature != null) {
+                val activeSig = runCatching { prefs.getString(KEY_SERVER_SIG, null) }.getOrNull()
+                if (activeSig != expectedSignature) return
+            }
             val prev = runCatching { prefs.getInt(KEY_FAILS, 0) }.getOrDefault(0)
             if (prev != 0) {
                 runCatching { prefs.edit()?.putInt(KEY_FAILS, 0)?.apply() }

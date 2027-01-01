@@ -4539,6 +4539,25 @@ do {
     if pkt[5] == 0x1A && pkt[6] == 0x05 { hotspotOpens += 1 }
   }
   check(hotspotOpens, 2, "custom joinReopens=1 opens hotspot twice (initial + 1 reopen)")
+
+  // Lowering bean_day_tries below accumulated tries still triggers 24 h wait via >= comparison
+  let d2 = tmp()
+  let b2 = FakeBean(t0)
+  b2.customHotspotConfig = BeanHotspotConfig(dayTries: 5)
+  let fid = (t0 - 600_000) / 1000
+  b2.list(fid, 60_000)
+  b2.onTransfer = { file, _, _ in b2.header(file, 0, code: 2) }
+  b2.script = Array(repeating: {}, count: 30)
+  let s2 = BeanSync(tag: "D3200-0A0B", stateFile: d2.appendingPathComponent("state.json"),
+                    chunks: d2.appendingPathComponent("chunks"), io: b2)
+  _ = error(BeanSync.Gone.self) { try s2.session(since: t0 - 3_600_000, steps: "") }
+  // Simulate tries already at 3 and server lowering dayTries to 2
+  s2.files[fid]?.tries = 3
+  s2.files[fid]?.wait = 0
+  b2.customHotspotConfig = BeanHotspotConfig(dayTries: 2)
+  b2.script = Array(repeating: {}, count: 10)
+  _ = error(BeanSync.Gone.self) { try s2.session(since: t0 - 3_600_000, steps: "") }
+  check((s2.files[fid]?.wait ?? 0) > b2.t, true, "lowering dayTries triggers 24h wait via >=")
 }
 
 print("bean check: all passed")

@@ -72,6 +72,8 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         /** Joins the bean's hotspot and opens its WebSocket (`endpoint`: the 1A/05 answer); send and receive go over it
          *  then, until wifiLeave() (FINISH, the hotspot left). */
         fun wifiJoin(ssid: String, password: String, endpoint: ByteArray, timeoutMs: Long): Unit = throw Exception("no Wi-Fi")
+        fun wifiJoin(ssid: String, password: String, endpoint: ByteArray, timeoutMs: Long, packetGapMs: Int): Unit =
+            wifiJoin(ssid, password, endpoint, timeoutMs)
         fun wifiLeave() {}
         /** reconnect_s (SU-722): the WebSocket closed and a new one on the same hotspot, within about 5 s, or it throws. */
         fun wifiReconnect(): Unit = throw Exception("no Wi-Fi")
@@ -713,7 +715,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         Bean.Timeline.atJoin = tl
         try {
             try {
-                io.wifiJoin(ssid, password, a.payload, wifiConfig.joinTimeoutMs)
+                io.wifiJoin(ssid, password, a.payload, wifiConfig.joinTimeoutMs, wifiConfig.packetGapMs)
                 t1 = io.monotonicNow()
                 wifiAt(mapOf("step" to "transfer"))
                 reader = Bean.Reader(); inbox.clear()
@@ -1441,7 +1443,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             quietUntil = maxOf(quietUntil, io.now() + minOf(5000L, io.hotspotConfig().fileGapMs * f.tries))
         }
         val n = if (overWifi) f.wifiTries else f.tries
-        if (n != if (overWifi) wifiConfig.fileRetries + 1 else io.hotspotConfig().dayTries) return
+        if (n < if (overWifi) wifiConfig.fileRetries + 1 else io.hotspotConfig().dayTries) return
         if (!overWifi) { f.tries = 0; f.wait = io.now() + 86_400_000 }  // the next day, its tries anew
         io.log("bean_xfer", "文件 $id 从单元 ${gap(f) ?: -1} 起${if (overWifi) "在 Wi-Fi 上" else ""}取了 $n 次仍不全，" +
             (if (overWifi) "这次快传不再取它，留给蓝牙" else "取不到，明天再试"), if (overWifi) "warn" else "error", mapOf("file" to id, "gap" to (gap(f) ?: -1), "wifi" to overWifi))

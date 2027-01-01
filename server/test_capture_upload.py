@@ -158,3 +158,20 @@ def test_device_status_persists_capture_upload_report(phone):
     saved = tenant.call(account, db.device_status, BOARD)
     assert saved["capture_upload"] == hw["capture_upload"]
     assert tenant.call(core.TENANTS[1], db.device_status, BOARD) is None
+
+
+def test_oversized_env_integer_never_causes_500(phone, monkeypatch):
+    client, _ = phone
+    now_ms = int(dt.datetime.now().timestamp() * 1000)
+    # Exceeds Python's 4300-digit int string conversion limit: must be skipped, never 500.
+    monkeypatch.setenv("CAPTURE_UPLOAD_BATCH_MAX", "9" * 5000)
+    monkeypatch.setenv("CAPTURE_UPLOAD_PAUSE_S", "450")
+
+    cfg = client.get("/api/client-config")
+    assert cfg.status_code == 200
+    assert cfg.json()["capture_upload"] == {"pause_s": 450}
+
+    up = client.post("/api/chunks", params={"device": BOARD, "start": now_ms},
+                     content=OGG, headers={"Content-Type": "audio/ogg"})
+    assert up.status_code == 200
+    assert up.json()["capture_upload"] == {"pause_s": 450}

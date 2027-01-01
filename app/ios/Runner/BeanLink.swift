@@ -489,8 +489,11 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   func fastProgress(_ doneKb: Int64, _ totalKb: Int64) { FastTask.progress(doneKb, totalKb) }
   func hotspotConfig() -> BeanHotspotConfig { CaptureUploadStore.effective(prefs).beanHotspot }
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws {
+    try wifiJoin(ssid, password, endpoint, config: hotspotConfig())
+  }
+  func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8], config: BeanHotspotConfig) throws {
     q.sync { wifiHeard = false }
-    let w = BeanWifi(device: name, ssid: ssid, password: password, hotspotConfig: hotspotConfig())
+    let w = BeanWifi(device: name, ssid: ssid, password: password, hotspotConfig: config)
     w.onStep = { [weak self] step, n in self?.sync.wifiAt(["step": step, "try": n]) }
     wifi = w  // the BLE link goes meanwhile (the bean drops it): its end must not end the session
     do { try w.open(endpoint) } catch { wifiLeave(); throw error }

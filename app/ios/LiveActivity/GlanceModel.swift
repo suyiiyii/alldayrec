@@ -245,6 +245,8 @@ struct GlanceState: Codable, Hashable {
   var backlogBehindS: Int        // server-configured recorder backlog threshold (default 1800)
   var pendingBacklogAgeS: Int    // server-configured phone queue backlog threshold (default 600)
   var pauseS: Int                // server-configured default pause duration (default 300)
+  var behindWarn: Bool?          // exact second-level recorder backlog alert flag (preserves sub-minute thresholds)
+  var pendingWarn: Bool?         // exact second-level phone queue alert flag (preserves sub-minute thresholds)
 
   init(mode: GlanceMode, source: String = "mic", deviceName: String? = nil, pausedUntil: Date? = nil, battery: Int? = nil,
        behindS: Int = 0, pendingPieces: Int = 0, pendingAgeS: Int = 0, uploadIssue: GlanceIssue? = nil,
@@ -252,7 +254,8 @@ struct GlanceState: Codable, Hashable {
        behindDeferred: Bool = false, dfuStage: GlanceDfuStage? = nil, dfuPct: Int? = nil, dfuKbps: Double? = nil,
        ownerKey: String? = nil, sessionGen: UInt64? = nil,
        lowBatteryPct: Int = GlanceModel.lowBattery, backlogBehindS: Int = GlanceModel.backlogBehindS,
-       pendingBacklogAgeS: Int = GlanceModel.pendingBacklogAgeS, pauseS: Int = 300) {
+       pendingBacklogAgeS: Int = GlanceModel.pendingBacklogAgeS, pauseS: Int = 300,
+       behindWarn: Bool? = nil, pendingWarn: Bool? = nil) {
     self.mode = mode
     self.source = source
     self.deviceName = deviceName
@@ -276,12 +279,14 @@ struct GlanceState: Codable, Hashable {
     self.backlogBehindS = backlogBehindS
     self.pendingBacklogAgeS = pendingBacklogAgeS
     self.pauseS = pauseS
+    self.behindWarn = behindWarn
+    self.pendingWarn = pendingWarn
   }
 
   enum CodingKeys: String, CodingKey {
     case mode, source, deviceName, pausedUntil, battery, behindS, pendingPieces, pendingAgeS, uploadIssue, pausable,
          markedAt, talk, todayS, behindDeferred, dfuStage, dfuPct, dfuKbps, ownerKey, sessionGen,
-         lowBatteryPct, backlogBehindS, pendingBacklogAgeS, pauseS
+         lowBatteryPct, backlogBehindS, pendingBacklogAgeS, pauseS, behindWarn, pendingWarn
   }
 
   /// Missing keys default to the calm recording state, so an activity from the first version still decodes after an
@@ -312,6 +317,8 @@ struct GlanceState: Codable, Hashable {
     backlogBehindS = try c.decodeIfPresent(Int.self, forKey: .backlogBehindS) ?? GlanceModel.backlogBehindS
     pendingBacklogAgeS = try c.decodeIfPresent(Int.self, forKey: .pendingBacklogAgeS) ?? GlanceModel.pendingBacklogAgeS
     pauseS = try c.decodeIfPresent(Int.self, forKey: .pauseS) ?? 300
+    behindWarn = try c.decodeIfPresent(Bool.self, forKey: .behindWarn)
+    pendingWarn = try c.decodeIfPresent(Bool.self, forKey: .pendingWarn)
   }
 
   /// Neutral snapshot stripping any conversation, device, queue or OTA fields.
@@ -335,6 +342,8 @@ struct GlanceState: Codable, Hashable {
     n.dfuKbps = nil
     n.ownerKey = nil
     n.sessionGen = nil
+    n.behindWarn = nil
+    n.pendingWarn = nil
     return n
   }
 }
@@ -890,7 +899,8 @@ enum GlanceModel {
   static func severity(mode: GlanceMode, battery: Int?, uploadIssue: GlanceIssue?, behindS: Int,
                        behindDeferred: Bool = false, dfuStage: GlanceDfuStage? = nil,
                        lowBatteryPct: Int = GlanceModel.lowBattery,
-                       backlogBehindS: Int = GlanceModel.backlogBehindS) -> GlanceSeverity {
+                       backlogBehindS: Int = GlanceModel.backlogBehindS,
+                       behindWarn: Bool? = nil) -> GlanceSeverity {
     if mode == .updating {
       switch dfuStage {
       case .done: return .normal
@@ -905,7 +915,7 @@ enum GlanceModel {
     case .recording, .updating: break
     }
     if let battery, battery <= lowBatteryPct { level = max(level, .attention) }
-    if warnsBehind(behindS, deferred: behindDeferred, thresholdS: backlogBehindS) { level = max(level, .attention) }
+    if behindWarn ?? warnsBehind(behindS, deferred: behindDeferred, thresholdS: backlogBehindS) { level = max(level, .attention) }
     switch uploadIssue {
     case .blocked, .failing: level = max(level, .alert)
     case .stalled, .backlog: level = max(level, .attention)
@@ -954,7 +964,8 @@ enum GlanceModel {
                          requireSession: Bool = false) -> GlanceIslandSpec {
     let sev = severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
                        behindDeferred: s.behindDeferred, dfuStage: s.dfuStage,
-                       lowBatteryPct: s.lowBatteryPct, backlogBehindS: s.backlogBehindS)
+                       lowBatteryPct: s.lowBatteryPct, backlogBehindS: s.backlogBehindS,
+                       behindWarn: s.behindWarn)
     if s.mode == .updating {
       let sym = modeSymbol(mode: .updating, source: s.source, dfuStage: s.dfuStage)
       let trailing: GlanceCompactTrailing
@@ -1002,7 +1013,7 @@ enum GlanceModel {
                               minimalSymbol: "exclamationmark.triangle.fill",
                               trailing: .alert(.stalled))
     }
-    if s.uploadIssue == .backlog || warnsBehind(s.behindS, deferred: s.behindDeferred, thresholdS: s.backlogBehindS) {
+    if s.uploadIssue == .backlog || (s.behindWarn ?? warnsBehind(s.behindS, deferred: s.behindDeferred, thresholdS: s.backlogBehindS)) {
       return GlanceIslandSpec(severity: sev, leadingSymbol: "exclamationmark",
                               minimalSymbol: "exclamationmark.triangle.fill",
                               trailing: .alert(.backlog))
@@ -1038,14 +1049,16 @@ enum GlanceModel {
     if stale {
       out.append(.stale)
     }
+    let recWarn = s.behindWarn ?? warnsBehind(s.behindS, deferred: s.behindDeferred, thresholdS: s.backlogBehindS)
+    let queueWarn = s.pendingWarn ?? (s.pendingPieces > 0 && s.pendingAgeS >= s.pendingBacklogAgeS)
     if s.uploadIssue == .stalled {
       out.append(.syncStalled(behindS: s.behindS))
-    } else if s.behindS >= syncProgressMinS {
-      out.append(.recorderSync(behindS: s.behindS, warn: warnsBehind(s.behindS, deferred: s.behindDeferred, thresholdS: s.backlogBehindS)))
+    } else if s.behindS >= syncProgressMinS || recWarn {
+      out.append(.recorderSync(behindS: s.behindS, warn: recWarn))
     }
-    if s.pendingPieces > 0 && s.pendingAgeS >= s.pendingBacklogAgeS {
+    if queueWarn {
       out.append(.phoneQueue(pieces: s.pendingPieces, ageS: s.pendingAgeS))
-    } else if s.uploadIssue == .backlog && !warnsBehind(s.behindS, deferred: s.behindDeferred, thresholdS: s.backlogBehindS) {
+    } else if s.uploadIssue == .backlog && !recWarn {
       out.append(.phoneQueue(pieces: s.pendingPieces, ageS: s.pendingAgeS))
     }
     return out

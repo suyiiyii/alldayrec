@@ -231,8 +231,8 @@ class CaptureUploadTest {
                 http.accept().use { c ->
                     val r = c.getInputStream().bufferedReader(Charsets.ISO_8859_1)
                     val path = r.readLine().split(" ")[1]
-                    val len = generateSequence { r.readLine() }.takeWhile { it.isNotEmpty() }
-                        .firstOrNull { it.startsWith("Content-Length:", true) }?.substringAfter(":")?.trim()?.toInt() ?: 0
+                    val headers = generateSequence { r.readLine() }.takeWhile { it.isNotEmpty() }.toList()
+                    val len = headers.firstOrNull { it.startsWith("Content-Length:", true) }?.substringAfter(":")?.trim()?.toInt() ?: 0
                     val bodyChars = CharArray(len)
                     var read = 0
                     while (read < len) {
@@ -259,9 +259,22 @@ class CaptureUploadTest {
             } catch (_: Exception) {}
         }.apply { start() }
 
-        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "test", "phone", null).apply { start() }
+        val activeSlicer = Slicer(dir, 1, 20, 60, ble = false, captureGainDb = 6, requestedAudioSource = "UNPROCESSED", opusBitrateBps = 32000)
+        RecorderService.slicer = activeSlicer
+        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "test", "phone", null).apply {
+            phoneInfoProvider = { emptyMap() }
+            start()
+        }
         try {
             assertEquals("/api/chunks?device=phone&start=1000&capture_gain_db=0", requests.poll(5, TimeUnit.SECONDS))
+            // Config change on active phone mic automatically POSTs /api/device-status with active capture snapshot
+            val updateStatus = JSONObject(statusPayloads.poll(5, TimeUnit.SECONDS)!!)
+            val updateCu = updateStatus.getJSONObject("capture_upload")
+            assertFalse(updateCu.getBoolean("fallback"))
+            assertEquals(12, updateCu.getJSONObject("effective").getInt("batch_max"))
+            assertEquals(6, updateCu.getJSONObject("effective").getInt("phone_gain_db"))
+            assertEquals("UNPROCESSED", updateCu.getJSONObject("effective").getString("android_audio_source"))
+
             // Wait for 3 retryable failures on 2000_g6.ogg
             repeat(3) {
                 assertEquals("/api/chunks?device=phone&start=2000&capture_gain_db=6", requests.poll(10, TimeUnit.SECONDS))
@@ -272,13 +285,14 @@ class CaptureUploadTest {
             assertEquals(30, CaptureUploadStore.effective(prefs).batchMax)
             assertTrue("queued chunk preserved during fallback", File(dir, "2000_g6.ogg").exists())
 
-            // Device status payload includes hw.capture_upload with fallback=true and widget_pending_age_s inside effective
-            val statusJson = up.statusPayload("phone", mapOf("battery" to 80), phone = emptyMap())
-            val cu = statusJson.getJSONObject("capture_upload")
+            // Auto-fallback automatically POSTs /api/device-status with fallback=true and widget_pending_age_s inside effective
+            val fallbackStatus = JSONObject(statusPayloads.poll(5, TimeUnit.SECONDS)!!)
+            val cu = fallbackStatus.getJSONObject("capture_upload")
             assertTrue(cu.getBoolean("fallback"))
             assertEquals(30, cu.getJSONObject("effective").getInt("batch_max"))
             assertEquals(600, cu.getJSONObject("effective").getInt("widget_pending_age_s"))
         } finally {
+            RecorderService.slicer = null
             up.running = false
             up.join(3000)
             http.close()
@@ -307,5 +321,126 @@ class CaptureUploadTest {
         val wifi = BeanWifi("LR-00000000", "0123456789abcdef", timeoutNet, packetGapMs = cfg.packetGapMs) { _, _, _, _ -> }
         assertEquals("beanWifiJoinTimeout", assertThrows(Bean.Fail::class.java) { wifi.open(endpoint, cfg.joinTimeoutMs) }.note)
         assertEquals(45_000L, lastJoinTimeout)
+    }
+
+    @Test fun recordingCopiesHandlesPositiveAndNegativeGainFilenames() {
+        val root = tmp.newFolder("recordings")
+        val queue = tmp.newFolder("chunks")
+        val dayMs = 86_400_000L
+        val now = 1_800_000_000_000L
+        val oldDay = File(root, "2026-12-01").apply { mkdirs() }
+        val posGain = File(oldDay, "1700000000000_g6.ogg").apply { writeBytes(ByteArray(16)); setLastModified(now - 5 * dayMs) }
+        val negGain = File(oldDay, "1700000001000_g-6.ogg").apply { writeBytes(ByteArray(16)); setLastModified(now - 5 * dayMs) }
+        val collided = File(oldDay, "1700000002000_g-6@dup1.ogg").apply { writeBytes(ByteArray(16)); setLastModified(now - 5 * dayMs) }
+        val fresh = File(oldDay, "1700000003000_g6.ogg").apply { writeBytes(ByteArray(16)); setLastModified(now - dayMs) }
+
+        RecordingCopies.sweep(root, now, days = 3, since = now - 10 * dayMs)
+        assertFalse("expired positive gain copy deleted", posGain.exists())
+        assertFalse("expired negative gain copy deleted", negGain.exists())
+        assertFalse("expired collided gain copy deleted", collided.exists())
+        assertTrue("fresh gain copy kept", fresh.exists())
+
+        // Failed export isolates negative-gain file into unsaved-recordings, and retry() succeeds cleanly
+        val queuedNeg = File(queue, "1700000005000_g-6.ogg").apply { writeBytes(ByteArray(24)) }
+        assertThrows(java.io.IOException::class.java) {
+            RecordingCopies.acknowledged(queuedNeg, root, RecordingCopies.FOLDER, now) { throw java.io.IOException("disk full") }
+        }
+        assertFalse("original removed from queue on isolate", queuedNeg.exists())
+        val pendingDir = RecordingCopies.pending(queue)
+        val isolated = File(pendingDir, "1700000005000_g-6.ogg")
+        assertTrue("isolated negative-gain file exists in unsaved-recordings", isolated.exists())
+
+        RecordingCopies.retry(isolated, root, days = 3) {}
+        assertFalse("retried negative-gain file removed from unsaved-recordings", isolated.exists())
+        val archivedDay = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date(1700000005000L))
+        assertTrue("retried negative-gain file archived into capture day folder", File(File(root, archivedDay), "1700000005000_g-6.ogg").exists())
+    }
+
+    @Test fun crossConfigInFlightFailureSameMsOrderingAndNetworkKeyIsolation() {
+        val prefs = fakePrefs()
+        CaptureUploadStore.resetSession()
+
+        // Network JSON cannot inject internal _pending_age_explicit flag
+        val injected = CaptureUploadConfig.parse(JSONObject("""{"batch_max":12,"_pending_age_explicit":true}"""))
+        assertFalse(injected.pendingAgeExplicit)
+        assertEquals(600, injected.widgetPendingAgeS)
+
+        // Same-millisecond monotonic seq prevents older request from overwriting newer request
+        val tok1 = CaptureUploadStore.beginRequest(startedAtMs = 5000L)
+        val tok2 = CaptureUploadStore.beginRequest(startedAtMs = 5000L)
+        CaptureUploadStore.applySnapshot(prefs, JSONObject("""{"batch_max":20}"""), token = tok2)
+        assertEquals(20, CaptureUploadStore.effective(prefs).batchMax)
+        CaptureUploadStore.applySnapshot(prefs, JSONObject("""{"batch_max":5}"""), token = tok1)
+        assertEquals(20, CaptureUploadStore.effective(prefs).batchMax)
+
+        // Config A in-flight failure after switching to Config B must NOT charge against Config B
+        val snapA = CaptureUploadStore.snapshot(prefs)
+        CaptureUploadStore.applySnapshotMap(prefs, mapOf("batch_max" to 14), requestStartedAtMs = 6000L)
+        val snapB = CaptureUploadStore.snapshot(prefs)
+        assertTrue(snapA.signature != snapB.signature)
+        repeat(3) {
+            assertFalse(CaptureUploadStore.onUploadRetryableFailure(prefs, "stale A fail", snapA.sessionGen, snapA.signature))
+        }
+        assertFalse("Config B unaffected by Config A failures", CaptureUploadStore.isFallback(prefs))
+        assertEquals(14, CaptureUploadStore.effective(prefs).batchMax)
+
+        // Only 3 failures matching Config B's snapshot trigger fallback
+        assertFalse(CaptureUploadStore.onUploadRetryableFailure(prefs, "B1", snapB.sessionGen, snapB.signature))
+        assertFalse(CaptureUploadStore.onUploadRetryableFailure(prefs, "B2", snapB.sessionGen, snapB.signature))
+        assertTrue(CaptureUploadStore.onUploadRetryableFailure(prefs, "B3", snapB.sessionGen, snapB.signature))
+        assertTrue(CaptureUploadStore.isFallback(prefs))
+
+        // Account clear bumps sessionGen so in-flight old-session token cannot write back after clear
+        val oldToken = CaptureUploadStore.beginRequest(startedAtMs = 7000L)
+        CaptureUploadStore.clear(prefs)
+        CaptureUploadStore.applySnapshot(prefs, JSONObject("""{"batch_max":9}"""), token = oldToken)
+        assertEquals(CaptureUploadConfig.DEFAULT, CaptureUploadStore.effective(prefs))
+    }
+
+    @Test fun localFileIoErrorDoesNotTriggerCaptureUploadFallback() {
+        val dir = tmp.newFolder()
+        val prefs = fakePrefs()
+        CaptureUploadStore.resetSession()
+        CaptureUploadStore.applySnapshotMap(prefs, mapOf("batch_max" to 10, "retry_min_s" to 1, "retry_max_s" to 5), requestStartedAtMs = 1000L)
+
+        // Directory named *.ogg causes File.readBytes() to throw FileNotFoundException / IOException locally
+        File(dir, "1000.ogg").mkdir()
+        val up = Uploader(prefs, dir, "http://127.0.0.1:1", "test", "phone", null).apply { start() }
+        try {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6)
+            fun failCount() = (up.queued("phone")["upload_fails"] as? Int) ?: 0
+            while (failCount() < 3 && System.nanoTime() < deadline) Thread.sleep(50)
+            assertTrue("uploader retried local I/O error at least 3 times, got ${failCount()}", failCount() >= 3)
+            assertFalse("local I/O error must NOT trigger capture_upload fallback", CaptureUploadStore.isFallback(prefs))
+            assertEquals(10, CaptureUploadStore.effective(prefs).batchMax)
+        } finally {
+            up.running = false
+            up.join(3000)
+        }
+    }
+
+    @Test fun activeMicCaptureAndDynamicPauseActionLabel() {
+        val dir = tmp.newFolder()
+        val prefs = fakePrefs()
+        CaptureUploadStore.resetSession()
+        val slicer = Slicer(dir, 1, 20, 60, ble = false, captureGainDb = 6, requestedAudioSource = "UNPROCESSED", opusBitrateBps = 32000)
+        try {
+            RecorderService.slicer = slicer
+            val up = Uploader(prefs, dir, "http://127.0.0.1:1", "test", "phone", null)
+            val payload = up.statusPayload("phone", emptyMap(), phone = emptyMap())
+            val eff = payload.getJSONObject("capture_upload").getJSONObject("effective")
+            assertEquals(6, eff.getInt("phone_gain_db"))
+            assertEquals("UNPROCESSED", eff.getString("android_audio_source"))
+            assertEquals(32000, eff.getInt("opus_bitrate_bps"))
+        } finally {
+            RecorderService.slicer = null
+        }
+
+        // Dynamic pause action labels
+        assertEquals("暂停 5 分钟", RecorderService.pauseActionLabel(300, "暂停 5 分钟", isZh = true))
+        assertEquals("暂停 10 分钟", RecorderService.pauseActionLabel(600, "暂停 5 分钟", isZh = true))
+        assertEquals("暂停 90 秒", RecorderService.pauseActionLabel(90, "暂停 5 分钟", isZh = true))
+        assertEquals("Pause 10 min", RecorderService.pauseActionLabel(600, "Pause 5 min", isZh = false))
+        assertEquals("Pause 90 s", RecorderService.pauseActionLabel(90, "Pause 5 min", isZh = false))
     }
 }

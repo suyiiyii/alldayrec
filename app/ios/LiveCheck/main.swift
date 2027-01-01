@@ -1535,6 +1535,19 @@ do {
   check(legacy.backlogBehindS, 1800, "legacy decodes default backlogBehindS")
   check(legacy.pendingBacklogAgeS, 600, "legacy decodes default pendingBacklogAgeS")
   check(legacy.pauseS, 300, "legacy decodes default pauseS")
+  check(legacy.behindWarn, nil, "legacy decodes nil behindWarn")
+  check(legacy.pendingWarn, nil, "legacy decodes nil pendingWarn")
+
+  // Sub-minute threshold preservation: 95 s behind (> 90 s threshold) rounds display to 60 s but keeps warn=true
+  let subMin = GlanceState(mode: .recording, source: "ble", battery: 90, behindS: 60, pendingPieces: 0, pendingAgeS: 0,
+                           uploadIssue: .backlog, backlogBehindS: 90, pendingBacklogAgeS: 90, behindWarn: true, pendingWarn: false)
+  check(GlanceModel.chipKinds(subMin, stale: false).contains(.recorderSync(behindS: 60, warn: true)), true,
+        "95s rounded to 60s preserves warn=true for 90s threshold")
+  check(GlanceModel.islandSpec(subMin).trailing, .alert(.backlog), "sub-minute backlog alert preserved on island")
+  let subMinRt = try! JSONDecoder().decode(GlanceState.self, from: try! JSONEncoder().encode(subMin))
+  check(subMinRt.behindWarn, true, "behindWarn round-trips")
+  check(subMinRt.pendingWarn, false, "pendingWarn round-trips")
+  check(subMin.neutralForPending.behindWarn, nil, "neutralForPending clears behindWarn")
 }
 
 print("livecheck ok")

@@ -293,9 +293,9 @@ class MainActivity : FlutterActivity() {
                     val prefs = RecordingAccount.prefs(this)
                     val raw = call.argument<Map<*, *>>("config")
                     val reqAt = (call.argument<Number>("requestedAt"))?.toLong() ?: 0L
-                    CaptureUploadStore.applySnapshotMap(prefs, raw, reqAt)
-                    val active = if (RecorderService.slicer != null && RecorderService.link == null && RecorderService.bean == null)
-                        RecorderService.slicer?.activeCapture else null
+                    val (_, changed) = CaptureUploadStore.applySnapshotMapResult(prefs, raw, reqAt)
+                    val active = RecorderService.activeMicCapture()
+                    if (changed && active != null) RecorderService.reportPhoneStatus(prefs)
                     result.success(CaptureUploadStore.statusReport(prefs, active))
                 }
                 "upload", "retryUpload" -> {  // pieces left from a stop, a kill or a lost network: send them without recording; not while refused
