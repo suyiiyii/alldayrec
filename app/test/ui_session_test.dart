@@ -211,11 +211,12 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
   });
 
-  Future<RecordingWebViews> open(WidgetTester tester, List<String> calls, {bool full = true, bool running = true, String? warning}) async {
+  Future<RecordingWebViews> open(WidgetTester tester, List<String> calls, {bool full = true, bool running = true, String? warning,
+      Future<void> Function()? beanStop}) async {
     final views = RecordingWebViews();
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     WebViewPlatform.instance = views;
-    SharedPreferences.setMockInitialValues({'server': server, 'token': 'a'});
+    SharedPreferences.setMockInitialValues({'server': server, 'token': 'a', if (beanStop != null) 'source': 'ble'});
     final prefs = await SharedPreferences.getInstance();
     UiSession(prefs, owner(server, 'a'), server)
       ..layout = UiLayout.parse(body, server)
@@ -225,7 +226,13 @@ void main() {
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call.method);
+      if (call.method == 'beanControl') {
+        expect(call.arguments, {'action': 'stop', 'seconds': 0});
+        await beanStop!();
+        return null;
+      }
       return switch (call.method) {
+        'status' when beanStop != null => {'source': 'ble', 'connected': true, 'hw': {'name': 'D3200-ABCD', 'recording': true}},
         'version' => '1.0.0+1',
         'deviceName' => 'Phone',
         'status' => {'source': 'mic', 'running': running, ?warning: 'notice'},
@@ -338,6 +345,30 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 12));
   });
+
+  for (final fails in [false, true]) {
+    testWidgets('a slow bean stop is sent once and the button waits for it (fails=$fails)', (tester) async {
+      final calls = <String>[], answer = Completer<void>();
+      await open(tester, calls, beanStop: () => answer.future);
+      final button = find.widgetWithIcon(IconButton, Icons.stop_circle_outlined);
+      VoidCallback? pressed() => tester.widget<IconButton>(button).onPressed;
+      expect(pressed(), isNotNull);
+      await tester.tap(button);
+      await tester.tap(button);  // before the first tap's status is back
+      await tester.pump();
+      expect(pressed(), isNull);
+      await tester.tap(button);
+      await tester.pump();
+      expect(calls.where((c) => c == 'beanControl'), hasLength(1));
+      fails ? answer.completeError(PlatformException(code: 'notConnected')) : answer.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(pressed(), isNotNull);
+      expect(calls.where((c) => c == 'beanControl'), hasLength(1));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 12));
+    });
+  }
 
   testWidgets('no stop button while nothing records, the way back stays', (tester) async {
     await open(tester, [], running: false);

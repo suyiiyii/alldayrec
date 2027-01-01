@@ -2120,7 +2120,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         case RecordingAction.startBean:
           await Recorder.beanControl('start', 0);
         case RecordingAction.stopBean:
-          await Recorder.beanControl('stop', 0);
+          setState(() => stopping = true);
+          try {
+            await Recorder.beanControl('stop', 0);
+          } finally {
+            if (mounted) setState(() => stopping = false);
+          }
         case RecordingAction.resumeBean:
           await Recorder.beanControl('resume', 0);
         case RecordingAction.resumeBoard:
