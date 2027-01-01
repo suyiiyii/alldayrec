@@ -154,6 +154,42 @@ class TenantCertAuthTest {
         assertThrows(Exception::class.java) { verifyFor("A1_prime") }
     }
 
+    @Test fun onlyConfirmedEraseExtendsResultWaitPastTheHandshake() {
+        val auth = credential("A1")
+        fun transfer(erase: Boolean, resultDelay: Long, pairingDelay: Long = 10_000): Int {
+            val ready = ByteArray(33)
+            if (erase) ready[0] = 1
+            val result = byteArrayOf(0, if (erase) 3 else 2)
+            val incoming = (TenantCertAuth.frames(2, byteArrayOf(1, 2) + ByteArray(32)) +
+                TenantCertAuth.frames(4, ready) + TenantCertAuth.frames(6, result)).iterator()
+            var time = 0L
+            return auth.exchange({ time }, { type, frame, limit ->
+                if (type == 5 && frame[2].toInt() == 0) {
+                    assertEquals(60_000L - time, limit)
+                    time += pairingDelay
+                } else assertEquals(5000L, limit)
+            }, { limit ->
+                val frame = incoming.next()
+                if (frame[1].toInt() == 6) {
+                    assertEquals(if (erase) 120_000L else 5000L, limit)
+                    time += resultDelay
+                } else assertEquals(5000L, limit)
+                frame
+            }, { limit ->
+                assertTrue(erase)
+                assertEquals(45_000L, limit)
+                time += 44_000
+                true
+            })
+        }
+        assertEquals(3, transfer(true, 119_999))
+        assertThrows(IllegalStateException::class.java) { transfer(true, 120_000) }
+        assertThrows(IllegalStateException::class.java) { transfer(true, 120_001) }
+        assertEquals(2, transfer(false, 4999))
+        assertThrows(IllegalStateException::class.java) { transfer(false, 5000) }
+        assertThrows(IllegalStateException::class.java) { transfer(true, 0, pairingDelay = 16_000) }
+    }
+
     @Test fun malformedFramesCancellationAndDeadlinesFailClosed() {
         val auth = credential("A1")
         for (fault in listOf("order", "short", "long", "duplicate", "type", "total", "version", "capability",

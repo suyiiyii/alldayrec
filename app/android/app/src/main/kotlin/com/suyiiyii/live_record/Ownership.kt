@@ -203,6 +203,8 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
     @Volatile var v2 = false
         private set
     val managed get() = v2 || issuer.isNotEmpty()
+    // Only an explicit bind can confirm an erase. Keep discovery and the trial on the same budget.
+    val trialTimeoutMs get() = if (explicit) 240_000L else 100_000L
     val action get() = if (legacy || v2 || discoveryOnly) "connect" else pending.op
     val due get() = !v2 && !legacy && left() <= 120000
     val generation get() = if (legacy) "" else pin
@@ -275,7 +277,7 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         repairLink = repair
         existingBond = oldBond
         if (explicit) this.confirmErase = confirmErase
-        deadline = now() + 100_000
+        deadline = now() + trialTimeoutMs
     }
 
     fun open(repair: Boolean = false, media: String? = null, oldBond: Boolean = false) {

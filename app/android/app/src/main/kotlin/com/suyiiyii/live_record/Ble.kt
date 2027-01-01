@@ -331,7 +331,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         identify = find
         try {
             connect(d, false)
-            check(ready.get(100, TimeUnit.SECONDS))
+            check(ready.get(access.trialTimeoutMs, TimeUnit.MILLISECONDS))
         } catch (e: java.util.concurrent.ExecutionException) {
             throw e.cause ?: e
         } finally {
