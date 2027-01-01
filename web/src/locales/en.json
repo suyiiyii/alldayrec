@@ -1444,6 +1444,8 @@
     "sortTime": "Time",
     "fuzzyMatch": "Fuzzy match",
     "ask": "Ask AI",
+    "ownAiTip": "Prefer ChatGPT or Claude? Connect your recordings and ask there",
+    "ownAi": "Use your own AI",
     "askStats": "{n} lookup · {s} s | {n} lookups · {s} s",
     "report": "Report this answer",
     "reportSubject": "Report an AllDayRec AI answer",

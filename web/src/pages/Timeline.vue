@@ -8,6 +8,7 @@ import DayPicker from "../components/DayPicker.vue";
 import DueTodos from "../components/DueTodos.vue";
 import Icon from "../components/Icon.vue";
 import LiveCard from "../components/LiveCard.vue";
+import OwnAiTip from "../components/OwnAiTip.vue";
 import RecapCard from "../components/RecapCard.vue";
 import SelfVoice from "../components/SelfVoice.vue";
 import { localStamp } from "../lib/time";
@@ -218,6 +219,14 @@ function setTalk(on: boolean) {
   localStorage.askMode = on ? "voice" : "text";
   hint.value = "";
   if (!on) void nextTick(() => input.value?.focus()); // shown first; a microtask is still inside the tap for iOS
+}
+// the way to one's own AI (/connect#ai), beside both places to ask: a strip until closed in this browser, then a small
+// link. Not in the online demo, which has no /connect
+const DEMO = import.meta.env.MODE === "demo";
+const ownAiTip = ref(!DEMO && localStorage.ownAiTip !== "0");
+function closeOwnAiTip() {
+  ownAiTip.value = false;
+  localStorage.ownAiTip = "0";
 }
 const heard = (text: string) => (text ? ask(text) : (hint.value = t("timeline.notHeard")));
 function talkFailed(why: string, mic: boolean) {
@@ -585,6 +594,9 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
             @fail="(why) => ((question = ''), (askErr = why))"
           />
           <button :disabled="!q || asking" @click="askAI(q)">{{ t("timeline.ask") }}</button>
+          <RouterLink v-if="!DEMO && !ownAiTip" class="own-ai" to="/connect#ai">{{
+            t("timeline.ownAi")
+          }}</RouterLink>
         </div>
         <div class="tags">
           <template v-if="sounds || sound">
@@ -639,6 +651,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
           <RouterLink class="cal" to="/calendar">{{ t("title.calendar") }}</RouterLink>
         </DayPicker>
       </div>
+      <OwnAiTip v-if="ownAiTip" class="wide-tip" @close="closeOwnAiTip" />
       <div v-if="asking || reply || askErr" ref="askCard" class="card ask">
         <div class="meta">
           {{ t("timeline.ask")
@@ -756,6 +769,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
         @close="fab?.focus()"
       >
         <form @submit.prevent="ask(sq)">
+          <OwnAiTip v-if="ownAiTip" @close="closeOwnAiTip" />
           <p v-if="said" class="said">{{ said }}</p>
           <div class="chips">
             <button v-for="s in SUGGEST" :key="s" type="button" class="chip" @click="ask(s)">
@@ -797,6 +811,9 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
             </button>
           </div>
           <p v-if="hint" class="hint">{{ hint }}</p>
+          <RouterLink v-if="!DEMO && !ownAiTip" class="own-ai" to="/connect#ai">{{
+            t("timeline.ownAi")
+          }}</RouterLink>
         </form>
       </dialog>
       <button ref="fab" class="fab btn-primary" :aria-label="t('timeline.ask')" @click="openSheet">
@@ -853,6 +870,24 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
 }
 .q button {
   white-space: nowrap;
+}
+/* to one's own AI once the strip is closed: quiet, after the search bar's 问 AI or under the sheet's row */
+.own-ai {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+.q .own-ai {
+  padding-left: var(--space-2);
+}
+.sheet .own-ai {
+  width: fit-content;
+  min-height: 44px;
+  margin: 0 auto calc(-1 * var(--space-3));
+  padding: 0 var(--space-3);
 }
 .find input {
   flex: 1;
@@ -1174,7 +1209,9 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
     display: block;
     padding-inline: var(--space-3);
   }
-  .q button {
+  .q button,
+  .q .own-ai,
+  .wide-tip {
     display: none;
   }
   .fab {
@@ -1197,7 +1234,9 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
 html.in-app .pull {
   display: block;
 }
-html.in-app .q button {
+html.in-app .q button,
+html.in-app .q .own-ai,
+html.in-app .wide-tip {
   display: none;
 }
 html.in-app .fab {
