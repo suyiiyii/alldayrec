@@ -313,6 +313,24 @@ try {
   });
   await nextTick();
   assert.deepEqual(order(), before);
+  assert.ok(!text(root).includes("测试连接"));
+  sockets.at(-1)!.onmessage!({
+    data: JSON.stringify({ ...status, type: "status", asr: { paused: true, error: "auth" } }),
+  });
+  await tick();
+  const testButtons = () => findAll(root, "button").filter((b) => text(b) === "测试连接");
+  assert.equal(testButtons().length, 1);
+  assert.match(text(root), /已暂停.*密钥/);
+  globalThis.fetch = async (input, options) => {
+    assert.equal(String(input), "/api/asr/test");
+    assert.equal(options?.method, "POST");
+    assert.equal(options.body, undefined);
+    return Response.json({ ok: true, timing: "vad" });
+  };
+  await testButtons()[0].props.onClick();
+  await tick();
+  assert.match(text(root), /8 到 15 秒.*连接成功/);
+  globalThis.fetch = realFetch;
   app.unmount();
   // 我的: its device cards, recent and folded, keep their places the same way
   const { default: MePage } = await server.ssrLoadModule("/src/pages/Me.vue");
