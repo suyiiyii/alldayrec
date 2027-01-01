@@ -3,10 +3,13 @@ package com.suyiiyii.live_record
 import android.content.Context
 import android.net.Uri
 import no.nordicsemi.android.dfu.DfuBaseService
+import no.nordicsemi.android.dfu.DfuDeviceSelector
 import no.nordicsemi.android.dfu.DfuProgressListenerAdapter
 import no.nordicsemi.android.dfu.DfuServiceInitiator
 import no.nordicsemi.android.dfu.DfuServiceListenerHelper
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /** Firmware updates over Bluetooth with Nordic's DFU library: the app asks the running firmware to reboot into the
  *  Adafruit bootloader (legacy DFU, as firmware/devkit/lr_dfu.py does) and sends the package for its model, which
@@ -113,6 +116,46 @@ object Dfu {
 
 class DfuService : DfuBaseService() {
     override fun getNotificationTarget(): Class<MainActivity> = MainActivity::class.java
+
+    // Nordic 2.5.0 scans with an empty filter or none; all addresses reach this callback.
+    override fun getDeviceSelector() = DfuDeviceSelector { device, _, record, original, incremented ->
+        matchesBootloader(device.address, original, incremented, record) { device.name }
+    }
+}
+
+/** Keep Nordic's address matches. After a pairing reset the app address can rotate while
+ *  Adafruit DFU keeps its factory address. Check the advertised service and name as on iOS. */
+internal fun matchesBootloader(address: String, original: String, incremented: String, record: ByteArray,
+                               cachedName: () -> String?): Boolean {
+    if (address == original || address == incremented) return true
+    val data = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN)
+    var dfu = false
+    var named = false
+    while (data.hasRemaining()) {
+        val length = data.get().toInt() and 0xff
+        if (length == 0) break
+        if (length > data.remaining()) return false
+        val end = data.position() + length
+        when (data.get().toInt()) {
+            0x02, 0x03 -> while (data.position() < end) {
+                if (end - data.position() < 2) return false
+                if (data.short.toInt() == 0x1530) dfu = true
+            }
+            0x06, 0x07 -> while (data.position() < end) {
+                if (end - data.position() < 16) return false
+                // Legacy DFU UUID, least significant half first on the air.
+                val low = data.long
+                val high = data.long
+                if (low == 0x1523785feabcd123L && high == 0x000015301212efdeL) dfu = true
+            }
+            0x08, 0x09 -> { // Shortened or complete local name, possibly after the service list.
+                if (String(record, data.position(), length - 1, Charsets.UTF_8).startsWith("LR-")) return false
+                if (length > 1) named = true
+            }
+        }
+        data.position(end)
+    }
+    return dfu && (named || cachedName()?.startsWith("LR-") != true)
 }
 
 /** What an update leaves in the device log (DeviceLog, kind "dfu"), as DfuLog in Dfu.swift: its start, the recorder
