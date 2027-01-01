@@ -103,6 +103,7 @@ assert.deepEqual(guesses(sug, "小王"), []);
 assert.deepEqual(guesses(null, "S2"), []);
 
 // the voice check's answer -> its words: a yes that learnt nothing under music says so, the rest as before
+assert.equal(checkDone("not_a_person", { ok: true }), "voiceCheck.ignored");
 assert.equal(checkDone("yes", { ok: true }), "voiceCheck.doneYes");
 assert.equal(checkDone("no", { ok: true }), "voiceCheck.doneNo");
 assert.equal(checkDone("later", { ok: true }), "voiceCheck.doneLater");

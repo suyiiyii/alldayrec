@@ -76,7 +76,24 @@ function updateEntry(updated: RegisteredDevice) {
 const due = ref<Due[] | null>(null);
 const audioRetention = ref<AudioRetentionPolicy | null>(null);
 const retentionSaving = ref(false);
-const voiceprintState = ref<VoiceprintLearningState | null>(null);
+type VoiceSettings = VoiceprintLearningState & {
+  check_frequency?: "daily" | "weekly" | "paused";
+  ignored?: { id: number; at: string }[];
+};
+const voiceprintState = ref<VoiceSettings | null>(null);
+const savingCheck = ref(false);
+async function changeCheck(answer: "resume" | "restore", id?: number) {
+  savingCheck.value = true;
+  try {
+    await post("/api/voice-check", { answer, id });
+    voiceprintState.value = await getVoiceprintState();
+    toast(t(answer === "resume" ? "voiceCheck.resumed" : "voiceCheck.restored"));
+  } catch {
+    toast(t("voiceCheck.failed"));
+  } finally {
+    savingCheck.value = false;
+  }
+}
 const clearingVoiceprints = ref(false);
 const clearDialog = ref<HTMLDialogElement | null>(null);
 
@@ -390,6 +407,49 @@ function pick(l: Lang) {
             </span>
           </template>
         </MeRow>
+        <template
+          v-if="
+            voiceprintState?.allowed && voiceprintState.allow_other && !voiceprintState.geo_blocked
+          "
+        >
+          <MeRow
+            v-if="
+              voiceprintState.check_frequency === 'paused' ||
+              voiceprintState.check_frequency === 'weekly'
+            "
+            icon="mic"
+            :title="t('voiceCheck.settings')"
+            :sub="
+              t(
+                voiceprintState.check_frequency === 'paused'
+                  ? 'voiceCheck.paused'
+                  : 'voiceCheck.weekly',
+              )
+            "
+          >
+            <button class="chip" :disabled="savingCheck" @click="changeCheck('resume')">
+              {{ t("voiceCheck.resume") }}
+            </button>
+          </MeRow>
+          <details v-if="voiceprintState.ignored?.length" class="fold">
+            <summary>
+              <MeRow icon="mic" :title="t('voiceCheck.list')">
+                <span class="muted">{{ voiceprintState.ignored.length }}</span>
+                <Icon class="chev muted" name="chevron-right" :size="18" />
+              </MeRow>
+            </summary>
+            <div v-for="voice in voiceprintState.ignored" :key="voice.id" class="quote">
+              <span class="text">{{ new Date(voice.at).toLocaleString() }}</span>
+              <button
+                class="chip"
+                :disabled="savingCheck"
+                @click="changeCheck('restore', voice.id)"
+              >
+                {{ t("voiceCheck.restore") }}
+              </button>
+            </div>
+          </details>
+        </template>
         <MeRow
           v-if="voiceprintState !== null"
           icon="trash-2"
