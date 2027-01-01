@@ -1,6 +1,6 @@
 AllDayRec 录下你的一天，整理成能读、能搜、能回听的记录。免费开源（MIT 许可证）。
 
-<b>需要你自己的服务器。</b>没有服务器，这个 App 基本用不了：它把录音发到你自己或你信任的人运行的 AllDayRec 服务器。没有官方云服务，也不用注册账号。搭建教程：https://alldayrec.suyiiyii.top/start.html
+<b>需要你自己的服务器。</b>没有服务器，这个 App 基本用不了：它把录音发到你自己或你信任的人运行的 AllDayRec 服务器。没有官方云服务，也不用注册账号。搭建教程：https://suyiiyii.github.io/alldayrec/start.html
 
 App 能做什么：
 
