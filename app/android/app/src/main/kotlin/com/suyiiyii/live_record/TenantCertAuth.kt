@@ -5,6 +5,9 @@ import com.google.crypto.tink.subtle.Ed25519Verify
 import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
+
+internal fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
 
 /** A verified phone credential. Per-link challenges and proofs never leave exchange(). */
 internal class TenantCertAuth private constructor(
@@ -29,7 +32,7 @@ internal class TenantCertAuth private constructor(
         fun verify(tenant: String, phone: Ed25519Sign.KeyPair, raw: ByteArray, now: Long): TenantCertAuth {
             require(raw.size == 177 && raw[0].toInt() == 1)
             val cert = raw.copyOf()
-            require(cert.copyOfRange(1, 33).contentEquals(RecorderAuth.hash(tenant.toByteArray())))
+            require(cert.copyOfRange(1, 33).contentEquals(sha256(tenant.toByteArray())))
             require(cert.copyOfRange(65, 97).contentEquals(phone.publicKey))
             val times = ByteBuffer.wrap(cert).order(ByteOrder.LITTLE_ENDIAN)
             val issued = times.getLong(97)
@@ -38,7 +41,7 @@ internal class TenantCertAuth private constructor(
             val root = cert.copyOfRange(33, 65)
             checkRoot(root)
             Ed25519Verify(root).verify(cert.copyOfRange(113, 177), "LR2/CERT".toByteArray() + cert.copyOf(113))
-            return TenantCertAuth(Ed25519Sign(phone.privateKey), cert, RecorderAuth.hash(cert.copyOfRange(1, 65)).encoded())
+            return TenantCertAuth(Ed25519Sign(phone.privateKey), cert, sha256(cert.copyOfRange(1, 65)).encoded())
         }
 
         fun lastPiece(frame: ByteArray): Boolean {
@@ -89,7 +92,7 @@ internal class TenantCertAuth private constructor(
         val challenge = read(2)
         val state = challenge[1].toInt()
         check(challenge[0].toInt() == 1 && state in 0..2)
-        val digest = RecorderAuth.hash(cert)
+        val digest = sha256(cert)
         write(3, cert + signer.sign("LR2/PROOF".toByteArray() + challenge + digest))
         val ready = read(4)
         val expected = when (ready[0].toInt()) {
