@@ -30,7 +30,7 @@ from alldayrec import ws
 from alldayrec.conversations import counts_as_speech, IGNORE, Grouper
 from alldayrec.core import diarizer, iso, queue_summary, state
 from alldayrec.pipeline_state import PipelineState
-from alldayrec.segmenter import BUFFER_S, MERGE_GAP_S, SR, Segmenter, next_cut, sample_edge, speech_in
+from alldayrec.segmenter import BUFFER_S, CHUNK_S, MERGE_GAP_S, SR, Segmenter, next_cut, sample_edge, speech_in
 from alldayrec.tenant import T
 from alldayrec.transcript import EDGE_S, TrackTrace, clip_turns, final_rows, group_key, label, label_sentences, overlaps, track_key, voices
 
@@ -205,11 +205,12 @@ def seg_embs(device: str, segs: list[dict], vs: list, at) -> list[tuple]:
 
 
 def record_speed(st, elapsed, seconds):
-    st.slow_until = time.monotonic() + 60 if elapsed > .9 * seconds else 0
+    if seconds >= 8:
+        st.slow_until = time.monotonic() + 60 if elapsed > .9 * seconds else 0
 
 
 def pause_draft(st, backlog_s):
-    return backlog_s > 180 or time.monotonic() < st.slow_until
+    return backlog_s > CHUNK_S + 180 or time.monotonic() < st.slow_until
 
 
 async def pipeline(device: str):
@@ -693,7 +694,8 @@ async def pipeline(device: str):
              "heard": heard, "took": 0.0, "cost": {}, "error": None}
         if j["kind"] == "speech":  # the loose VAD's speech as it is now (the buffer moves on); done: prepared
             if asr.OPENAI in (asr.ENGINE, asr.ENGINE_FALLBACK):
-                j["window"] = dict(anchors=[i - a0 for i in points[1:-1]], cache={})
+                j["window"] = dict(anchors=[i - a0 for i in points[1:-1]], cache={},
+                                   on_speed=lambda elapsed, seconds: record_speed(st, elapsed, seconds))
             j["speech"], j["done"] = speech_in(seg, a0, len(x)), anyio.Event()
         return j
 
@@ -707,8 +709,6 @@ async def pipeline(device: str):
             if "asr_segs" not in j:
                 with perf.timed(j["cost"], "asr_ms"):
                     j["asr_segs"] = await asr.engine_segs(j["x"], j["speech"], device=device, **j.get("window", {}))
-                    if j.get("window", {}).get("cache"):
-                        record_speed(st, time.perf_counter() - t, len(j["x"]) / SR)
             segs = _clone_segs(j["asr_segs"])
             if diarize is None:
                 j["trace"] = TrackTrace()
@@ -1086,7 +1086,8 @@ async def pipeline(device: str):
                 draft_cache.clear()
                 draft_base = (a0, since)
             options = dict(anchors=[i - a0 for i, _ in dseg.anchors if a0 < i < a0 + len(x)],
-                           draft_range=(round(since * SR), len(x) - round(edge * SR)), cache=draft_cache)
+                           draft_range=(round(since * SR), len(x) - round(edge * SR)), cache=draft_cache,
+                           on_speed=lambda elapsed, seconds: record_speed(st, elapsed, seconds))
         send, answers = anyio.create_memory_object_stream(math.inf)
         got = []
 
@@ -1119,7 +1120,6 @@ async def pipeline(device: str):
             draft_cache.clear()
             if window_s <= sent:
                 return False
-            record_speed(st, time.perf_counter() - t_run, window_s - sent)
             edge = 0
         lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, t0, window_s, None, sent, at, edge)
         hi = max(hi, at(sent))  # rows that went out early near the window's end: never draft them twice

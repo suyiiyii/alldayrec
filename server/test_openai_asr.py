@@ -94,10 +94,11 @@ def test_blocks():
         (round(.7 * SR), round(12.3 * SR)), (round(12.9 * SR), round(15.3 * SR))]
 
 
-def test_plain_cache_clock_and_usage(service):
+@pytest.mark.parametrize("status", [400, 422])
+def test_plain_cache_clock_and_usage(service, status):
     req, resp = service
     assert not asr.validate() and asr.SPECS[asr.OPENAI].concurrency == 1
-    resp.extend([(400, {}), (200, {"text": "one."}), (503, {"error": "redact"}), (200, {"text": "two!"})])
+    resp.extend([(status, {}), (200, {"text": "one."}), (503, {"error": "redact"}), (200, {"text": "two!"})])
     cache = {}
     with pytest.raises(asr.ASRError) as e:
         run(24, anchors=[12 * SR], cache=cache)
@@ -158,6 +159,36 @@ def test_pause_and_resume(service, status, body, kind, caplog):
     assert anyio.run(adapter.probe)["ok"] and not adapter.status()["paused"]
 
 
+def test_whisper_zero_length_segment_only_affects_its_block(service):
+    req, resp = service
+    valid = dict(text="ok", start=.1, end=.8)
+    resp.extend([(200, {"segments": [dict(text=" ", start=0, end=0), valid]}),
+                 (200, {"text": "whole block", "segments": [valid, dict(text="bad", start=.8, end=.8)]}),
+                 (200, {"segments": [valid]})])
+    assert run()[0]["_timing"] == "segment"
+    row, = attach(run(), 1)
+    assert row["text"] == "whole block" and row["processing"]["timing"] == "vad"
+    assert row["start"].endswith("00.000") and row["end"].endswith("01.000")
+    assert asr.compatible().timing == "segment"
+    assert run()[0]["_timing"] == "segment"
+    assert all(b"verbose_json" in body for _, _, body in req)
+
+
+def test_oversized_response_stops_reading(service, monkeypatch):
+    async def stream():
+        for _ in range(64):
+            yield b" " * 65536
+        yield b"x"
+        pytest.fail("read past the first byte over 4 MiB")
+
+    def oversized(request):
+        return httpx2.Response(200, content=stream())
+    monkeypatch.setattr(net, "TRANSPORT", httpx2.MockTransport(oversized))
+    with pytest.raises(asr.ASRError) as caught:
+        run()
+    assert caught.value.kind == "response_size" and not caught.value.retryable
+
+
 def test_backoff(service, monkeypatch):
     req, resp = service
     adapter = asr.compatible()
@@ -211,6 +242,31 @@ def test_network_and_diagnose(service, monkeypatch):
     monkeypatch.setattr(setup, "saved", lambda: "")
     result = anyio.run(setup.report, 1, True)
     assert result["asr"]["error"] == "docker"
+    hint = result["asr"]["hint"]
+    assert hint.index("service is running") < hint.index("Docker") < hint.index("restart")
+
+
+def test_admission_and_speed_exclude_waits(service, monkeypatch):
+    adapter = asr.compatible()
+    samples = []
+    now = 0
+
+    async def wait():
+        nonlocal now
+        assert adapter.active == 0
+        now += 30
+
+    async def request(*args, **kwargs):
+        nonlocal now
+        assert adapter.active == 1
+        now += 2
+        return {"text": "ok"}
+
+    monkeypatch.setattr(tenant, "wait_processing", wait)
+    monkeypatch.setattr(adapter, "request", request)
+    monkeypatch.setattr(openai_asr.time, "perf_counter", lambda: now)
+    run(18, anchors=[9 * SR], on_speed=lambda elapsed, seconds: samples.append((elapsed, seconds)))
+    assert samples == [(2, 9), (2, 9)]
 
 
 def test_priority_and_slow_device(service):
@@ -232,7 +288,12 @@ def test_priority_and_slow_device(service):
     a, b = PipelineState(), PipelineState()
     device_pipeline.record_speed(a, 9.1, 10)
     assert device_pipeline.pause_draft(a, 0) and not device_pipeline.pause_draft(b, 180)
-    assert device_pipeline.pause_draft(b, 181)
+    device_pipeline.record_speed(b, 12, 7.99)
+    assert not device_pipeline.pause_draft(b, 240)
+    assert not device_pipeline.pause_draft(b, 480)
+    assert device_pipeline.pause_draft(b, 481)
+    device_pipeline.record_speed(b, 7.3, 8)
+    assert device_pipeline.pause_draft(b, 0)
 
 
 def test_timer_draft_pass(service, tmp_path, monkeypatch):
@@ -344,3 +405,34 @@ def test_late_clock_and_retry_budget(service, tmp_path, monkeypatch):
     row, = db.sentences("", "z")
     assert row["processing"]["timing"] == "vad" and row["processing"]["layer"] == "late"
     assert row["processing"]["start_ms"] == ms(0) and len(req) == 2
+
+
+def test_late_interleaved_claims_keep_completed_blocks(service, monkeypatch):
+    from alldayrec import compute, late, late_store
+
+    jobs = iter([1, 2, 1, 2])
+    seen = []
+
+    class Finished(Exception):
+        pass
+
+    def claim():
+        job = next(jobs, None)
+        if job is None:
+            raise Finished
+        return {"id": job, "ranges": "[[0,10000]]"}
+
+    async def process(span):
+        cache = span.setdefault("_blocks", {})
+        seen.append(cache.get("window"))
+        cache["window"] = {(0, SR): span["id"]}
+        raise asr.ASRError("busy")
+
+    monkeypatch.setattr(compute, "REMOTE", None)
+    monkeypatch.setattr(late_store, "claim", claim)
+    monkeypatch.setattr(late_store, "unreachable", lambda *args, **kwargs: None)
+    monkeypatch.setattr(late_store, "queue_summaries", lambda: None)
+    monkeypatch.setattr(late, "process", process)
+    with pytest.raises(Finished):
+        anyio.run(late.processor)
+    assert seen == [None, None, {(0, SR): 1}, {(0, SR): 2}]

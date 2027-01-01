@@ -304,7 +304,7 @@ async def hold(limit: anyio.CancelScope):
 
 async def processor():
     late_store.recover()
-    pending = None
+    pending = {}
     while True:
         await tenant.wait_processing(park_on_drain=True)  # before claiming a span or consuming a retry
         r = compute.REMOTE
@@ -321,9 +321,9 @@ async def processor():
             late_store.queue_summaries()
             await anyio.sleep(2)
             continue
-        if pending and pending[0] == (span["id"], span["ranges"]):
-            span["_blocks"] = pending[1]
-        pending = None
+        key = (span["id"], span["ranges"])
+        if key in pending:
+            span["_blocks"] = pending.pop(key)
         T().late_claim = (span["id"], time.time())
         owner.active_batches += 1
         try:
@@ -345,7 +345,10 @@ async def processor():
                 late_store.stopped(span, handoff=True)
                 continue
             if isinstance(e, asr.ASRError):
-                pending = ((span["id"], span["ranges"]), span.get("_blocks", {}))
+                if any(span.get("_blocks", {}).values()):
+                    pending[key] = span["_blocks"]
+                    if len(pending) > 16:  # bound stale entries if the ledger merges or splits waiting spans
+                        del pending[next(iter(pending))]
                 late_store.unreachable(span, delay=e.retry_after_s)
             elif isinstance(e, store.Unreachable):  # STORAGE=s3, the store down: not a try; again once it may be back
                 late_store.unreachable(span)

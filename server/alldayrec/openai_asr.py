@@ -19,6 +19,9 @@ from alldayrec.asr import ASRError
 from alldayrec.segmenter import SR
 
 
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
 @dataclass(frozen=True, repr=False)
 class Config:
     endpoint: str
@@ -109,6 +112,7 @@ def _error(kind, status=None, retry=None):
         "auth": "Check the transcription key and access permissions.",
         "path": "Check the transcription path and model name.",
         "size": "Increase the upload limit on the transcription service and proxy.",
+        "response_size": "The transcription response exceeded 4 MiB. Check the service address and response format.",
         "format": "Check the model and optional form fields.",
         "html": "The service returned a web page. Check the proxy path and login settings.",
         "json": "Expected a JSON transcription. Check the service address and response format.",
@@ -130,7 +134,7 @@ def _retry(value):
             pass
 
 
-def response(r):
+async def response(r):
     code = r.status_code
     if not 200 <= code < 300:
         kind = {401: "auth", 403: "auth", 404: "path", 413: "size"}.get(code, "format")
@@ -139,10 +143,18 @@ def response(r):
         elif 300 <= code < 400:
             kind = "redirect"
         raise _error(kind, code, _retry(r.headers.get("Retry-After")))
-    if r.content.lstrip().startswith(b"<"):
+    # Request identity encoding so even a compressed response cannot inflate before the limit.
+    if r.headers.get("Content-Encoding", "identity").lower() != "identity":
+        raise _error("json", code)
+    body = bytearray()
+    async for chunk in r.aiter_bytes():
+        if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
+            raise _error("response_size", code)
+        body.extend(chunk)
+    if body.lstrip().startswith(b"<"):
         raise _error("html", code)
     try:
-        data = r.json()
+        data = json.loads(body)
     except ValueError:
         raise _error("json", code) from None
     if not isinstance(data, dict):
@@ -156,12 +168,13 @@ def _timed(items, offset, duration, key):
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get(key), str):
             raise _error("json")
+        if not item[key].strip():
+            continue
         a, b = item.get("start"), item.get("end")
         if not all(type(v) in (float, int) and 0 <= v < 1e8 for v in (a, b)) or not a < b or a >= duration:
             raise _error("timing")
-        if item[key].strip():
-            yield dict(text=item[key], start_ms=offset + round(a * 1000),
-                       end_ms=offset + min(round(b * 1000), duration * 1000))
+        yield dict(text=item[key], start_ms=offset + round(a * 1000),
+                   end_ms=offset + min(round(b * 1000), duration * 1000))
 
 
 def parse(data, start, end, mode):
@@ -170,7 +183,13 @@ def parse(data, start, end, mode):
     text = data.get("text")
     if text is not None and not isinstance(text, str):
         raise _error("json")
-    segments = list(_timed(data.get("segments") or [], offset, duration, "text")) if mode != "none" else []
+    try:
+        segments = list(_timed(data.get("segments") or [], offset, duration, "text")) if mode != "none" else []
+    except ASRError as error:
+        if error.kind != "timing" or not text or not text.strip():
+            raise
+        # Keep the entire transcript, without attaching suspect offsets to individual words.
+        mode, segments = "none", []
     raw_words = data.get("words") or []
     if mode != "none" and not raw_words:
         raw_words = [w for g in data.get("segments") or [] if isinstance(g.get("words"), list) for w in g["words"]]
@@ -248,16 +267,43 @@ class Adapter:
 
     async def request(self, method, url, **kwargs):
         c = self.config
-        headers = {"Authorization": "Bearer " + c.key} if c.key else {}
+        headers = {"Accept-Encoding": "identity"}
+        if c.key:
+            headers["Authorization"] = "Bearer " + c.key
         try:
             with anyio.fail_after(c.timeout):
                 async with httpx2.AsyncClient(timeout=c.timeout, follow_redirects=False, trust_env=False,
                                               transport=net.TRANSPORT) as client:
-                    return response(await client.request(method, url, headers=headers, **kwargs))
+                    async with client.stream(method, url, headers=headers, **kwargs) as r:
+                        return await response(r)
         except (httpx2.HTTPError, TimeoutError, OSError):
             raise _error("network") from None
 
-    async def recognize(self, x, a, b, test, *, voice=False):
+    @asynccontextmanager
+    async def submission(self, kind):
+        if kind == "test":  # probe already holds a slot, including its optional model lookup
+            yield
+            return
+        while True:
+            if kind != "voice":
+                await tenant.wait_processing()
+            async with self.slot(kind == "draft"):
+                if kind == "voice":
+                    await tenant.require_processing()
+                elif not await tenant.processing_allowed():
+                    continue  # paused while queued: release the slot before waiting again
+                wait = self.until - time.monotonic()
+                if self.hard >= 3 or wait > 0:
+                    raise _error(self.issue, retry=60 if self.hard >= 3 else wait)
+                try:
+                    yield
+                except ASRError as error:
+                    self.failed(error)
+                    raise
+                return
+
+    async def recognize(self, x, a, b, kind, on_speed=None):
+        test = kind == "test"
         c = self.config
         body = audio.wav(x[a:b])
         if len(body) > c.max_bytes:
@@ -279,28 +325,31 @@ class Adapter:
             data = dict(fields, response_format="json" if mode == "none" else "verbose_json")
             if mode in ("word", "segment"):
                 data["timestamp_granularities[]"] = mode
-            if not test:
-                if voice:
-                    await tenant.require_processing()
-                else:
-                    await tenant.wait_processing()
-                asr._submitted(asr.OPENAI)
-                asr._sent_pcm(2 * (b - a))
-            try:
-                result = await self.request("POST", c.endpoint, data=data, files={"file": ("audio.wav", body, "audio/wav")})
-                break
-            except ASRError as e:
-                if e.status_code != 400 or mode != "auto":
-                    raise
-                mode = "none"
-        rows = parse(result, a, b, mode)
-        if mode == "none" or (rows and rows[0]["_timing"] == "vad"):
-            self.timing = "vad"
-        elif rows:
-            self.timing = "word" if all(g.get("words") for g in rows) else "segment"
-        return rows
+            async with self.submission(kind):
+                if not test:
+                    asr._submitted(asr.OPENAI)
+                    asr._sent_pcm(2 * (b - a))
+                started = time.perf_counter()
+                try:
+                    result = await self.request("POST", c.endpoint, data=data, files={"file": ("audio.wav", body, "audio/wav")})
+                except ASRError as e:
+                    if e.status_code not in (400, 422) or mode != "auto":
+                        raise
+                    mode = "none"
+                    continue
+                if on_speed:
+                    on_speed(time.perf_counter() - started, (b - a) / SR)
+                rows = parse(result, a, b, mode)
+                if mode == "none":
+                    self.timing = "vad"
+                elif rows and rows[0]["_timing"] != "vad":
+                    self.timing = "word" if all(g.get("words") for g in rows) else "segment"
+                elif rows and not result.get("segments") and not result.get("words"):
+                    self.timing = "vad"  # plain response, not a single block with broken timestamps
+                self.healthy()
+                return rows
 
-    async def transcribe(self, x, *, speech=(), anchors=(), kind="final", cache=None, draft_range=None):
+    async def transcribe(self, x, *, speech=(), anchors=(), kind="final", cache=None, draft_range=None, on_speed=None):
         # Owned by the pipeline job, never by the adapter. Completed pieces survive a later failure.
         cache = {} if cache is None else cache
         start, limit = draft_range or (0, len(x))
@@ -313,16 +362,7 @@ class Adapter:
                 del cache[old]
         for a, b in complete:
             if (a, b) not in cache:
-                async with self.slot(kind == "draft"):
-                    wait = self.until - time.monotonic()
-                    if self.hard >= 3 or wait > 0:
-                        raise _error(self.issue, retry=60 if self.hard >= 3 else wait)
-                    try:
-                        cache[a, b] = await self.recognize(x, a, b, False, voice=kind == "voice")
-                    except ASRError as error:
-                        self.failed(error)
-                        raise
-                    self.healthy()
+                cache[a, b] = await self.recognize(x, a, b, kind, on_speed)
             rows.extend(cache[a, b])
         return rows
 
@@ -331,14 +371,15 @@ class Adapter:
         tone = (800 * np.sin(2 * np.pi * 440 * np.arange(SR * 3 // 2) / SR)).astype(np.int16)
         async with self.slot(True):
             try:
-                await self.recognize(tone, 0, len(tone), True)
-                self.healthy()
+                await self.recognize(tone, 0, len(tone), "test")
                 return dict(ok=True, timing=self.timing)
             except ASRError as error:
                 result = dict(ok=False, error=error.kind, hint=error.user_hint, status=error.status_code)
                 url = self.config.endpoint
                 if error.kind == "network" and urlsplit(url).hostname in tenant.LOOPBACK_HOSTS:
-                    result.update(error="docker", hint="In Docker, localhost points to the container. Check the host address.")
+                    result.update(error="docker", hint="Cannot connect. Make sure the transcription service is running. "
+                                  "If AllDayRec runs in Docker, localhost means the container itself, "
+                                  "so use an address the container can reach.")
                 if error.status_code == 404:
                     try:
                         models = await self.request("GET", url.rstrip("/").removesuffix("/audio/transcriptions").removesuffix("/inference") + "/models")

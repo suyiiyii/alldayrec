@@ -220,6 +220,8 @@ async def report(port: int, diagnose: bool) -> dict:
                 result["asr"] = await asr.compatible().probe()
             except asr.ASRError as error:
                 result["asr"] = dict(ok=False, error=error.kind, hint=error.user_hint)
+            if not result["asr"]["ok"]:
+                result["asr"]["hint"] += " If you changed settings, restart the AllDayRec server before testing again."
         bind = result["bind"]
         result["network"] = "loopback" if bind in tenant.LOOPBACK_HOSTS else "network"
         result["interfaces"] = sorted({a["kind"] for a in addresses.pick(addresses.interfaces(), bind)})

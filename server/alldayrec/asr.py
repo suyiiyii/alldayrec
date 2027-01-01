@@ -174,7 +174,7 @@ def _model(engine, seg):
 
 async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=None, engine: str | None = None, kind: str = "final",
                       device: str | None = None, *, operation: str | None = None, anchors=(), cache=None,
-                      draft_range=None) -> list[dict]:
+                      draft_range=None, on_speed=None) -> list[dict]:
     """Sentences with times and speaker ids for a window of audio, from `engine` (PROVIDERS), or ENGINE_FALLBACK when
     it fails; each carries `engine`, and `fallback` (why) when it came from ENGINE_FALLBACK. speech: the VAD speech in
     x, (start, end) seconds. Block providers get the unsqueezed audio with sample boundaries and a job-local
@@ -219,7 +219,8 @@ async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=
         context_handle = _submissions.set(attempts)
         try:
             if blocks:
-                segs = await provider(xs, speech=speech, anchors=anchors, kind=kind, cache=cache, draft_range=draft_range)
+                segs = await provider(xs, speech=speech, anchors=anchors, kind=kind, cache=cache,
+                                      draft_range=draft_range, on_speed=on_speed)
             else:
                 segs = await provider(xs, partial and (lambda gs: partial(mark(gs))))
         except BaseException as e:
