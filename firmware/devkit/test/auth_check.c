@@ -653,6 +653,12 @@ static void pass(int64_t ms)  // time goes by: the work due in it runs
     }
 }
 
+static bool find_unauth_blocked(void)
+{
+    bool encrypted = phone.security >= BT_SECURITY_L2 && lr_auth_open();
+    return !encrypted && (lr_owner_flags() & (LR_OWNER_BOUND | LR_OWNER_CLAIMED));
+}
+
 static bool business(void)
 {
     bool all = lr_auth_conn();
@@ -784,17 +790,30 @@ static void links(void)
     assert(!lr_auth_init());
     boot();
     assert(lr_owner_flags() == LR_OWNER_READY);
+    // UNBOUND: unauthenticated FIND is allowed before claiming
+    link_up(BT_SECURITY_L1);
+    assert(!find_unauth_blocked());
+    link_down();
     let_in(0, true, 1);  // claimed
     flash_blank = false;
     assert(lr_owner_flags() == (LR_OWNER_READY | LR_OWNER_CLAIMED | LR_OWNER_BOUND));
+    assert(!find_unauth_blocked());  // BOUND + v2 authenticated LESC link allows FIND
     pass(600000);
     assert(business() && !drops);  // nothing times out an open link
     phone.security = BT_SECURITY_L1;
     lr_auth_security(&phone, false);  // its encryption lost
-    assert(!business() && drops == 1);
+    assert(!business() && drops == 1 && find_unauth_blocked());
     link_down();
     assert(!unpairs);
+    // BOUND: unauthenticated FIND is rejected both over plaintext and bonded-but-unauthed links
+    link_up(BT_SECURITY_L1);
+    assert(find_unauth_blocked());
+    link_down();
+    link_up(BT_SECURITY_L2);
+    assert(find_unauth_blocked());
+    link_down();
     let_in(0, false, 0);  // back with its bond: the handshake all the same
+    assert(!find_unauth_blocked());
     link_down();
     let_in(1, true, 0);  // the tenant's other phone
     writes(&auth_attr, 1, (uint8_t[]){0}, 0, 1, 1);  // a second round on an open link
@@ -961,6 +980,7 @@ static void links(void)
     lr_auth_revoke();
     assert(!business() && !lr_owner_forget() && owner.state == LR_REBIND);
     assert(lr_owner_flags() == (LR_OWNER_READY | LR_OWNER_CLAIMED | LR_OWNER_REBIND));
+    assert(find_unauth_blocked());  // REBIND_PENDING rejects unauthenticated FIND
     pass(6001);
     assert(drops == 1);
     link_down();
@@ -1049,6 +1069,7 @@ static void links(void)
     // NVS that does not read, or reads wrong: never taken for a recorder nobody claimed, blank flash or not
     load_err = -5;
     assert(boot().state == LR_REBIND && !(lr_owner_flags() & LR_OWNER_REBIND));
+    assert(find_unauth_blocked());  // legacy / unreadable NVS (REBIND_PENDING) still rejects unauthenticated FIND
     load_err = 0;
     nvs.anchor[0] ^= 1;
     assert(boot().state == LR_REBIND && !owner.version);

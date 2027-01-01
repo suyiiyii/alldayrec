@@ -332,7 +332,8 @@ void lr_auth_run(uint32_t r, uint32_t what)
 }
 
 /* Attributes that need encryption are the recorder's business: closed until RESULT, whatever the link's security. What
- * needs none (discovery, battery, device info, FIND, AUTH) says nothing of what is on it. */
+ * needs none (discovery, battery, device info, AUTH, and FIND which enforces owner state in find_write) says nothing
+ * of what is on it. */
 static bool may_read(struct bt_conn *conn, const struct bt_gatt_attr *attr)
 {
     return open || !(attr->perm & (BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_READ_AUTHEN | BT_GATT_PERM_READ_LESC));

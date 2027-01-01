@@ -68,8 +68,10 @@ static void irq_unlock(unsigned int k) {}
 #define BT_GATT_SERVICE_DEFINE(name, ...) static struct bt_gatt_attr name##_attrs[19]; static struct { struct bt_gatt_attr *attrs; } name = {name##_attrs}
 #define BT_GATT_ERR(x) (-(x))
 #define BT_ATT_ERR_INVALID_OFFSET 7
+#define BT_ATT_ERR_AUTHORIZATION 8
 #define BT_ATT_ERR_INVALID_ATTRIBUTE_LEN 13
 #define BT_ATT_ERR_VALUE_NOT_ALLOWED 0x13
+#define BT_SECURITY_L1 1
 #define BT_SECURITY_L2 2
 #define ARG_UNUSED(x) ((void)(x))
 #define BT_GATT_CCC_NOTIFY 1
@@ -153,7 +155,8 @@ static bool linked = true;  // a phone connected
 struct bt_conn *get_current_connection(void) { return linked ? &the_conn : 0; }
 static struct bt_conn *bt_conn_ref(struct bt_conn *c) { return c; }
 static void bt_conn_unref(struct bt_conn *c) {}
-static int bt_conn_get_security(struct bt_conn *c) { return BT_SECURITY_L2; }
+static int conn_security = BT_SECURITY_L2;
+static int bt_conn_get_security(struct bt_conn *c) { return conn_security; }
 static int bt_conn_le_param_update(struct bt_conn *c, int p) { return 0; }
 static int bt_conn_le_phy_update(struct bt_conn *c, int p) { return 0; }
 static int bt_conn_get_info(struct bt_conn *c, struct bt_conn_info *i) { i->state = 2; i->le.interval = 12; return 0; }
@@ -216,9 +219,12 @@ uint8_t lr_charge(void) { return mock_charge; }
 uint16_t lr_battery_avg_mv(void) { return mock_avg_mv; }
 uint16_t lr_battery_raw_mv(void) { return mock_raw_mv; }
 void lr_pause(uint32_t s) {}
-void lr_cancel_sec_req(void) {}
-void lr_find_start(uint8_t seconds, bool unauth) {}
-void lr_find_stop(void) {}
+static int sec_req_cancels, find_starts, find_stops;
+static uint8_t find_last_sec;
+static bool find_last_unauth;
+void lr_cancel_sec_req(void) { sec_req_cancels++; }
+void lr_find_start(uint8_t seconds, bool unauth) { find_starts++; find_last_sec = seconds; find_last_unauth = unauth; }
+void lr_find_stop(void) { find_stops++; }
 static uint8_t gain = 0x28;  // the mic's gain (mic_gain.c, test/gain_check.c): its range, kept in NVS or not
 static bool gain_kept = true;
 uint8_t mic_gain(void) { return gain; }
@@ -635,6 +641,9 @@ static void identity_check(void)
 #endif
 
 #if CONFIG_LR_NOR
+static uint8_t mock_owner_flags = LR_OWNER_READY;
+uint8_t lr_owner_flags(void) { return mock_owner_flags; }
+
 int sd_wipe(uint8_t *work, uint32_t len)
 {
     // nothing of the last owner's is left to be written after it, the file closed, the card writer held off
@@ -689,8 +698,73 @@ static void tenant_check(void)
     lr_store_init();
     owner_wiping = false;
     assert(!ring_used() && !card_len[RECOVERED]);
+    // FIND (7c3e0005) owner-state gate: UNBOUND allows unauth 1..10 s, BOUND / REBIND_PENDING / WIPING reject unauth,
+    // and an authenticated LESC link (encrypted == true) may still use FIND or CTRL 0x22.
+    {
+        int s0 = find_starts, st0 = find_stops, c0 = sec_req_cancels;
+        // 1. UNBOUND: unauthenticated FIND 5 s allowed, cancels deferred sec_req
+        mock_owner_flags = LR_OWNER_READY;
+        conn_security = BT_SECURITY_L1;
+        let_in = false;
+        assert(find_write(&the_conn, NULL, (uint8_t[]){5}, 1, 0, 0) == 1);
+        assert(find_starts == s0 + 1 && find_last_sec == 5 && find_last_unauth && sec_req_cancels == c0 + 1);
+        assert(find_write(&the_conn, NULL, (uint8_t[]){25}, 1, 0, 0) == 1);
+        assert(find_starts == s0 + 2 && find_last_sec == 10 && find_last_unauth && sec_req_cancels == c0 + 2);
+        assert(find_write(&the_conn, NULL, (uint8_t[]){0}, 1, 0, 0) == 1);
+        assert(find_stops == st0 + 1 && sec_req_cancels == c0 + 3);
+        assert(find_write(&the_conn, NULL, (uint8_t[]){5}, 1, 1, 0) == BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET));
+
+        // 2. BOUND: unauthenticated FIND (plain or bonded before v2 RESULT) rejected with AUTHORIZATION, no beep/cancel
+        s0 = find_starts, st0 = find_stops, c0 = sec_req_cancels;
+        mock_owner_flags = LR_OWNER_READY | LR_OWNER_CLAIMED | LR_OWNER_BOUND;
+        conn_security = BT_SECURITY_L1;
+        let_in = false;
+        assert(find_write(&the_conn, NULL, (uint8_t[]){5}, 1, 0, 0) == BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION));
+        assert(find_write(&the_conn, NULL, (uint8_t[]){0}, 1, 0, 0) == BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION));
+        assert(find_write(&the_conn, NULL, NULL, 0, 0, 0) == BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION));
+        conn_security = BT_SECURITY_L2;  // bonded/encrypted link before v2 RESULT
+        assert(find_write(&the_conn, NULL, (uint8_t[]){5}, 1, 0, 0) == BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION));
+        conn_security = BT_SECURITY_L1;  // plaintext link even if let_in were true
+        let_in = true;
+        assert(find_write(&the_conn, NULL, (uint8_t[]){5}, 1, 0, 0) == BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION));
+        assert(find_starts == s0 && find_stops == st0 && sec_req_cancels == c0);
+
+        // 3. REBIND_PENDING (with or without owner record) and WIPING: unauthenticated FIND rejected
+        uint8_t blocked_states[] = {
+            LR_OWNER_READY | LR_OWNER_CLAIMED | LR_OWNER_REBIND,
+            LR_OWNER_READY | LR_OWNER_CLAIMED,
+            LR_OWNER_CLAIMED,
+        };
+        for (size_t i = 0; i < ARRAY_SIZE(blocked_states); i++) {
+            mock_owner_flags = blocked_states[i];
+            conn_security = BT_SECURITY_L1;
+            let_in = false;
+            assert(find_write(&the_conn, NULL, (uint8_t[]){5}, 1, 0, 0) == BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION));
+            conn_security = BT_SECURITY_L2;
+            assert(find_write(&the_conn, NULL, (uint8_t[]){5}, 1, 0, 0) == BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION));
+        }
+        assert(find_starts == s0 && find_stops == st0 && sec_req_cancels == c0);
+
+        // 4. BOUND + legitimate v2 authenticated & LESC encrypted link: FIND and CTRL 0x22 both allowed
+        mock_owner_flags = LR_OWNER_READY | LR_OWNER_CLAIMED | LR_OWNER_BOUND;
+        conn_security = BT_SECURITY_L2;
+        let_in = true;
+        assert(find_write(&the_conn, NULL, (uint8_t[]){5}, 1, 0, 0) == 1);
+        assert(find_starts == s0 + 1 && find_last_sec == 5 && !find_last_unauth && sec_req_cancels == c0);
+        assert(find_write(&the_conn, NULL, (uint8_t[]){45}, 1, 0, 0) == 1);
+        assert(find_starts == s0 + 2 && find_last_sec == 45 && !find_last_unauth);
+        assert(find_write(&the_conn, NULL, (uint8_t[]){0}, 1, 0, 0) == 1);
+        assert(find_stops == st0 + 1);
+        assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){FIND, 15}, 2, 0, 0) == 2);
+        assert(find_starts == s0 + 3 && find_last_sec == 15 && !find_last_unauth);
+        assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){FIND, 0}, 2, 0, 0) == 2);
+        assert(find_stops == st0 + 2);
+        assert(sec_req_cancels == c0);
+        mock_owner_flags = LR_OWNER_READY;
+    }
+
     linked = was, subscribed = sub;
-    puts("tenant_check ok: closed before RESULT, LIVE taken up, an erase that fails, one that ends, one cut short");
+    puts("tenant_check ok: closed before RESULT, LIVE taken up, FIND gated by owner state, erase paths");
 }
 #endif
 
@@ -1544,6 +1618,15 @@ int main(void)
         live_send();
         assert(live_notifies == n1 + 2);
         mock_mtu = 185;
+    }
+
+    // Non-R2C boards (without CONFIG_LR_TENANT_AUTH): unencrypted FIND still allowed and cancels deferred sec_req
+    {
+        int s0 = find_starts, c0 = sec_req_cancels;
+        conn_security = BT_SECURITY_L1;
+        assert(find_write(&the_conn, NULL, (uint8_t[]){5}, 1, 0, 0) == 1);
+        assert(find_starts == s0 + 1 && find_last_sec == 5 && find_last_unauth && sec_req_cancels == c0 + 1);
+        conn_security = BT_SECURITY_L2;
     }
 
     printf("store_check ok: %u + %u + %u B on the card\n", card_len[0], card_len[1], card_len[2]);

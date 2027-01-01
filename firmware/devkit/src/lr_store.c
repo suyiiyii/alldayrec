@@ -792,10 +792,15 @@ static ssize_t find_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 {
     ARG_UNUSED(attr);
     ARG_UNUSED(flags);
+    bool encrypted = bt_conn_get_security(conn) >= BT_SECURITY_L2 && lr_auth_open();
+#ifdef CONFIG_LR_TENANT_AUTH
+    if (!encrypted && (lr_owner_flags() & (LR_OWNER_BOUND | LR_OWNER_CLAIMED))) {
+        return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
+    }
+#endif
     if (offset != 0) {
         return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
     }
-    bool encrypted = bt_conn_get_security(conn) >= BT_SECURITY_L2 && lr_auth_open();
     if (!encrypted) {
         lr_cancel_sec_req();
     }
