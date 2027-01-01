@@ -121,12 +121,15 @@ def sealed(c, store: str, recordings: str, path: str, out: BinaryIO | None = Non
         return None if out is not None else target.getvalue()
     prefix = json.loads(c.execute("SELECT value FROM kv WHERE key = 's3_prefix'").fetchone()[0])
     s3 = objects.S3(e["S3_ENDPOINT"], e["S3_BUCKET"], e["S3_ACCESS_KEY"], e["S3_SECRET_KEY"], e.get("S3_REGION", ""))
-    r = s3.request("GET", prefix + path.removeprefix("s3:"), (200,), stream=True)
     try:
-        for chunk in r.iter_bytes(objects.COPY_BYTES):
-            target.write(chunk)
+        r = s3.request("GET", prefix + path.removeprefix("s3:"), (200,), stream=True)
+        try:
+            for chunk in r.iter_bytes(objects.COPY_BYTES):
+                target.write(chunk)
+        finally:
+            r.close()
     finally:
-        r.close()
+        s3.http.close()
     target.flush()
     return None if out is not None else target.getvalue()
 

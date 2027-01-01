@@ -927,8 +927,9 @@ class OpenDALDirStore:
 
     def verify(self, path: str, size: int, sha256: str, *, ensure_durable: bool = False) -> bool:
         """Verify that path exists in the mounted cold directory with exact byte length and SHA-256 content.
-        When ensure_durable=True (used before committing SQLite / deleting hot copies), also re-syncs the entire
-        parent directory chain so a prior dir-fsync failure or crash cannot leave an unsynced directory entry."""
+        When ensure_durable=True (used before committing SQLite / deleting hot copies), also fsyncs the opened
+        file handle and re-syncs the entire parent directory chain so a prior fsync failure or crash cannot leave
+        unsynced file data or directory entries."""
         k = self.key(path)
         parts = _rel_parts(k)
         with store.timed("head"):
@@ -962,6 +963,12 @@ class OpenDALDirStore:
                     raise store.Unreachable(f"object store unreachable: GET {k}: {_brief(e)}") from None
                 matched = total == size and h.hexdigest() == sha256
                 if matched and ensure_durable:
+                    try:
+                        os.fsync(fd)
+                    except OSError as e:
+                        if e.errno not in _UNSUPPORTED_DIR_FSYNC:
+                            self._verify_mount_after(op_fd, mount_id)
+                            raise store.Unreachable(f"cold storage file fsync failed: {k}: {_brief(e)}") from None
                     _sync_dir_fds(chain)
                 self._verify_mount_after(op_fd, mount_id)
                 return matched

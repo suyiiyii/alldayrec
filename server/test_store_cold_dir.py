@@ -969,3 +969,63 @@ def test_cold_dir_rejected_without_posix_dir_fd(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match=r"POSIX dir_fd.*STORAGE=s3"):
         store_opendal.OpenDALDirStore(cold_dir)
     assert sorted(p.name for p in cold_dir.iterdir()) == [store.COLD_MARKER]
+
+
+def test_verify_ensure_durable_fsyncs_file_before_claiming(cold, monkeypatch):
+    """R4: When claiming an already-landed cold file (e.g. crash after _publish_excl_copy final write before
+    file fsync), verify(ensure_durable=True) must fsync the opened target file before syncing the parent
+    directory chain; file fsync EIO keeps DB and hot file untouched across retries, and recovery commits cleanly."""
+    import os
+    import stat
+
+    body = tone(2, 480)
+    audio.save("phone", H10, body, "audio/ogg")
+
+    # Simulate crash right after target bytes landed on cold disk, before file fsync / DB commit
+    real_fsync = os.fsync
+
+    def crash_on_verify_or_after_write():
+        crash_once(monkeypatch, seal, "matches")
+        seal.step()
+
+    crash_on_verify_or_after_write()
+    assert (cold / "local" / HOUR).is_file()
+    assert rows()[0]["path"] == HOUR and (T().recordings / HOUR).is_file()
+    assert obj(HOUR)["state"] == "sealing" and obj(HOUR)["intent"] is not None
+
+    # Now fail os.fsync with EIO on regular files during recovery verify(ensure_durable=True)
+    file_fsync_attempts = []
+
+    def file_eio(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            file_fsync_attempts.append(fd)
+            raise OSError(errno.EIO, "Input/output error")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", file_eio)
+    for _ in range(2):
+        T().store_retry.clear()
+        seal.step()
+        assert rows()[0]["path"] == HOUR and (T().recordings / HOUR).is_file(), \
+            "must NOT commit DB or delete hot file while verify(ensure_durable=True) file fsync fails"
+        assert obj(HOUR)["state"] == "sealing"
+    assert len(file_fsync_attempts) >= 2
+
+    # Once EIO clears, recovery fsyncs the regular file strictly before parent dir chain, then commits & deletes hot
+    order = []
+
+    def record_fsync(fd):
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISREG(mode):
+            order.append("file")
+        elif stat.S_ISDIR(mode):
+            order.append("dir")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    T().store_retry.clear()
+    seal.step()
+    assert "file" in order and "dir" in order
+    assert order.index("file") < order.index("dir"), "file fsync must precede parent directory fsync"
+    assert rows()[0]["path"] == "cold:" + HOUR and not (T().recordings / HOUR).exists()
+    assert obj(HOUR)["state"] == "sealed" and audio.read(rows()[0]) == body
