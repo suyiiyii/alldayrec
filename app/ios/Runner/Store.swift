@@ -549,9 +549,32 @@ final class Mirror {
   }
 
   /// A file the card has deleted: gone from the mirror too (its 'T' records stay for the rest of the boot).
-  func drop(_ f: Int64) {
-    try? fm.removeItem(at: bin(f))
+  func drop(_ f: Int64, persist: Bool = true) throws {
+    if fm.fileExists(atPath: bin(f).path) { try fm.removeItem(at: bin(f)) }
     files[f] = nil
+    served.remove(f)
+    if persist { save() }
+  }
+
+  // Preserve the listed length so a partial reread can resume after a disconnect.
+  func rewind(_ f: Int64) throws -> Bool {
+    guard let old = files[f], old.closed, old.size >= 0 else { return false }
+    try drop(f, persist: false)
+    let fresh = file(f)
+    fresh.size = old.size; fresh.closed = true
+    save()
+    return true
+  }
+
+  func formatted() throws {
+    // A crash can leave a BIN ahead of state.txt. Never touch the upload directory.
+    var ids = Set(files.keys)
+    for name in try fm.contentsOfDirectory(atPath: dir.path) where name.count == 12 && name.hasSuffix(".BIN") {
+      if let id = Int64(name.prefix(8), radix: 16) { ids.insert(id) }
+    }
+    for id in ids { try drop(id, persist: false) }
+    syncs.removeAll()
+    had = 0; before = 0
     save()
   }
 

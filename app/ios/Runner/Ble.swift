@@ -774,12 +774,14 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// Pause the recording for `s` seconds (0: go on now); the recorder keeps the time itself.
   func pause(_ s: Int) throws {
     guard peripheral?.state == .connected else { throw Fail(description: "not connected") }
-    jobs.put { [self] p, _ in
-      try write(p, Ble.ctrl, [0x20] + Store.le(UInt32(s)))  // PAUSE
-      pausedUntil = s > 0 ? Recorder.now() + Int64(s) * 1000 : 0
-      DeviceLog.app(tag ?? "", s > 0 ? "pause" : "resume", s > 0 ? "暂停录音 \(s % 60 == 0 ? "\(s / 60) 分钟" : "\(s) 秒")" : "恢复录音")
-      Ble.log("pause \(s) s")
-    }
+    jobs.put { [self] p, _ in try writePause(p, s) }
+  }
+
+  private func writePause(_ p: Conn, _ s: Int) throws {
+    try write(p, Ble.ctrl, [0x20] + Store.le(UInt32(s)))  // PAUSE
+    pausedUntil = s > 0 ? Recorder.now() + Int64(s) * 1000 : 0
+    DeviceLog.app(tag ?? "", s > 0 ? "pause" : "resume", s > 0 ? "暂停录音 \(s % 60 == 0 ? "\(s / 60) 分钟" : "\(s) 秒")" : "恢复录音")
+    Ble.log("pause \(s) s")
   }
 
   /// Trigger or stop the Find-My-Recorder buzzer + dual-LED alert on the connected recorder (CTRL 0x22: 0 stop, 1..60 s).
@@ -796,20 +798,24 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var err: String? = "findTimeout"
     jobs.put { [self] p, _ in
       defer { done.signal() }
-      let hasFind = p.p.services?.first(where: { $0.uuid == Ble.store })?.characteristics?.contains(where: { $0.uuid == Ble.find }) == true
-      if !hasFind { err = "findUnsupported"; return }
-      do {
-        try write(p, Ble.ctrl, [0x22, sec])
-        Ble.log("find \(sec) s")
-        err = nil
-      } catch {
-        err = "findWriteFailed"
-      }
+      err = writeFind(p, sec)
     }
     let outErr = done.wait(timeout: .now() + 8) == .success ? err : "findTimeout"
     let ms = max(0, Int(-t0.timeIntervalSinceNow * 1000))
     Ble.logFind(path: "bound", target: target, seconds: Int(sec), ms: ms, error: outErr)
     return outErr
+  }
+
+  private func writeFind(_ p: Conn, _ sec: UInt8) -> String? {
+    let hasFind = p.p.services?.first(where: { $0.uuid == Ble.store })?.characteristics?.contains(where: { $0.uuid == Ble.find }) == true
+    if !hasFind { return "findUnsupported" }
+    do {
+      try write(p, Ble.ctrl, [0x22, sec])
+      Ble.log("find \(sec) s")
+      return nil
+    } catch {
+      return "findWriteFailed"
+    }
   }
 
   /// Listening on this phone, or not. On, the session puts the phone's clock into the stream now: the lines go by the
@@ -914,7 +920,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
           let card = hw["card"] as? String ?? ""
           let entries: [Int64: Int64]? = card == "blank" ? [:] : noCard ? nil : try list(p, m)
           if let file {
-            if file == open && args["delete"] as? Bool == true { done.put(["error": "busy"]); return }
+            if file == open { done.put(["error": "busy"]); return }
             guard entries?[file] != nil else { done.put(["error": "invalid_params"]); return }
           }
           guard ready() else { done.put(["error": "expired_before_write"]); return }
@@ -936,13 +942,20 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             guard kb > 0, kb <= UInt32.max, ["ok", "blank"].contains(card) else { done.put(["error": "invalid_params"]); return }
             let frame = Store.formatFrame(UInt32(kb), force: args["force"] as? Bool == true)
             let answer = try reply(p, frame, 0x89, wait: 180)
-            _ = try status(p, device)
             needList = true
-            guard let answer, answer.count == 6 else { done.put(["error": "timeout"]); return }
-            let err = Int(Int8(bitPattern: answer[5]))
+            let err = answer.flatMap { $0.count == 6 ? Int(Int8(bitPattern: $0[5])) : nil }
             if err == 0 {
+              prefs.removeObject(forKey: "hold:\(device)")
+              live.clear()
+              try m.formatted()
+              holeAt = -1; abandoned = -1; refollow = false
               stalls = [:]; caught = 0; caughtSince = nil; ahead = -1
               liveFloor = -1; open = -1; liveRead = true
+            }
+            _ = try status(p, device)
+            guard let err else { done.put(["error": "timeout"]); return }
+            if err == 0 {
+              _ = try sync(p)
               try list(p, m); _ = behind(m)
             }
             done.put(["status": err]); return
@@ -954,17 +967,30 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
               done.put(["error": "io_error"]); return
             }
             guard r[5] == 0 else { done.put(["error": r[5] == 240 ? "busy" : "io_error"]); return }
+            try m.drop(file)
+            stalls[file] = nil
             try list(p, m)
-          } else { try startRead(p, m, file, reread: true) }
+            try unhold(m)
+          } else {
+            guard try m.rewind(file) else { done.put(["error": "busy"]); return }
+            stalls[file] = nil
+            try startRead(p, m, file)
+          }
         case "sync_now": _ = try sync(p); try list(p, m)
         case "fetch_logs": readLog(p)
         case "gain" where (0...80).contains(value):
           try write(p, Ble.ctrl, [0x21, UInt8(value)])
           _ = try status(p, device)
         case "pause" where (0...86400).contains(value):
-          try write(p, Ble.ctrl, [0x20] + Store.le(UInt32(value)))
-          pausedUntil = value > 0 ? Recorder.now() + Int64(value) * 1000 : 0
-        case "find" where (0...60).contains(value): try write(p, Ble.ctrl, [0x22, UInt8(value)])
+          try writePause(p, value)
+        case "find" where (0...60).contains(value):
+          let start = Date()
+          let err = writeFind(p, UInt8(value))
+          Ble.logFind(path: "bound", target: device, seconds: value, ms: max(0, Int(-start.timeIntervalSinceNow * 1000)), error: err)
+          if let err {
+            done.put(["error": err == "findUnsupported" ? "device_not_supported" : "io_error"])
+            return
+          }
         default: done.put(["error": "invalid_params"]); return
         }
         done.put([:])
@@ -1100,10 +1126,10 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
   }
 
-  private func startRead(_ p: Conn, _ m: Mirror, _ f: Int64, reread: Bool = false) throws {
+  private func startRead(_ p: Conn, _ m: Mirror, _ f: Int64) throws {
     data.clear()
     ctrl.clear { $0.first == 0x82 }
-    let from = reread ? 0 : m.have(f)
+    let from = m.have(f)
     try write(p, Ble.ctrl, [2] + Store.le(UInt32(f)) + Store.le(UInt32(from)))  // READ
     reading = Reading(f: f, from: from, last: Date())
   }
@@ -1299,7 +1325,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       let other = m.served.contains(f)  // some of it the server had already: not sent again
       DeviceLog.app(tag ?? "", "delete", "删录音设备上的文件 \(String(f, radix: 16))（\(m.have(f) / 1024) KB，已全部上传\(other ? "，有的服务端原来就有" : "")）：" + (err == 0 ? "删了" : "卡上已经没有"),
                     fields: ["file": f, "size": m.have(f), "err": Int(err), "coverage": other])
-      m.drop(f)  // gone (-2: not on this card)
+      try m.drop(f)  // gone (-2: not on this card)
     }
     if !refused.isEmpty {  // once each time what is refused changes, not each minute (a card that fails refuses every file)
       DeviceLog.appChanged(tag ?? "", "delete_refused", "录音设备没删成 \(refused.count) 个已全部上传的文件（\(why)）：\(refused.map { String($0, radix: 16) }.joined(separator: "、"))",

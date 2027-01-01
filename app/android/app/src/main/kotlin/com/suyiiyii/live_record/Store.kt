@@ -392,9 +392,34 @@ class Mirror(private val dir: File) {
     }
 
     /** A file the card has deleted: gone from the mirror too (its 'T' records stay for the rest of the boot). */
-    fun drop(f: Long) {
-        bin(f).delete()
+    fun drop(f: Long, persist: Boolean = true) {
+        val path = bin(f)
+        check(path.delete() || !path.exists()) { "could not discard recorder file" }
         files.remove(f)
+        served.remove(f)
+        if (persist) save()
+    }
+
+    // Only a closed file from the last LIST may be rewound. Keep its length
+    // so a disconnect halfway through READ leaves a resumable backlog.
+    fun rewind(f: Long): Boolean {
+        val old = files[f] ?: return false
+        if (!old.closed || old.size < 0) return false
+        drop(f, persist = false)
+        files[f] = F(closed = true, size = old.size)
+        save()
+        return true
+    }
+
+    fun formatted() {
+        // A crash can leave a BIN ahead of state.txt. Never touch the upload directory.
+        val ids = files.keys.toMutableSet()
+        for (name in checkNotNull(dir.list())) {
+            if (name.length == 12 && name.endsWith(".BIN")) name.take(8).toLongOrNull(16)?.let { ids.add(it) }
+        }
+        for (id in ids) drop(id, persist = false)
+        syncs.clear()
+        had = 0; before = 0
         save()
     }
 

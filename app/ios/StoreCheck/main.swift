@@ -105,8 +105,44 @@ do {
   check(try m2.put(g, 34, a(5, 10)), nil, "more frames")
   check(try m2.pieces(out, undated, tag: "LR-P1-BDAE", liveFrames: 15, boot: 2), 1, "boot 2 dated")
   check(names(out), ["1999950@LR-P1-BDAE.ogg"], "boot 2 piece")
-  m2.drop(f)
+  try m2.drop(f)
   check(m2.have(f), 0, "dropped")
+}
+
+// Explicit reread, delete and format must never remove already queued pieces.
+do {
+  let dir = tmp(), out = tmp(), undated = tmp()
+  let f: Int64 = 1 << 16, open = f + 1
+  let audio = t(0, 1000000) + a(0, 10), size = Int64(audio.count)
+  let m = Mirror(dir)
+  m.listed([f: size, open: size], open: open)
+  _ = try m.put(f, 0, audio)
+  check(try m.pieces(out, undated, tag: "LR", liveFrames: 15, boot: 1), 1, "initial cut")
+  check(m.files[f]?.finished, true, "finished before reread")
+  m.files[f]?.unsure = true
+  check(try m.rewind(open), false, "open file busy")
+  check(try m.rewind(f), true, "closed file rewound")
+  check(m.have(f), 0, "discard old BIN")
+  check(Mirror(dir).missing().contains { $0.0 == f && $0.1 == 0 }, true, "resumable from zero")
+  let fresh = m.files[f]!
+  check(!fresh.finished && !fresh.unsure && fresh.cut == 0 && fresh.pieces.isEmpty, true, "cut reset")
+  check(names(out).count, 1, "rewind preserves queue")
+  clear(out) // simulate upload
+  _ = try m.put(f, 0, audio)
+  check(try m.pieces(out, undated, tag: "LR", liveFrames: 15, boot: 1), 1, "reread cut again")
+  let queued = out.appendingPathComponent(names(out).first!), bytes = try Data(contentsOf: queued)
+  try m.drop(f)
+  check(Mirror(dir).files[f] == nil && m.files[open] != nil, true, "drop just the target")
+  _ = try m.put(open, 0, audio)
+  try m.formatted()
+  let next = Mirror(dir)
+  check(next.files.isEmpty, true, "no stale progress")
+  check(next.have(open), 0, "format removed the old BIN")
+  check(try Data(contentsOf: queued), bytes, "phone copy preserved")
+  next.listed([open: size], open: open + 1)
+  _ = try next.put(open, 0, t(0, 2000000) + a(0, 10))
+  check(try next.pieces(out, undated, tag: "LR", liveFrames: 15, boot: 1), 1, "reused number")
+  check(names(out).map { String($0.prefix { $0 != "@" }) }, ["1000000", "2000000"], "new audio uses the new clock")
 }
 
 // the hold goes once the backlog is all up: the last READ's bytes cut into pieces first, and all of it up to where

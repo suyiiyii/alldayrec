@@ -1,5 +1,6 @@
 package com.suyiiyii.live_record
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -148,6 +149,44 @@ class StoreTest {
         assertEquals(listOf("1999950@LR-P1-BDAE.ogg"), names(out))
         m2.drop(f)
         assertEquals(0L, m2.have(f))
+    }
+
+    @Test fun rewindAndFormatKeepQueuedAudio() {
+        val dir = tmp(); val out = tmp(); val undated = tmp()
+        val f = 1L shl 16; val open = f + 1
+        val audio = t(0, 1000000) + a(0, 10)
+        val size = audio.size.toLong()
+        val m = Mirror(dir)
+        m.listed(mapOf(f to size, open to size), open)
+        m.put(f, 0, audio)
+        assertEquals(1, m.pieces(out, undated, "LR", 15, 1))
+        assertTrue(m.files.getValue(f).finished)
+        m.files.getValue(f).unsure = true
+        assertFalse(m.rewind(open))
+        assertTrue(m.rewind(f))
+        assertEquals(0L, m.have(f))
+        assertTrue(Mirror(dir).missing().contains(f to 0L))
+        val fresh = m.files.getValue(f)
+        assertTrue(!fresh.finished && !fresh.unsure && fresh.cut == 0L && fresh.pieces.isEmpty())
+        assertEquals(1, names(out).size)
+        out.listFiles()!!.forEach { it.delete() } // simulate upload
+        m.put(f, 0, audio)
+        assertEquals(1, m.pieces(out, undated, "LR", 15, 1))
+        val queued = out.listFiles()!!.single()
+        val bytes = queued.readBytes()
+        m.drop(f)
+        assertFalse(Mirror(dir).files.containsKey(f))
+        assertTrue(m.files.containsKey(open))
+        m.put(open, 0, audio)
+        m.formatted()
+        val next = Mirror(dir)
+        assertTrue(next.files.isEmpty())
+        assertEquals(0L, next.have(open))
+        assertArrayEquals(bytes, queued.readBytes())
+        next.listed(mapOf(open to size), open + 1)
+        next.put(open, 0, t(0, 2000000) + a(0, 10))
+        assertEquals(1, next.pieces(out, undated, "LR", 15, 1))
+        assertEquals(listOf("1000000", "2000000"), names(out).map { it.substringBefore('@') })
     }
 
     /** The hold goes once the backlog is all up: the last READ's bytes cut into pieces first, and all of it up to
