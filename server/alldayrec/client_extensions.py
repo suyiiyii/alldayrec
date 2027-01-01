@@ -37,7 +37,7 @@ def local_path(value):
         path = unquote(path, errors="strict")
     except UnicodeError:
         return False
-    return not (re.search(r"[\s\\\x00-\x1f\x7f]|%[0-9a-fA-F]{2}|^/[A-Za-z][A-Za-z0-9+.-]*:", path)
+    return not (re.search(r"[\\\x00-\x1f\x7f\u0085\u2028\u2029]|%[0-9a-fA-F]{2}|^/[A-Za-z][A-Za-z0-9+.-]*:", path)
                 or path.startswith("//") or ".." in path.split("/"))
 
 

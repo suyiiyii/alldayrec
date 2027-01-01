@@ -89,6 +89,9 @@ Map cannedStatus(String name) {
   };
 }
 
+// Inline documents may navigate, but never qualify for the bridge or microphone.
+bool _inlineDocument(String url) => const {'about', 'data', 'blob'}.contains(Uri.tryParse(url)?.scheme);
+
 /// The WebViews' navigations: the server's pages, and what is no other site (about:blank, data:, blob:), load in the app;
 /// a link anywhere else opens in the system browser. Any frame: iOS asks for a target=_blank link with no target frame
 /// (isMainFrame false); the server's pages frame no other site.
@@ -97,8 +100,8 @@ Map cannedStatus(String name) {
 /// - Only web, mail and phone links go to the browser, and never an address with the sign-in token.
 NavigationDecision navigation(NavigationRequest r, String server, void Function(String url) open,
     {bool loaded = true, void Function()? failed}) {
+  if (sameOrigin(r.url, server) || _inlineDocument(r.url)) return NavigationDecision.navigate;
   final scheme = Uri.tryParse(r.url)?.scheme;
-  if (sameOrigin(r.url, server) || const {'about', 'data', 'blob'}.contains(scheme)) return NavigationDecision.navigate;
   if (!loaded && r.isMainFrame) {
     failed?.call();
   } else if (const {'http', 'https', 'mailto', 'tel'}.contains(scheme) && !r.url.contains('token=')) {
@@ -302,7 +305,6 @@ class WebLoad {
 class Home extends StatefulWidget {
   final AccountAuthAdapter? authAdapter;
   const Home({super.key, this.authAdapter});
-  bool get supportsWebRecording => NativeBridge.methods.contains('recording_control');
   @override
   State<Home> createState() => _HomeState();
 }
@@ -333,7 +335,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   WebViewController? _full;
   WebHealth? _health;
   bool get _webAvailable => WebViewPlatform.instance != null &&
-      widget.supportsWebRecording && _layout.fullscreen != null;
+      NativeBridge.methods.contains('recording_control') && _layout.fullscreen != null;
   // WebViews whose page iOS took away while the app was in the background (it reclaims web processes idle for hours:
   // the three tabs stayed blank, 10-25): loaded again when visible / resumed
   final dropped = <WebViewController>{};
@@ -808,7 +810,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (!current() || web == null) return false;
       final url = await web.currentUrl();
       if (!current() || url == null || url.isEmpty) return false;
-      if (!strictOrigin(url, _activeServer)) {
+      if (!strictOrigin(url, _activeServer) && !_inlineDocument(url)) {
         health.fail(WebFailure.outside);
         return false;
       }
@@ -847,6 +849,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   }
 
+  bool get _recordingWarning =>
+      status['error'] != null || status['note'] != null || status['micRecovery'] != null || note.isNotEmpty;
+
   Widget _webInterface(BuildContext context, WebViewController web) {
     final l = AppLocalizations.of(context);
     final action = recordingAction('stop', ble ? 'ble' : 'mic', status);
@@ -863,7 +868,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             child: TextButton.icon(onPressed: () => _chooseInterface(false),
               icon: const Icon(Icons.arrow_back), label: Text(l.backToApp)))),
           StatusChip(status: status, ble: ble, stopping: stopping, onPressed: _statusSheet,
-              warn: status['error'] != null || note.isNotEmpty),
+              warn: _recordingWarning),
           if (board && connected)
             PauseButton(paused: pauseLeftMin(status) > 0, onDone: _pauseNote)
           else
@@ -1108,6 +1113,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           onNavigationRequest: (r) {
             final wLoad = currentLoad();
             if (!active()) return NavigationDecision.prevent;
+            void blocked() {
+              wLoad?.blocked();
+              if (tab != null && mounted) {
+                _failed(tab);
+              } else {
+                onModalChanged?.call();
+              }
+            }
+
+            if (_inlineDocument(r.url)) return NavigationDecision.navigate;
             if (serverOnly && !strictOrigin(r.url, _activeServer)) {
               if (health != null) {
                 if (r.isMainFrame) health.fail(WebFailure.outside);
@@ -1128,28 +1143,21 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
                   }
                 });
               } else if (r.isMainFrame && wLoad != null) {
-                wLoad.blocked();
-                onModalChanged?.call();
+                blocked();
               }
               return NavigationDecision.prevent;
             }
+            // A redirect can fail before the next onPageStarted.
+            if (health != null && r.isMainFrame) health.started(Uri.parse(r.url));
             return navigation(r, settings?.server ?? '', (u) => Recorder.open(u).ignore(),
-                loaded: wLoad == null || wLoad.loaded,
-                failed: wLoad == null ? null : () {
-                  wLoad.blocked();
-                  if (tab != null && mounted) {
-                    _failed(tab);
-                  } else {
-                    onModalChanged?.call();
-                  }
-                });
+                loaded: wLoad == null || wLoad.loaded, failed: blocked);
           },
           onPageStarted: (tab == null && modalLoad == null)
               ? null
               : (u) {
                   if (!active()) return;
                   if (health != null) {
-                    if (!strictOrigin(u, _activeServer)) return health.fail(WebFailure.outside);
+                    if (!_inlineDocument(u) && !strictOrigin(u, _activeServer)) return health.fail(WebFailure.outside);
                     health.started(Uri.parse(u));
                   }
                   native.started();
@@ -1163,7 +1171,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           onPageFinished: (u) {
             if (!active()) return;
             if (strictOrigin(u, _activeServer)) c.runJavaScript(native.installClick()).ignore();
-            if (health != null && !strictOrigin(u, _activeServer)) return health.fail(WebFailure.outside);
+            if (health != null && !_inlineDocument(u) && !strictOrigin(u, _activeServer)) return health.fail(WebFailure.outside);
             c.runJavaScript(health == null ? "document.documentElement.classList.add('in-app')"
                 : "document.documentElement.classList.remove('in-app')").ignore();
             if (serverOnly && strictOrigin(u, _activeServer)) {
@@ -1241,7 +1249,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             }
           },
           onUrlChange: (u) {
-            if (!active() || u.url == null) return;
+            if (!active() || u.url == null || _inlineDocument(u.url!)) return;
             if (serverOnly && !strictOrigin(u.url, _activeServer)) {
               health?.fail(WebFailure.outside);
               return;
@@ -2341,7 +2349,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         actions: [
           if (settings != null)
             StatusChip(status: status, ble: ble, stopping: stopping, onPressed: _statusSheet,
-                warn: status['error'] != null || status['note'] != null || status['micRecovery'] != null || note.isNotEmpty),
+                warn: _recordingWarning),
           if (page < webs.length && _signedIn)  // the WebView can get stuck
             IconButton(icon: const Icon(Icons.refresh), tooltip: l.refresh, visualDensity: VisualDensity.compact,
                 onPressed: () => _retry(page, userInitiated: true)),

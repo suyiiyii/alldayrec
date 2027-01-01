@@ -134,6 +134,17 @@ def test_optional_entries_are_same_origin_and_tenant_local(phone):
         assert "me_entries" not in cfg and "app_update_notice" not in cfg
 
 
+def test_layout_accepts_encoded_spaces_but_rejects_unsafe_paths(phone):
+    client, account = phone
+    valid = ["/p/John%20Doe", "/device/iPhone%2015"]
+    invalid = ["/a b", "/a\tb", "/a/../b", "/%2e%2e/b", "//other", "/a\\b", "/%68ttps:x",
+               "/a%2fb", "/a%5Cb", "/a%25b", "/%0a", "/%0D", "/%00", "/%09", "/%7F",
+               "/%C2%85", "/%E2%80%A8", "/%E2%80%A9"]
+    tabs = [{"id": str(i), "path": path, "title": {"en": "Page"}} for i, path in enumerate(invalid + valid)]
+    (account.data / "client-config.json").write_text(json.dumps({"tabs": tabs}))
+    assert [row["path"] for row in client.get("/api/client-config").json()["tabs"]] == valid
+
+
 def test_layout_and_retention_are_tenant_local(phone):
     client, account = phone
     path = account.data / "client-config.json"

@@ -180,6 +180,7 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget build(BuildContext context) {
     final t = Theme.of(context), l = AppLocalizations.of(context), cs = t.colorScheme;
     final retention = _retention;
+    final choices = retention == null ? const <int?>[] : widget.layout.orderedDays(retention.allowed);
     final terms = termsOfServiceUrl(), extra = widget.privacyExtra;
     final next = Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant);
     final outside = Icon(Icons.open_in_new_rounded, size: 20, color: cs.onSurfaceVariant);
@@ -278,7 +279,14 @@ class _SettingsPageState extends State<SettingsPage> {
               Text(l.audioRetentionSub, style: t.textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
               const SizedBox(height: 10),
               Wrap(spacing: 8, runSpacing: 8, children: [
-                for (final days in widget.layout.orderedDays(retention.allowed))
+                if (!choices.contains(retention.audioRetentionDays))
+                  ChoiceChip(
+                    key: Key('retention_chip_${retention.audioRetentionDays ?? 'forever'}'),
+                    label: Text(_retentionLabel(l, retention.audioRetentionDays)),
+                    selected: true,
+                    onSelected: null,
+                  ),
+                for (final days in choices)
                     ChoiceChip(
                       key: Key('retention_chip_${days ?? 'forever'}'),
                       label: Text(_retentionLabel(l, days)),

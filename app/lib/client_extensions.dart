@@ -15,15 +15,17 @@ bool sameOrigin(String? url, String server) {
 }
 
 bool strictOrigin(String? url, String server) {
-  final u = Uri.tryParse(url ?? ''), s = Uri.tryParse(server);
+  // Uri.parse escapes raw spaces and removes dot segments. Check the original path first.
+  if (url == null || RegExp(r'[\x00-\x20\\\x7f]').hasMatch(url)) return false;
+  final rawPath = RegExp(r'^[^:]+://[^/?#]*([^?#]*)').firstMatch(url)?.group(1);
+  final u = Uri.tryParse(url), s = Uri.tryParse(server);
   if (u == null || s == null || u.userInfo.isNotEmpty || u.host.isEmpty ||
       (u.scheme != 'https' && u.scheme != 'http') || !sameOrigin(url, server)) {
     return false;
   }
-  if (s.userInfo.isNotEmpty || url!.contains('\\') || RegExp(r'%(?:2f|5c|25)', caseSensitive: false).hasMatch(u.path)) return false;
+  if (s.userInfo.isNotEmpty || rawPath == null || (rawPath.isNotEmpty && !localPath(rawPath))) return false;
   final base = s.path.replaceFirst(RegExp(r'/+$'), '');
-  return (base.isEmpty || u.path == base || u.path.startsWith('$base/')) &&
-      (u.path.isEmpty || localPath(u.path));
+  return u.path == base || (u.path.startsWith('$base/') && localPath(u.path.substring(base.length)));
 }
 
 bool webUrl(String? value) {
@@ -41,7 +43,7 @@ bool localPath(String path) {
     final raw = path.split(RegExp('[?#]')).first;
     if (RegExp(r'%(?:2f|5c|25)', caseSensitive: false).hasMatch(raw)) return false;
     final decoded = Uri.decodeComponent(raw);
-    return !RegExp(r'[\s\x00-\x1f\x7f]|%[0-9a-fA-F]{2}|^/[a-zA-Z][a-zA-Z0-9+.-]*:').hasMatch(decoded) &&
+    return !RegExp(r'[\x00-\x1f\x7f\u0085\u2028\u2029]|%[0-9a-fA-F]{2}|^/[a-zA-Z][a-zA-Z0-9+.-]*:').hasMatch(decoded) &&
         !decoded.startsWith('//') && !decoded.contains('\\') && !decoded.split('/').contains('..');
   } on FormatException {
     return false;
