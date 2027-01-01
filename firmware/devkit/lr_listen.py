@@ -19,9 +19,7 @@ import sys
 import threading
 import time
 
-from bleak import BleakClient, BleakScanner
-from bleak.exc import BleakError
-
+import lr_auth
 from lr_sync import FRAME_MS, LIVE, TIME, decoder, records
 
 RATE = 16000
@@ -130,30 +128,15 @@ def speakers():
     return s, play
 
 
-async def main(name: str, seconds: float):
-    busy = []
-
-    def match(d, a):
-        if a.local_name != name:
-            return False
-        if not a.platform_data[1].get("kCBAdvDataIsConnectable", True):  # macOS; a phone is on it
-            busy.append(d)
-            return False
-        return True
-
+async def main(name: str, seconds: float, auth: lr_auth.AuthOptions | None = None):
     out, play = speakers()
     listen, end = Listener(play, print), time.time() + (seconds or 1e9)
     with out:
         while (left := end - time.time()) > 0:  # a link that goes (the recorder reset, out of range): find it again
-            busy.clear()
-            dev = await BleakScanner.find_device_by_filter(match, min(left, 20))
-            if not dev:
-                print(f"{name}: {'advertising, not connectable: a phone is connected' if busy else 'not found'}")
-                continue
-            gone = asyncio.Event()
+            conn = lr_auth.open_board(name, exact=True, connectable_only=True, auth=auth, timeout=min(left, 20))
             listen.sync = listen.next = None  # a new 'T' comes; the recorder may have rebooted
             try:
-                async with BleakClient(dev, disconnected_callback=lambda _: gone.set()) as c:
+                async with conn as c:
                     # a bonded Mac is subscribed again as the link is encrypted, before we listen: off and on again,
                     # so the recorder starts a new file we take from its start
                     for on in (True, False, True):
@@ -163,11 +146,15 @@ async def main(name: str, seconds: float):
                     boot, store = struct.unpack_from("<Hxxxxh", st)
                     print(f"{time.strftime('%H:%M:%S')} {name}: boot {boot}, store {store}, {struct.unpack_from('<I', st, 28)[0]} "
                           f"frames dropped this boot, {st[42]} bonds; output latency {out.latency * 1000:.0f} ms")
-                    await asyncio.wait_for(gone.wait(), end - time.time())
+                    await asyncio.wait_for(c.disconnected.wait(), end - time.time())
                     print(f"{time.strftime('%H:%M:%S')} the link went")
             except TimeoutError:
-                pass
-            except BleakError as e:
+                if conn.link is None:
+                    print(f"{name}: {'advertising, not connectable: a phone is connected' if conn.seen_non_connectable else 'not found'}")
+            except lr_auth.AuthError as e:
+                print(f"{time.strftime('%H:%M:%S')} {name}: {e}")
+                break
+            except Exception as e:
                 print(f"{time.strftime('%H:%M:%S')} {name}: {e}")
     listen.flush()
 
@@ -237,6 +224,6 @@ if __name__ == "__main__":
     if not arg("--name"):
         sys.exit(__doc__)
     try:
-        asyncio.run(main(arg("--name"), float(arg("--seconds", 0))))
+        asyncio.run(main(arg("--name"), float(arg("--seconds", 0)), lr_auth.auth_options_from_argv(sys.argv)))
     except KeyboardInterrupt:
         pass

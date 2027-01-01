@@ -66,6 +66,7 @@ jobs:
           done
       - run: pipx install uv  # into /opt/pipx_bin, on the image's PATH
       - run: uv run --no-project --with bleak python lr_sync.py --selftest  # the record stream, event log and Ogg as lr_sync.py reads them
+      - run: uv run --no-project --with cryptography python lr_auth.py --selftest  # LR v2 tenant-cert framing, vectors, handshake & status decode
       - run: python3 lr_smp.py --selftest && bash test/flash_swd_check.sh  # the MCUboot boards' updates and first flash, no board needed
       - run: python3 lr_pcm.py --selftest  # E1's raw PCM frames (src/raw_pcm.c) and its before / after verdict
       - run: python3 ../selftest/selftest.py check && uv run ../selftest/swd.py test  # the self-test's verdicts, LR-N5's SWD flash / diag and UICR file

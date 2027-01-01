@@ -11,7 +11,7 @@ import sys
 import time
 import zipfile
 
-from bleak import BleakClient, BleakScanner
+import lr_auth
 
 U = lambda n: f"0000{n:04x}-1212-efde-1523-785feabcd123"
 DFU_SVC, CP, PKT = U(0x1530), U(0x1531), U(0x1532)
@@ -19,19 +19,20 @@ PRN = 8  # (16 lost the XIAO bootloader mid-image, 10-03) the bootloader reports
 PKT_LEN = 20  # legacy DFU's packet size. 240-byte packets (MTU 247) stalled the Adafruit bootloader mid-image (10-03)
 
 
-async def enter_bootloader(name: str, uf2=False):
-    dev = await BleakScanner.find_device_by_filter(lambda d, a: (a.local_name or "").startswith(name), 20)  # by name: any firmware version
-    if not dev:
-        sys.exit(f"no {name}")
-    print(f"{dev.name}: rebooting into the bootloader")
-    async with BleakClient(dev) as c:
-        try:
-            await c.write_gatt_char(CP, b"\x57" if uf2 else b"\x06", response=True)  # 0x57: the USB (UF2) bootloader
-        except Exception:
-            pass  # it resets before it answers
+async def enter_bootloader(name: str, uf2=False, auth: lr_auth.AuthOptions | None = None):
+    try:
+        async with lr_auth.open_board(name, auth=auth, timeout=20.0) as c:
+            print(f"{c.name}: rebooting into the bootloader")
+            try:
+                await c.write_gatt_char(CP, b"\x57" if uf2 else b"\x06", response=True)  # 0x57: the USB (UF2) bootloader
+            except Exception:
+                pass  # it resets before it answers
+    except (TimeoutError, lr_auth.AuthError) as e:
+        sys.exit(str(e))
 
 
 async def send(pkg: str):
+    from bleak import BleakClient, BleakScanner
     z = zipfile.ZipFile(pkg)
     app = json.loads(z.read("manifest.json"))["manifest"]["application"]
     fw, init = z.read(app["bin_file"]), z.read(app["dat_file"])
@@ -86,9 +87,10 @@ async def send(pkg: str):
 
 
 if __name__ == "__main__":
+    auth = lr_auth.auth_options_from_argv(sys.argv)
     if "--uf2" in sys.argv:  # lr.sh flash: into the USB drive bootloader, for a firmware without a serial port
-        sys.exit(asyncio.run(enter_bootloader(sys.argv[sys.argv.index("--name") + 1], uf2=True)))
+        sys.exit(asyncio.run(enter_bootloader(sys.argv[sys.argv.index("--name") + 1], uf2=True, auth=auth)))
     pkg = sys.argv[1]
     if "--name" in sys.argv:
-        asyncio.run(enter_bootloader(sys.argv[sys.argv.index("--name") + 1]))
+        asyncio.run(enter_bootloader(sys.argv[sys.argv.index("--name") + 1], auth=auth))
     asyncio.run(send(pkg))

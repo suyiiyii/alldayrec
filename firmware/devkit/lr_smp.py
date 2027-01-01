@@ -23,6 +23,8 @@ import uuid
 import zipfile
 from pathlib import Path
 
+import lr_auth
+
 CHAR = str(uuid.UUID("da2e7828fbce4e01ae9e261174997c48"))  # SMP's one characteristic
 READ, WRITE = 0, 2
 OS, IMG = 0, 1  # groups
@@ -308,29 +310,34 @@ def show_info(b: bytes, i: dict):
 # ---- Bluetooth ---------------------------------------------------------------------------------------------------
 
 class Board:
-    def __init__(self, name: str):
+    def __init__(self, name: str, auth: lr_auth.AuthOptions | None = None):
         self.name = name
+        self.auth = auth
+        self._conn = None
+        self.client = None
 
     async def __aenter__(self) -> Smp:
-        from bleak import BleakClient, BleakScanner
-        dev = await BleakScanner.find_device_by_filter(lambda d, a: (a.local_name or d.name) == self.name, 20)
-        if not dev:
-            raise SmpError(f"{self.name} not found")
-        self.client = BleakClient(dev)
-        await self.client.connect()
+        self._conn = lr_auth.open_board(self.name, exact=True, auth=self.auth, timeout=20.0)
         try:
-            c = self.client.services.get_characteristic(CHAR)
-            if not c:
+            self.client = await self._conn.__aenter__()
+        except TimeoutError as e:
+            raise SmpError(f"{self.name} not found") from e
+        try:
+            if not self.client.has_characteristic(CHAR):
                 raise SmpError("transportMismatch: no SMP service on this board (no MCUboot: lr_dfu.py is its tool)")
-            smp = Smp(lambda b: self.client.write_gatt_char(c, b, response=False), c.max_write_without_response_size)
-            await self.client.start_notify(c, lambda _, b: smp.feed(b))  # asks for an encrypted link: pairs
+            smp = Smp(
+                lambda b: self.client.write_gatt_char(CHAR, b, response=False),
+                self.client.max_write_without_response_size(CHAR),
+            )
+            await self.client.start_notify(CHAR, lambda _, b: smp.feed(b))  # encrypted link (already authed on v2)
         except BaseException:
-            await self.client.disconnect()
+            await self._conn.__aexit__(None, None, None)
             raise
         return smp
 
-    async def __aexit__(self, *_):
-        await self.client.disconnect()
+    async def __aexit__(self, *exc):
+        if self._conn is not None:
+            await self._conn.__aexit__(*exc)
 
 
 def show_state(images: list):
@@ -649,7 +656,7 @@ def selftest(real: Path | None):
 
 
 async def over_ble(a) -> int:
-    board = Board(a.name)
+    board = Board(a.name, auth=lr_auth.auth_options_from_args(a))
     if a.cmd in ("upload", "test", "ota"):
         b, info = load(a.file)  # before the board is touched
         if a.cmd == "ota":
@@ -687,6 +694,7 @@ def main() -> int:
             s.add_argument("-o", dest="out", type=Path, required=True)
         elif c != "info":
             s.add_argument("--name", required=True, help="the board's full Bluetooth name")
+            lr_auth.add_auth_args(s)
     a = p.parse_args()
     try:
         if a.cmd == "info":
@@ -695,7 +703,7 @@ def main() -> int:
             pack(a.file, a.config, a.out)
         else:
             return asyncio.run(over_ble(a))
-    except (SmpError, ValueError, KeyError, OSError) as e:
+    except (SmpError, lr_auth.AuthError, ValueError, KeyError, OSError) as e:
         print(f"{type(e).__name__}: {e}", file=sys.stderr)
         return 1
     return 0
