@@ -288,7 +288,9 @@ struct GlancePalette {
 @available(iOS 17.0, *)
 private func severity(_ s: RecordingAttributes.ContentState) -> GlanceSeverity {
   GlanceModel.severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
-                       behindDeferred: s.behindDeferred, dfuStage: s.dfuStage)
+                       behindDeferred: s.behindDeferred, dfuStage: s.dfuStage,
+                       lowBatteryPct: s.lowBatteryPct, backlogBehindS: s.backlogBehindS,
+                       behindWarn: s.behindWarn)
 }
 
 @available(iOS 17.0, *)
@@ -374,8 +376,15 @@ struct ActionButtons: View {
           }
           .buttonStyle(GlanceButtonStyle(fill: palette.buttonFill, stroke: palette.buttonStroke, foreground: palette.primary))
         } else {
-          Button(intent: PauseRecordingIntent(seconds: 300)) {
-            Label(Words.t("暂停 5 分钟", "Pause 5 min"), systemImage: "pause.fill")
+          let label: String = {
+            if s.pauseS % 60 == 0 {
+              let m = max(1, s.pauseS / 60)
+              return Words.t("暂停 \(m) 分钟", "Pause \(m) min")
+            }
+            return Words.t("暂停 \(s.pauseS) 秒", "Pause \(s.pauseS) s")
+          }()
+          Button(intent: PauseRecordingIntent(seconds: s.pauseS)) {
+            Label(label, systemImage: "pause.fill")
           }
           .buttonStyle(GlanceButtonStyle(fill: palette.buttonFill, stroke: palette.buttonStroke, foreground: palette.primary))
         }

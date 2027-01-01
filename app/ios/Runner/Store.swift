@@ -4,6 +4,9 @@
 // the frames since at the boot's rate (Store.bootRate, ~10 ms). Foundation only (UIKit for Awake, where there is one):
 // app/ios/StoreCheck runs it on a Mac and in CI (Linux).
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -631,12 +634,458 @@ enum UploadAnswer: Equatable {
     default: return .retry
     }
   }
+  /// Whether an HTTP status code counts toward `capture_upload` automatic fallback (PROTOCOLS.md §2.7):
+  /// only 408, 429, and 500...599. Other `.retry` statuses (e.g. 202, 204, 304) still keep pieces queued
+  /// and retry without reverting server-delivered `capture_upload` parameters.
+  static func countsForConfigFallback(_ code: Int) -> Bool {
+    code == 408 || code == 429 || (500...599).contains(code)
+  }
+
+  /// Explicit whitelist of `NSURLErrorDomain` transport/timeout error codes that count toward
+  /// `capture_upload` automatic fallback (excludes local errors such as `.badURL` (-1000),
+  /// `.unsupportedURL` (-1002), `.cancelled` (-999), and local file I/O errors).
+  private static let retryableTransportUrlErrorCodes: Set<Int> = [
+    -1001, // timedOut
+    -1003, // cannotFindHost
+    -1004, // cannotConnectToHost
+    -1005, // networkConnectionLost
+    -1006, // dnsLookupFailed
+    -1008, // resourceUnavailable
+    -1009, // notConnectedToInternet
+    -1011, // badServerResponse
+    -1014, // zeroByteResource
+    -1018, // internationalRoamingOff
+    -1019, // callIsActive
+    -1020, // dataNotAllowed
+    -1200, // secureConnectionFailed
+    -1201, // serverCertificateHasBadDate
+    -1202, // serverCertificateUntrusted
+    -1203, // serverCertificateHasUnknownRoot
+    -1204, // serverCertificateNotYetValid
+    -1205, // clientCertificateRejected
+    -1206, // clientCertificateRequired
+    -2000, // cannotLoadFromNetwork
+  ]
+
+  /// Whether a thrown upload error counts toward `capture_upload` automatic fallback:
+  /// only genuine network transport/timeout errors; local errors never revert server config.
+  static func countsForConfigFallback(_ error: Error) -> Bool {
+    let ns = error as NSError
+    guard ns.domain == NSURLErrorDomain else { return false }
+    return retryableTransportUrlErrorCodes.contains(ns.code)
+  }
   /// A refused queue (.auth, .refused) tries again on its own this long after (a proxy fixed meanwhile: a recorder as the
   /// source has no start to tap), as the Android Uploader.HALT_MS.
   static let haltMs: Int64 = 30 * 60_000
   /// Uploads wait: stopped at `haltedAt` (unix ms; 0: not stopped) and not yet haltMs on, or while a bean's Wi-Fi fast
   /// transfer is on (UploadPath.device): every device's, the hotspot has no internet (11-09: -1005 with a VPN on).
-  static func waits(haltedAt: Int64, now: Int64, beanWifi: Bool = false) -> Bool { beanWifi || haltedAt > 0 && now - haltedAt < haltMs }
+  static func waits(haltedAt: Int64, now: Int64, beanWifi: Bool = false, haltMs: Int64 = UploadAnswer.haltMs) -> Bool {
+    beanWifi || haltedAt > 0 && now - haltedAt < haltMs
+  }
+}
+
+/// Snapshot of D3200 bean Wi-Fi fast-transfer and sync parameters (PROTOCOLS.md §2.7).
+struct BeanHotspotConfig: Equatable {
+  var joinTimeoutS: Int = 120
+  var joinLateS: Int = 30
+  var joinReopens: Int = 3
+  var reopens: Int = 8
+  var fileRetries: Int = 3
+  var dayTries: Int = 10
+  var packetGapMs: Int = 0
+  var fileGapMs: Int = 200
+
+  var joinLateMs: Int64 { Int64(min(joinLateS, joinTimeoutS)) * 1000 }
+}
+
+/// Phone-microphone capture parameters snapshotted at recording start (never changed mid-recording).
+struct ActiveCaptureParams: Equatable {
+  var phoneGainDb: Int
+  var opusBitrateBps: Int
+}
+
+/// Normalized iOS recording, upload, bean fast-transfer, and reminder parameters (PROTOCOLS.md §2.7).
+/// Unsupported Android-only fields (`connect_timeout_s`, `android_audio_source`) are ignored and omitted from `effective`.
+struct CaptureUploadConfig: Equatable {
+  static let defaultConfig = CaptureUploadConfig()
+
+  var batchMax: Int = 30
+  var batchGapMs: Int = 1500
+  var readTimeoutS: Int = 60
+  var retryMinS: Int = 5
+  var retryMaxS: Int = 30
+  var refusedCooldownS: Int = 1800
+  var phoneGainDb: Int = 6
+  var opusBitrateBps: Int = 24000
+  var beanJoinTimeoutS: Int = 120
+  var beanJoinLateS: Int = 30
+  var beanJoinReopens: Int = 3
+  var beanReopens: Int = 8
+  var beanFileRetries: Int = 3
+  var beanDayTries: Int = 10
+  var beanPacketGapMs: Int = 0
+  var beanFileGapMs: Int = 200
+  var lowBatteryPct: Int = 20
+  var pendingAgeS: Int = 600
+  var recorderBacklogS: Int = 1800
+  var pauseS: Int = 300
+
+  var widgetPendingAgeS: Int { pendingAgeS }
+  var refusedCooldownMs: Int64 { Int64(refusedCooldownS) * 1000 }
+  var beanHotspot: BeanHotspotConfig {
+    BeanHotspotConfig(
+      joinTimeoutS: beanJoinTimeoutS,
+      joinLateS: beanJoinLateS,
+      joinReopens: beanJoinReopens,
+      reopens: beanReopens,
+      fileRetries: beanFileRetries,
+      dayTries: beanDayTries,
+      packetGapMs: beanPacketGapMs,
+      fileGapMs: beanFileGapMs
+    )
+  }
+
+  func retryDelayS(fails: Int) -> TimeInterval {
+    let step = max(1, fails)
+    let maxS = max(retryMaxS, retryMinS)
+    return TimeInterval(min(step * retryMinS, maxS))
+  }
+
+  var isDefault: Bool { self == Self.defaultConfig }
+
+  /// Effective values reported in `POST /api/device-status` under `hw.capture_upload.effective`.
+  /// Omits Android-only fields (`connect_timeout_s`, `android_audio_source`) and includes `widget_pending_age_s`.
+  func toEffectiveMap(activeCapture: ActiveCaptureParams? = nil) -> [String: Any] {
+    [
+      "batch_max": batchMax,
+      "batch_gap_ms": batchGapMs,
+      "read_timeout_s": readTimeoutS,
+      "retry_min_s": retryMinS,
+      "retry_max_s": retryMaxS,
+      "refused_cooldown_s": refusedCooldownS,
+      "phone_gain_db": activeCapture?.phoneGainDb ?? phoneGainDb,
+      "opus_bitrate_bps": activeCapture?.opusBitrateBps ?? opusBitrateBps,
+      "bean_join_timeout_s": beanJoinTimeoutS,
+      "bean_join_late_s": beanJoinLateS,
+      "bean_join_reopens": beanJoinReopens,
+      "bean_reopens": beanReopens,
+      "bean_file_retries": beanFileRetries,
+      "bean_day_tries": beanDayTries,
+      "bean_packet_gap_ms": beanPacketGapMs,
+      "bean_file_gap_ms": beanFileGapMs,
+      "low_battery_pct": lowBatteryPct,
+      "pending_age_s": pendingAgeS,
+      "widget_pending_age_s": widgetPendingAgeS,
+      "recorder_backlog_s": recorderBacklogS,
+      "pause_s": pauseS,
+    ]
+  }
+
+  /// Canonical signature for fallback deduplication and persistence across restarts.
+  func signature() -> String {
+    let m = toEffectiveMap(activeCapture: nil)
+    return m.keys.sorted().map { "\($0)=\(m[$0]!)" }.joined(separator: "|")
+  }
+
+  /// Strict JSON integer parser: rejects booleans, floats, strings, null, and clamps before Int conversion.
+  static func clampStrictInt(_ raw: Any?, min lo: Int, max hi: Int) -> Int? {
+    guard let raw else { return nil }
+    // Exact type check for native Swift Bool (avoid `is Bool`, which bridges NSNumber(0)/NSNumber(1) on Linux).
+    if type(of: raw) == Bool.self { return nil }
+    if let dec = raw as? NSDecimalNumber {
+      if dec == NSDecimalNumber.notANumber { return nil }
+      let d = dec.decimalValue
+      // Reject JSON floats like 1.00000000000000000000 (which Darwin decodes as NSDecimalNumber within 64-bit range).
+      // Pure JSON integers in [Int64.min, UInt64.max] decode as __NSCFNumber, never NSDecimalNumber.
+      guard d < Decimal(Int64.min) || d > Decimal(UInt64.max) else { return nil }
+      var copy = d
+      var rounded = Decimal()
+      NSDecimalRound(&rounded, &copy, 0, .plain)
+      guard rounded == d else { return nil }
+      return d < Decimal(lo) ? lo : hi
+    }
+    if let num = raw as? NSNumber {
+      #if canImport(Darwin)
+      if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+      #else
+      if num === NSNumber(value: true) || num === NSNumber(value: false) { return nil }
+      #endif
+      let t = String(cString: num.objCType)
+      if ["C", "S", "I", "L", "Q"].contains(t) {
+        let u = num.uint64Value
+        if u > UInt64(hi) { return hi }
+        return max(lo, Int(u))
+      }
+      if ["c", "s", "i", "l", "q"].contains(t) {
+        let v = num.int64Value
+        if v < Int64(lo) { return lo }
+        if v > Int64(hi) { return hi }
+        return Int(v)
+      }
+      return nil
+    }
+    if let v = raw as? Int { return max(lo, min(v, hi)) }
+    if let v = raw as? Int64 { return v < Int64(lo) ? lo : (v > Int64(hi) ? hi : Int(v)) }
+    if let v = raw as? UInt64 { return v > UInt64(hi) ? hi : max(lo, Int(v)) }
+    if let d = raw as? Decimal {
+      if d.isNaN { return nil }
+      guard d < Decimal(Int64.min) || d > Decimal(UInt64.max) else { return nil }
+      var copy = d
+      var rounded = Decimal()
+      NSDecimalRound(&rounded, &copy, 0, .plain)
+      guard rounded == d else { return nil }
+      return d < Decimal(lo) ? lo : hi
+    }
+    return nil
+  }
+
+  static func parse(_ raw: [String: Any]?) -> CaptureUploadConfig {
+    guard let raw else { return defaultConfig }
+    let d = defaultConfig
+    let retryMinS = clampStrictInt(raw["retry_min_s"], min: 1, max: 30) ?? d.retryMinS
+    let retryMaxRaw = clampStrictInt(raw["retry_max_s"], min: 5, max: 300) ?? d.retryMaxS
+    let beanJoinTimeoutS = clampStrictInt(raw["bean_join_timeout_s"], min: 15, max: 240) ?? d.beanJoinTimeoutS
+    let beanJoinLateRaw = clampStrictInt(raw["bean_join_late_s"], min: 5, max: 120) ?? d.beanJoinLateS
+    return CaptureUploadConfig(
+      batchMax: clampStrictInt(raw["batch_max"], min: 1, max: 60) ?? d.batchMax,
+      batchGapMs: clampStrictInt(raw["batch_gap_ms"], min: 1, max: 3000) ?? d.batchGapMs,
+      readTimeoutS: clampStrictInt(raw["read_timeout_s"], min: 5, max: 180) ?? d.readTimeoutS,
+      retryMinS: retryMinS,
+      retryMaxS: max(retryMaxRaw, retryMinS),
+      refusedCooldownS: clampStrictInt(raw["refused_cooldown_s"], min: 30, max: 86400) ?? d.refusedCooldownS,
+      phoneGainDb: clampStrictInt(raw["phone_gain_db"], min: -12, max: 12) ?? d.phoneGainDb,
+      opusBitrateBps: clampStrictInt(raw["opus_bitrate_bps"], min: 12000, max: 64000) ?? d.opusBitrateBps,
+      beanJoinTimeoutS: beanJoinTimeoutS,
+      beanJoinLateS: min(beanJoinLateRaw, beanJoinTimeoutS),
+      beanJoinReopens: clampStrictInt(raw["bean_join_reopens"], min: 0, max: 8) ?? d.beanJoinReopens,
+      beanReopens: clampStrictInt(raw["bean_reopens"], min: 0, max: 16) ?? d.beanReopens,
+      beanFileRetries: clampStrictInt(raw["bean_file_retries"], min: 0, max: 10) ?? d.beanFileRetries,
+      beanDayTries: clampStrictInt(raw["bean_day_tries"], min: 1, max: 30) ?? d.beanDayTries,
+      beanPacketGapMs: clampStrictInt(raw["bean_packet_gap_ms"], min: 0, max: 200) ?? d.beanPacketGapMs,
+      beanFileGapMs: clampStrictInt(raw["bean_file_gap_ms"], min: 0, max: 2000) ?? d.beanFileGapMs,
+      lowBatteryPct: clampStrictInt(raw["low_battery_pct"], min: 1, max: 100) ?? d.lowBatteryPct,
+      pendingAgeS: clampStrictInt(raw["pending_age_s"], min: 30, max: 86400) ?? d.pendingAgeS,
+      recorderBacklogS: clampStrictInt(raw["recorder_backlog_s"], min: 60, max: 86400) ?? d.recorderBacklogS,
+      pauseS: clampStrictInt(raw["pause_s"], min: 1, max: 86400) ?? d.pauseS
+    )
+  }
+}
+
+/// Per-account persistence, stale-response gating, and 3-failure auto-fallback state machine for `capture_upload`.
+enum CaptureUploadStore {
+  static let fallbackThreshold = 3
+  private static let keyServerJson = "cu_server_json"
+  private static let keyServerSig = "cu_server_sig"
+  private static let keyDisabledSig = "cu_disabled_sig"
+  private static let keyFallback = "cu_fallback"
+  private static let keyFails = "cu_consecutive_fails"
+
+  struct Snapshot: Equatable {
+    let config: CaptureUploadConfig
+    let signature: String
+    let sessionGen: Int64
+  }
+
+  struct RequestToken: Equatable {
+    let sessionGen: Int64
+    let startedAtMs: Int64
+    let seq: Int64
+  }
+
+  private static let lock = NSLock()
+  private static var sessionGen: Int64 = 0
+  private static var requestSeq: Int64 = 0
+  private static var lastAdoptedRequestMs: Int64 = 0
+  private static var lastAdoptedRequestSeq: Int64 = 0
+
+  static func resetSession() {
+    lock.lock()
+    defer { lock.unlock() }
+    sessionGen += 1
+    lastAdoptedRequestMs = 0
+    lastAdoptedRequestSeq = 0
+  }
+
+  static func clear(_ prefs: UserDefaults) {
+    lock.lock()
+    defer { lock.unlock() }
+    sessionGen += 1
+    lastAdoptedRequestMs = 0
+    lastAdoptedRequestSeq = 0
+    for k in [keyServerJson, keyServerSig, keyDisabledSig, keyFallback, keyFails] {
+      prefs.removeObject(forKey: k)
+    }
+  }
+
+  static func beginRequest(startedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> RequestToken {
+    lock.lock()
+    defer { lock.unlock() }
+    requestSeq += 1
+    return RequestToken(sessionGen: sessionGen, startedAtMs: startedAtMs, seq: requestSeq)
+  }
+
+  static func snapshot(_ prefs: UserDefaults) -> Snapshot {
+    lock.lock()
+    defer { lock.unlock() }
+    let cfg = effectiveLocked(prefs)
+    let sig = cfg.isDefault ? cfg.signature() : (prefs.string(forKey: keyServerSig) ?? cfg.signature())
+    return Snapshot(config: cfg, signature: sig, sessionGen: sessionGen)
+  }
+
+  static func effective(_ prefs: UserDefaults) -> CaptureUploadConfig {
+    lock.lock()
+    defer { lock.unlock() }
+    return effectiveLocked(prefs)
+  }
+
+  static func isFallback(_ prefs: UserDefaults) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return isFallbackLocked(prefs)
+  }
+
+  private static func isFallbackLocked(_ prefs: UserDefaults) -> Bool {
+    guard prefs.bool(forKey: keyFallback),
+          let disabled = prefs.string(forKey: keyDisabledSig), !disabled.isEmpty else { return false }
+    return true
+  }
+
+  private static func effectiveLocked(_ prefs: UserDefaults) -> CaptureUploadConfig {
+    if isFallbackLocked(prefs) { return .defaultConfig }
+    guard let sig = prefs.string(forKey: keyServerSig), !sig.isEmpty else { return .defaultConfig }
+    if let disabled = prefs.string(forKey: keyDisabledSig), disabled == sig { return .defaultConfig }
+    guard let raw = prefs.string(forKey: keyServerJson),
+          let data = raw.data(using: .utf8),
+          let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+      return .defaultConfig
+    }
+    return CaptureUploadConfig.parse(dict)
+  }
+
+  @discardableResult
+  static func applySnapshot(_ prefs: UserDefaults, raw: [String: Any]?, requestStartedAtMs: Int64 = 0,
+                            token: RequestToken? = nil) -> CaptureUploadConfig {
+    applySnapshotResult(prefs, raw: raw, requestStartedAtMs: requestStartedAtMs, token: token).0
+  }
+
+  @discardableResult
+  static func applySnapshotResult(_ prefs: UserDefaults, raw: [String: Any]?, requestStartedAtMs: Int64 = 0,
+                                  token: RequestToken? = nil) -> (CaptureUploadConfig, Bool) {
+    lock.lock()
+    defer { lock.unlock() }
+    if let token, token.sessionGen != sessionGen {
+      return (effectiveLocked(prefs), false)
+    }
+    let reqMs = token?.startedAtMs ?? requestStartedAtMs
+    if reqMs > 0 {
+      let staleSameMs = reqMs == lastAdoptedRequestMs && (
+        (token != nil && token!.seq < lastAdoptedRequestSeq) ||
+        (token == nil && lastAdoptedRequestSeq > 0)
+      )
+      if reqMs < lastAdoptedRequestMs || staleSameMs {
+        return (effectiveLocked(prefs), false)
+      }
+      if reqMs > lastAdoptedRequestMs {
+        lastAdoptedRequestMs = reqMs
+        lastAdoptedRequestSeq = token?.seq ?? 0
+      } else if let token, token.seq > lastAdoptedRequestSeq {
+        lastAdoptedRequestSeq = token.seq
+      }
+    }
+    let beforeEffective = effectiveLocked(prefs)
+    let beforeFallback = isFallbackLocked(prefs)
+    let candidate = CaptureUploadConfig.parse(raw)
+    let sig = candidate.signature()
+    let prevSig = prefs.string(forKey: keyServerSig)
+    let disabledSig = prefs.string(forKey: keyDisabledSig)
+
+    if candidate.isDefault {
+      let hadState = prevSig != nil || disabledSig != nil || beforeFallback || prefs.integer(forKey: keyFails) != 0
+      if hadState {
+        prefs.removeObject(forKey: keyServerJson)
+        prefs.removeObject(forKey: keyServerSig)
+        prefs.removeObject(forKey: keyDisabledSig)
+        prefs.removeObject(forKey: keyFallback)
+        prefs.removeObject(forKey: keyFails)
+      }
+      return (.defaultConfig, beforeEffective != .defaultConfig || beforeFallback)
+    }
+
+    if let disabledSig, sig == disabledSig {
+      if let data = try? JSONSerialization.data(withJSONObject: candidate.toEffectiveMap(activeCapture: nil)),
+         let json = String(data: data, encoding: .utf8) {
+        prefs.set(json, forKey: keyServerJson)
+      }
+      prefs.set(sig, forKey: keyServerSig)
+      prefs.set(true, forKey: keyFallback)
+      prefs.set(0, forKey: keyFails)
+      return (.defaultConfig, !beforeFallback || beforeEffective != .defaultConfig)
+    }
+
+    if sig == prevSig && !beforeFallback {
+      return (candidate, false)
+    }
+
+    if let data = try? JSONSerialization.data(withJSONObject: candidate.toEffectiveMap(activeCapture: nil)),
+       let json = String(data: data, encoding: .utf8) {
+      prefs.set(json, forKey: keyServerJson)
+    }
+    prefs.set(sig, forKey: keyServerSig)
+    prefs.removeObject(forKey: keyDisabledSig)
+    prefs.set(false, forKey: keyFallback)
+    prefs.set(0, forKey: keyFails)
+    return (candidate, beforeEffective != candidate || beforeFallback)
+  }
+
+  @discardableResult
+  static func onUploadRetryableFailure(_ prefs: UserDefaults, reason: String,
+                                       expectedSessionGen: Int64? = nil,
+                                       expectedSignature: String? = nil,
+                                       onFallback: ((Int, String) -> Void)? = nil) -> Bool {
+    var triggered = false
+    lock.lock()
+    if !isFallbackLocked(prefs), (expectedSessionGen == nil || expectedSessionGen == sessionGen) {
+      let active = effectiveLocked(prefs)
+      if !active.isDefault {
+        let activeSig = prefs.string(forKey: keyServerSig) ?? active.signature()
+        if expectedSignature == nil || activeSig == expectedSignature {
+          let nextFails = prefs.integer(forKey: keyFails) + 1
+          if nextFails >= fallbackThreshold {
+            prefs.set(activeSig, forKey: keyDisabledSig)
+            prefs.set(true, forKey: keyFallback)
+            prefs.set(0, forKey: keyFails)
+            triggered = true
+          } else {
+            prefs.set(nextFails, forKey: keyFails)
+          }
+        }
+      }
+    }
+    lock.unlock()
+    if triggered { onFallback?(fallbackThreshold, reason) }
+    return triggered
+  }
+
+  static func onUploadNonRetryableOutcome(_ prefs: UserDefaults,
+                                          expectedSessionGen: Int64? = nil,
+                                          expectedSignature: String? = nil) {
+    lock.lock()
+    defer { lock.unlock() }
+    if let expectedSessionGen, expectedSessionGen != sessionGen { return }
+    if let expectedSignature, prefs.string(forKey: keyServerSig) != expectedSignature { return }
+    if prefs.integer(forKey: keyFails) != 0 {
+      prefs.set(0, forKey: keyFails)
+    }
+  }
+
+  static func statusReport(_ prefs: UserDefaults, activeCapture: ActiveCaptureParams? = nil) -> [String: Any] {
+    lock.lock()
+    defer { lock.unlock() }
+    return [
+      "effective": effectiveLocked(prefs).toEffectiveMap(activeCapture: activeCapture),
+      "fallback": isFallbackLocked(prefs),
+    ]
+  }
 }
 
 /// The phone's own microphone gain, added before its encoder (Recorder.swift Slicer): with the server's calibration offset
@@ -798,11 +1247,11 @@ extension Store {
   /// other (a stop or a kill leaves a gap). Following means later: with what is said now first, the backlog after it is
   /// older and goes on its own. The microphone's also join sample to sample, all Ogg at one gain: their one start, n
   /// and gain then hold for every one of them (a piece a kill cut short has no n and goes alone, as do old .aac ones).
-  static func batch(_ q: [URL]) -> [URL] {
+  static func batch(_ q: [URL], maxBatch: Int = 30, batchGapMs: Int64 = 1500) -> [URL] {
     guard let f = q.first, var last = piece(f) else { return Array(q.prefix(1)) }
     var out = [f]
     for f in q.dropFirst() {
-      guard out.count < 30, let p = piece(f), p.device == last.device, (1...1500).contains(p.start - last.start) else { break }
+      guard out.count < maxBatch, let p = piece(f), p.device == last.device, (1...batchGapMs).contains(p.start - last.start) else { break }
       if p.device == nil {
         guard let n = last.n, p.n != nil, p.gainDb == last.gainDb, f.pathExtension == "ogg", out[0].pathExtension == "ogg",
               abs(last.start + n / 16 - p.start) <= 1 else { break }  // 16 samples a ms; starts are rounded down

@@ -18,6 +18,7 @@ final class BeanWifi {
   static let pin = "3f2667135cafff135614944392d6b3bc0e991b2ca55dbe9e469caca44d5a0125"
 
   private let device: String, ssid: String, password: String
+  private let hotspotConfig: BeanHotspotConfig
   private let q = DispatchQueue(label: "bean.wifi")
   @Shared private var ws: NWConnection?  // set once it is up: what goes after that ends receive()
   private let inbox = Inbox<[UInt8]?>()  // nil: the socket went
@@ -34,7 +35,9 @@ final class BeanWifi {
   /// The step open() is at, for the device page (BeanSync.wifiStep): join or socket, and its try
   var onStep: (String, Int) -> Void = { _, _ in }
 
-  init(device: String, ssid: String, password: String) { self.device = device; self.ssid = ssid; self.password = password }
+  init(device: String, ssid: String, password: String, hotspotConfig: BeanHotspotConfig = BeanHotspotConfig()) {
+    self.device = device; self.ssid = ssid; self.password = password; self.hotspotConfig = hotspotConfig
+  }
 
   private func log(_ kind: String, _ text: String, _ level: String? = nil, _ fields: [String: Any] = [:]) {
     Ble.log("bean \(kind): \(text)")
@@ -86,9 +89,13 @@ final class BeanWifi {
       let done = DispatchSemaphore(value: 0)
       var failure: NSError?
       NEHotspotConfigurationManager.shared.apply(c) { failure = $0 as NSError?; done.signal() }
-      guard done.wait(timeout: .now() + 120) == .success else {
-        log("bean_wifi_fail", "加入热点 120 s 没有结果", "warn", ["step": "join", "ms": BeanWifi.mono() - t1, "try": n + 1].merging(BeanWifi.context()) { $1 })
-        throw Bean.Fail("joining the hotspot: no answer in 120 s", note: "beanWifiJoinTimeout")
+      let timeoutS = hotspotConfig.joinTimeoutS
+      guard done.wait(timeout: .now() + .seconds(timeoutS)) == .success else {
+        let elapsed = BeanWifi.mono() - t0
+        let isLate = elapsed >= hotspotConfig.joinLateMs
+        log("bean_wifi_fail", "加入热点 \(timeoutS) s 没有结果", "warn",
+            ["step": "join", "ms": BeanWifi.mono() - t1, "elapsed_ms": elapsed, "try": n + 1, "late": isLate].merging(BeanWifi.context()) { $1 })
+        throw Bean.Fail("joining the hotspot: no answer in \(timeoutS) s", note: isLate ? "beanWifiJoinLate" : "beanWifiJoinTimeout")
       }
       let applied = BeanWifi.mono() - t1  // the person's answer and iOS's join: the address is waited for from here
       // alreadyAssociated (13): iOS on it already, as joined; onHotspot() below checks it is the bean's
@@ -119,7 +126,7 @@ final class BeanWifi {
             ["step": "join_unverified", "ms": BeanWifi.mono() - t1, "apply_ms": applied, "try": n + 1, "wifi": other].merging(BeanWifi.context()) { $1 })
         NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
         let answered = t1 + applied - t0
-        if let note = Bean.joinMissed(n, applied: applied, answered: answered) {  // iOS asked nothing, or 加入 tapped late
+        if let note = Bean.joinMissed(n, applied: applied, answered: answered, lateMs: hotspotConfig.joinLateMs) {  // iOS asked nothing, or 加入 tapped late
           let noAsk = note == "beanWifiNoAsk"
           log("bean_wifi_fail", noAsk ? "iOS \(applied) ms 就说加入了、什么也没问，手机没连上热点：再试也一样，不再试" :
               "热点开了 \(answered / 1000) s 才加入（点「加入」晚了），这个热点不再试", "warn",
@@ -539,7 +546,8 @@ final class BeanWifi {
   /// The next read after a message of `size` bytes, once max_kbps's pace allows it: a piece at a time, each asking
   /// BeanDebug.hold() anew (the knob changed or the interface closed: at once).
   private func paced(_ c: NWConnection, _ size: Int64, _ next: @escaping () -> Void) {
-    let hold = BeanDebug.hold(size, BeanWifi.mono() - readAt)
+    let elapsed = BeanWifi.mono() - readAt
+    let hold = max(BeanDebug.hold(size, elapsed), Int64(hotspotConfig.packetGapMs) - elapsed)
     guard hold > 0, ws === c else { readAt = BeanWifi.mono(); return next() }
     q.asyncAfter(deadline: .now() + .milliseconds(Int(min(hold, BeanDebug.holdPiece)))) { self.paced(c, size, next) }
   }

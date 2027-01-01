@@ -23,7 +23,7 @@ internal object RecordingCopies {
     const val TREE = "copyTree"
     private const val DAY = 86_400_000L
     private val date = Regex("""\d{4}-\d{2}-\d{2}""")
-    private val audio = Regex("""\d+(@[^/]+)?\.ogg""")
+    private val audio = Regex("""\d+(_g-?\d+)?(@[^/]+)?\.ogg""")
 
     fun initial(saved: Int?, old: Boolean?) = saved ?: when (old) {
         false -> 0

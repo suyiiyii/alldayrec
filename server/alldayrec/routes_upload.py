@@ -186,6 +186,8 @@ async def chunk(request: Request, device: str, start: int, n: int | None = None,
             if saved.get("late") else "")
     ws.note(f"收到 {device} 的块 {seconds:.1f} s，起于 {dt.datetime.fromtimestamp(start / 1000).strftime('%H:%M:%S')}{late}", "warn" if late else "info")
     out = {"seconds": round(seconds, 2), "slice": slices()}
+    if cu := client_extensions.capture_upload_config():
+        out["capture_upload"] = cu
     auth_res = (getattr(request, "scope", None) or {}).get("auth")
     if auth_res is not None and auth_res.scopes is not None and "*" not in auth_res.scopes:
         glance = False

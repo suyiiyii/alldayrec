@@ -715,6 +715,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     _fetchingConfig = generation;
     try {
       var offline = false;
+      (Map<String, dynamic>?, int)? pendingCaptureUpload;
       final got = await Slices.fetch(s, stillCurrent: current, onUnreachable: () => offline = true,
           onClientPerf: (on) => webPerf.setEnabled(on),
           onExtensions: (body) {
@@ -741,7 +742,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             _syncInterface();
             _loadActiveTab();
           },
+          onCaptureUpload: (raw, reqAt) => pendingCaptureUpload = (raw, reqAt),
           onWebViews: (views) => setState(() => _webViews = (generation, views)));
+      if (!current()) return;
+      if (pendingCaptureUpload != null) {
+        await Recorder.captureUpload(pendingCaptureUpload!.$1, requestedAtMs: pendingCaptureUpload!.$2);
+      }
       if (!current()) return;
       if (got != null && running) await Recorder.slices(got);
       if (!current()) return;
@@ -1939,7 +1945,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         if (err != null && mounted) unawaited(_syncWidgetStatus(actionFeedback: err, forcePush: true));
       case WidgetToggleKind.blePause:
         try {
-          await Recorder.pause(300);
+          final cu = status['captureUpload'] is Map ? status['captureUpload'] as Map : null;
+          final eff = cu?['effective'] is Map ? cu!['effective'] as Map : null;
+          final pauseS = (eff?['pause_s'] as num?)?.toInt() ?? 300;
+          await Recorder.pause(pauseS);
         } on PlatformException catch (e) {
           if (!mounted) return;
           final msg = platformText(context, e);
@@ -2155,8 +2164,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     note = '';
     try {
       final s = settings!;
-      final slices = shortcut ? await Slices.cached() : await Slices.fetch(s, stillCurrent: current) ?? await Slices.cached();
+      (Map<String, dynamic>?, int)? pendingCaptureUpload;
+      final slices = shortcut
+          ? await Slices.cached()
+          : await Slices.fetch(
+              s,
+              stillCurrent: current,
+              onCaptureUpload: (raw, reqAt) => pendingCaptureUpload = (raw, reqAt),
+            ) ?? await Slices.cached();
       if (blocked() case final String reason) return reason;
+      if (pendingCaptureUpload != null) {
+        await Recorder.captureUpload(pendingCaptureUpload!.$1, requestedAtMs: pendingCaptureUpload!.$2);
+        if (blocked() case final String reason) return reason;
+      }
       if (trusted != null && !await trusted()) return l.shortcutUnavailable;
       await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, accountId: _sessions.accountId,
           pollTalk: _activeMode == AuthMode.selfHosted && s.uploadToken.trim().isEmpty,

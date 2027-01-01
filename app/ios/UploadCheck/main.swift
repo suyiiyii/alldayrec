@@ -231,4 +231,80 @@ for days in [3, 30, -1, -2, 0] {
   }
 }
 precondition(fm.fileExists(atPath: pieceA.path) && fm.fileExists(atPath: pieceB.path))
+
+// P1-2: Uploader 400 bad-audio quarantine failure branch backs off, sets archiveFailed, keeps alone and piece intact, and never triggers fallback.
+do {
+  let qRoot = root.appendingPathComponent("quarantine-fail", isDirectory: true)
+  try fm.createDirectory(at: qRoot, withIntermediateDirectories: true)
+  let badPiece = qRoot.appendingPathComponent("1700000000000.ogg")
+  try Data([1, 2, 3]).write(to: badPiece)
+  // Regular file at "rejected" blocks directory creation and forces UploadQueue.isolate() to throw.
+  let blockedRejected = qRoot.appendingPathComponent("rejected")
+  try Data("blocker".utf8).write(to: blockedRejected)
+  let cuSuite = "su-uploadcheck-cu-\(UUID().uuidString)"
+  let cuPrefs = UserDefaults(suiteName: cuSuite)!
+  defer { cuPrefs.removePersistentDomain(forName: cuSuite) }
+  CaptureUploadStore.resetSession()
+  _ = CaptureUploadStore.applySnapshot(cuPrefs, raw: ["batch_max": 11, "retry_min_s": 2, "retry_max_s": 10], requestStartedAtMs: 1000)
+  let snap = CaptureUploadStore.snapshot(cuPrefs)
+
+  var fails = 0
+  var failedAt: Int64 = 0
+  var alone = 2
+  var note: [String: Any]? = nil
+  var backoffs: [TimeInterval] = []
+  var firstErrorFlags: [Bool] = []
+  for i in 0..<3 {
+    let ok = UploadQueue.handleBadAudioQuarantine(
+      batch: [badPiece],
+      device: nil,
+      queueDir: qRoot,
+      prefs: cuPrefs,
+      snapshot: snap,
+      nowMs: 1000 + Int64(i * 1000),
+      fails: &fails,
+      failedAt: &failedAt,
+      alone: &alone,
+      note: &note,
+      onQuarantineError: { _, first in firstErrorFlags.append(first) },
+      onBackoff: { backoffs.append($0) }
+    )
+    precondition(!ok, "quarantine failure must return false")
+  }
+  precondition(fails == 3, "fails must increment across quarantine retries")
+  precondition(failedAt == 1000, "failedAt must record first quarantine failure timestamp")
+  precondition(firstErrorFlags == [true, false, false], "error callback marks only first failure")
+  precondition(backoffs == [2, 4, 6], "backoff must run on quarantine failure, got \(backoffs)")
+  precondition(note?["code"] as? String == "archiveFailed", "note must report archiveFailed rather than rejected")
+  precondition(alone == 2, "alone count must remain unchanged when quarantine fails")
+  precondition(fm.fileExists(atPath: badPiece.path), "piece must remain in queue after quarantine failure")
+  precondition(!CaptureUploadStore.isFallback(cuPrefs), "3x quarantine I/O failures must not trigger capture_upload fallback")
+  precondition(CaptureUploadStore.effective(cuPrefs).batchMax == 11, "non-default capture_upload stays active")
+
+  // Once the blocker is gone, the exact same handler isolates the piece, sets rejected, decrements alone, and skips backoff.
+  try fm.removeItem(at: blockedRejected)
+  var quarantinedBytes: Int? = nil
+  let recovered = UploadQueue.handleBadAudioQuarantine(
+    batch: [badPiece],
+    device: nil,
+    queueDir: qRoot,
+    prefs: cuPrefs,
+    snapshot: snap,
+    nowMs: 5000,
+    fails: &fails,
+    failedAt: &failedAt,
+    alone: &alone,
+    note: &note,
+    onQuarantined: { quarantinedBytes = $0 },
+    onBackoff: { backoffs.append($0) }
+  )
+  precondition(recovered, "quarantine succeeds once rejected folder can be created")
+  precondition(quarantinedBytes == 3, "onQuarantined reports piece size")
+  precondition(note?["code"] as? String == "rejected", "note reports rejected after successful quarantine")
+  precondition(alone == 1, "alone decrements once piece is quarantined")
+  precondition(backoffs.count == 3, "no extra backoff on quarantine success")
+  precondition(!fm.fileExists(atPath: badPiece.path), "piece leaves queue after quarantine")
+  precondition(fm.fileExists(atPath: blockedRejected.appendingPathComponent("1700000000000.ogg").path), "piece moved into rejected/")
+}
+
 print("uploadcheck ok")

@@ -162,9 +162,9 @@ enum Bean {
   /// join begun by 27 s went, none of 13 begun after 40 s (the person's 加入 at 52-114 s: 11-19 23:50, 11-23 22:29,
   /// 22:33): the first answer 30 s on is beanWifiJoinLate, a new hotspot (BeanSync.wifi()). nil: the next try (11-11
   /// 14:10, 加入 at 6 s, tries 3-4 past 30 s only by the waits between: 4 tries, beanWifiNoJoin).
-  static func joinMissed(_ n: Int, applied: Int64, answered: Int64) -> String? {
+  static func joinMissed(_ n: Int, applied: Int64, answered: Int64, lateMs: Int64 = 30_000) -> String? {
     if applied < 1000 { return "beanWifiNoAsk" }
-    return n == 0 && answered >= 30_000 ? "beanWifiJoinLate" : nil
+    return n == 0 && answered >= lateMs ? "beanWifiJoinLate" : nil
   }
   /// The bean's BLE while a fast transfer is on (BeanLink: from the hotspot asked for to the transfer's end, `step`
   /// BeanSync.wifiStep's; nil: none on): a disconnect, an advertisement seen, a connect. What to log of it (bean_wifi_ble),

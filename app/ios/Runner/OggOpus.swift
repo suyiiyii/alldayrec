@@ -28,13 +28,13 @@ final class OpusPieces {
     var seq: UInt32 = 0, pending: [Data] = [], granule: Int64 = 0
   }
 
-  init(open: @escaping (Int64) throws -> URL, full: @escaping (Int64) -> Bool, closed: @escaping (URL, Int64, Int64) -> Void) throws {
+  init(bitRate: Int = 24000, open: @escaping (Int64) throws -> URL, full: @escaping (Int64) -> Bool, closed: @escaping (URL, Int64, Int64) -> Void) throws {
     var d = AudioStreamBasicDescription(mSampleRate: Self.rate, mFormatID: kAudioFormatOpus, mFormatFlags: 0, mBytesPerPacket: 0,
                                         mFramesPerPacket: UInt32(Self.frame), mBytesPerFrame: 0, mChannelsPerFrame: 1, mBitsPerChannel: 0, mReserved: 0)
     guard let opus = AVAudioFormat(streamDescription: &d), let encoder = AVAudioConverter(from: Self.pcm, to: opus) else {
       throw NSError(domain: "OpusPieces", code: 1, userInfo: [NSLocalizedDescriptionKey: "no Opus encoder"])
     }
-    encoder.bitRate = 24000
+    encoder.bitRate = bitRate
     self.opus = opus; self.encoder = encoder; delay = Int64(encoder.primeInfo.leadingFrames)
     self.open = open; self.full = full; self.closed = closed
   }

@@ -41,6 +41,7 @@ import kotlin.concurrent.thread
  * network. What it needs of Android is `Net` (AndroidNet below; a fake in the tests).
  */
 class BeanWifi(private val ssid: String, private val password: String, private val net: Net, private val readMs: Int = READ_MS,
+               private val packetGapMs: Int = 0,
                private val log: (kind: String, text: String, level: String?, fields: Map<String, Any?>) -> Unit) {
     interface Net {
         /** Asks to join the hotspot (the system asks the person): true once on it, false refused or not found (Android
@@ -233,11 +234,12 @@ class BeanWifi(private val ssid: String, private val password: String, private v
         if (accept != accept(key)) throw IOException("WebSocket handshake: accept $accept")
     }
 
-    /** After a message of `size` bytes, max_kbps's pace: HOLD_PIECE at a time, each asking BeanDebug.hold() anew (the
-     *  knob changed or the interface closed: at once). */
+    /** After a message of `size` bytes, max_kbps and bean_packet_gap_ms pace: HOLD_PIECE at a time, each asking
+     *  BeanDebug.hold() anew (the knob changed or the interface closed: at once). */
     private fun pace(size: Long) {
         while (true) {
-            val h = BeanDebug.hold(size, mono() - readAt)
+            val elapsed = mono() - readAt
+            val h = maxOf(BeanDebug.hold(size, elapsed), packetGapMs.toLong() - elapsed)
             if (h <= 0) break
             Thread.sleep(minOf(h, BeanDebug.HOLD_PIECE))
         }

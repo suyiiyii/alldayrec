@@ -117,14 +117,35 @@ class RecorderService : Service() {
         }
 
         /** What goes first, over the notice()'s title: a pause (已暂停录音 · 还剩 4 分钟) or the recorder's low battery. */
-        fun headline(s: Map<String, Any?>, now: Long, str: (Int, Array<out Any?>) -> String): String? {
+        fun headline(s: Map<String, Any?>, now: Long, str: (Int, Array<out Any?>) -> String, lowBatteryPct: Int = LOW_BATTERY): String? {
             val paused = (s["pausedUntil"] as Long? ?: 0L) - now
             if (s["running"] == true && paused > 0) return str(R.string.notice_paused_title, arrayOf((paused + 59_999) / 60_000))
             val battery = (s["hw"] as Map<*, *>?)?.get("battery") as Number?
-            if (s["running"] == true && s["connected"] == true && battery != null && battery.toInt() <= LOW_BATTERY)
+            if (s["running"] == true && s["connected"] == true && battery != null && battery.toInt() <= lowBatteryPct)
                 return str(R.string.notice_battery_low, arrayOf(battery))
             return null
         }
+        /** Active phone-microphone capture snapshot; null whenever BLE is active or not recording. */
+        fun activeMicCapture(): ActiveCaptureParams? =
+            if (slicer != null && link == null && bean == null) slicer?.activeCapture else null
+
+        /** Reports phone-mic `hw.capture_upload` status to `/api/device-status` when pure mic recording is active. */
+        fun reportPhoneStatus(prefs: SharedPreferences) {
+            if (activeMicCapture() == null) return
+            val deviceName = prefs.getString("device", "phone") ?: "phone"
+            uploader?.report(deviceName, emptyMap())
+        }
+
+        /** Dynamic pause button label aligned with `capture_upload.pause_s`. */
+        fun pauseActionLabel(pauseS: Int, defaultLabel: String, isZh: Boolean): String {
+            if (pauseS == 300) return defaultLabel
+            if (pauseS % 60 == 0) {
+                val mins = pauseS / 60
+                return if (isZh) "暂停 $mins 分钟" else "Pause $mins min"
+            }
+            return if (isZh) "暂停 $pauseS 秒" else "Pause $pauseS s"
+        }
+
         fun status(dir: File, prefs: SharedPreferences? = null): Map<String, Any?> {
             val q = Uploader.queue(dir)
             val l = link; val b = bean
@@ -138,7 +159,8 @@ class RecorderService : Service() {
                 "dfu" to Dfu.state, "dfuBusy" to Dfu.busy, "source" to (if (slicer == null) null else if (l != null || b != null) "ble" else "mic"), "wifiNote" to b?.wifiNote, "wifiStep" to b?.wifiStep, "lastSync" to l?.syncNote,
                 "syncDone" to (l?.syncDoneKb ?: b?.syncDoneKb), "syncTotal" to (l?.syncTotalKb ?: b?.syncTotalKb), "syncLive" to l?.syncLiveKb, "sync" to (l?.ledger ?: b?.ledger), "pausedUntil" to (l?.pausedUntil ?: b?.pausedUntil),
                 "listen" to link?.listening?.lines,
-                "todayS" to RecordingToday.seconds(dir, prefs = prefs, useTrackedActive = micActive))
+                "todayS" to RecordingToday.seconds(dir, prefs = prefs, useTrackedActive = micActive),
+                "captureUpload" to CaptureUploadStore.statusReport(prefs, activeMicCapture()))
         }
 
         /** A firmware update ended (Dfu.kt): the BLE link back at once, set up as the last start left it, as the home
@@ -240,11 +262,14 @@ class RecorderService : Service() {
             s: Map<String, Any?>,
             now: Long = System.currentTimeMillis(),
             str: (Int, Array<out Any?>) -> String,
+            pendingAgeS: Int = 120,
+            pendingAgeExplicit: Boolean = false,
+            lowBatteryPct: Int = LOW_BATTERY,
         ): StatusDisplay {
             fun t(id: Int, vararg a: Any?) = str(id, a)
             val running = s["running"] == true
-            val (noticeTitle, noticeBody) = notice(s, now, str)
-            val head = headline(s, now, str)
+            val (noticeTitle, noticeBody) = notice(s, now, str, pendingAgeS = pendingAgeS, pendingAgeExplicit = pendingAgeExplicit)
+            val head = headline(s, now, str, lowBatteryPct = lowBatteryPct)
             val noteMap = s["note"] as Map<*, *>?
             val noteCode = noteMap?.get("code") as String?
             val noteText = said(noteMap, str)
@@ -252,7 +277,7 @@ class RecorderService : Service() {
                 t(R.string.notice_recording_error, if (it == "storageFull") t(R.string.storage_full) else it)
             }
             val oldest = s["oldest"] as Long?
-            val phoneBacklog = oldest != null && now - oldest > BACKLOG_MS
+            val phoneBacklog = oldest != null && (if (pendingAgeExplicit) now - oldest >= pendingAgeS * 1000L else now - oldest > BACKLOG_MS)
             val backlogText = if (phoneBacklog) t(R.string.notice_pending, s["pending"]) else null
 
             val ble = s["source"] == "ble"
@@ -316,7 +341,8 @@ class RecorderService : Service() {
 
         /** The notification for a status(): title and text, as the app's status sheet puts it (home.dart _bleBody). The BLE
          *  recorder's battery only while connected: the last read stays in hw after the link is gone. [str]: getString. */
-        fun notice(s: Map<String, Any?>, now: Long = System.currentTimeMillis(), str: (Int, Array<out Any?>) -> String): Pair<String, String> {
+        fun notice(s: Map<String, Any?>, now: Long = System.currentTimeMillis(), str: (Int, Array<out Any?>) -> String,
+                   pendingAgeS: Int = 120, pendingAgeExplicit: Boolean = false): Pair<String, String> {
             fun t(id: Int, vararg a: Any?) = str(id, a)
             val note = said(s["note"] as Map<*, *>?, str)
             if (s["running"] != true) return t(R.string.notice_uploading, s["pending"]) to (note ?: "")
@@ -362,7 +388,7 @@ class RecorderService : Service() {
                     "usb_idle" to R.string.charge_anomaly,
                 )[charge]?.let { t(it) },
                 cardLine((hw?.get("store") as Number?)?.toInt(), (hw?.get("total_kb") as Number?)?.toLong(), hw?.get("card") as String?)?.let { t(it) },
-                if (oldest != null && now - oldest > BACKLOG_MS) t(R.string.notice_pending, s["pending"]) else null,
+                if (oldest != null && (if (pendingAgeExplicit) now - oldest >= pendingAgeS * 1000L else now - oldest > BACKLOG_MS)) t(R.string.notice_pending, s["pending"]) else null,
                 (s["interruptedAt"] as Long?)?.let { t(R.string.notice_interrupted, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(it))) },
             ).joinToString(" · ")
         }
@@ -420,7 +446,8 @@ class RecorderService : Service() {
             return START_STICKY
         }
         if (intent?.action == "pause" || intent?.action == "mark") {  // the notification's buttons (SU-776)
-            if (intent.action == "mark") mark() else pause(intent.getIntExtra("s", PAUSE_S))
+            val defaultPause = CaptureUploadStore.effective(prefs).pauseS
+            if (intent.action == "mark") mark() else pause(intent.getIntExtra("s", defaultPause))
             refresh()
             return START_STICKY
         }
@@ -496,10 +523,17 @@ class RecorderService : Service() {
         if (slicer == null) {
             Log.i("live-record", "starting slicer")
             startedAt = System.currentTimeMillis()
+            val cu = CaptureUploadStore.effective(prefs)
+            val deviceName = prefs.getString("device", "phone")!!
+            val uploads = ensureUploader(prefs, dir)
             slicer = Slicer(dir, prefs.getInt("foreground", 5), prefs.getInt("background", 20), prefs.getInt("screenOff", 60), ble,
-                getSystemService(AudioManager::class.java), prefs.getString("device", "phone")!!,
+                getSystemService(AudioManager::class.java), deviceName,
                 onPieceStart = { startMs -> RecordingToday.onActivePieceStart(startMs) },
-                onPieceHandoff = { publish -> RecordingToday.handoffPublishedPiece(dir, prefs, publish) }).also {
+                onPieceHandoff = { publish -> RecordingToday.handoffPublishedPiece(dir, prefs, publish) },
+                captureGainDb = cu.phoneGainDb,
+                requestedAudioSource = cu.androidAudioSource,
+                opusBitrateBps = cu.opusBitrateBps,
+                onCaptureReady = if (!ble) { { uploads.report(deviceName, emptyMap()) } } else null).also {
                 it.foreground = foregroundApp
                 it.screenOff = !(getSystemService(POWER_SERVICE) as PowerManager).isInteractive
                 it.start()
@@ -507,7 +541,6 @@ class RecorderService : Service() {
             prefs.edit().remove("end:${prefs.getString("endDevice", "")}").remove("endDevice").apply()
             // Capture the actual owners. A late BLE callback cannot update another recorder or its transport.
             val recording = checkNotNull(slicer)
-            val uploads = ensureUploader(prefs, dir)
             val piece = { n: Int -> recording.files += n }
             val tag = { name: String -> recording.tag = name }
             val report = { name: String, hw: Map<String, Any?> -> uploads.report(name, hw) }
@@ -606,6 +639,7 @@ class RecorderService : Service() {
         val spec: LiveSummaryNotificationSpec,
         val paused: Boolean,
         val pausable: Boolean,
+        val pauseS: Int,
         val marked: String?,
         val uploadingOnly: Boolean,
     )
@@ -617,11 +651,19 @@ class RecorderService : Service() {
 
     private fun shownNow(): Shown {
         val prefs = RecordingAccount.prefs(this)
+        val cu = CaptureUploadStore.effective(prefs)
         val s = status(RecordingAccount.chunks(this), prefs)
         val now = System.currentTimeMillis()
         val nowSec = now / 1000L
         val str = { id: Int, a: Array<out Any?> -> getString(id, *a) }
-        val display = buildStatusDisplay(s, now, str)
+        val display = buildStatusDisplay(
+            s,
+            now,
+            str,
+            pendingAgeS = cu.pendingAgeS,
+            pendingAgeExplicit = cu.pendingAgeExplicit,
+            lowBatteryPct = cu.lowBatteryPct,
+        )
         val spec = LiveSummaryNotificationPlanner.build(
             payload = activeLiveSummary(nowSec),
             glanceEnabled = glance,
@@ -659,6 +701,7 @@ class RecorderService : Service() {
             paused = (s["pausedUntil"] as Long? ?: 0L) > now,
             pausable = slicer != null && s["connected"] == true &&
                 (bean == null || bean?.hw?.get("recording") == true || (s["pausedUntil"] as Long? ?: 0L) > now),
+            pauseS = cu.pauseS,
             marked = marked,
             uploadingOnly = slicer == null,
         )
@@ -735,15 +778,18 @@ class RecorderService : Service() {
                     shortCriticalText = n.spec.shortCriticalText,
                 )
                 if (n.pausable) {
-                    addAction(action(if (n.paused) R.string.action_resume else R.string.action_pause, "pause", if (n.paused) 0 else PAUSE_S))
+                    val isZh = Locale.getDefault().language.startsWith("zh")
+                    val pauseLabel = if (n.paused) getString(R.string.action_resume)
+                        else pauseActionLabel(n.pauseS, getString(R.string.action_pause), isZh)
+                    addAction(actionText(pauseLabel, "pause", if (n.paused) 0 else n.pauseS))
                 }
                 if (!n.uploadingOnly) {
-                    addAction(action(R.string.action_mark, "mark", 0))
+                    addAction(actionText(getString(R.string.action_mark), "mark", 0))
                 }
             }.build()
     }
 
-    private fun action(label: Int, what: String, s: Int) = Notification.Action.Builder(null, getString(label),
+    private fun actionText(label: String, what: String, s: Int) = Notification.Action.Builder(null, label,
         PendingIntent.getService(this, what.hashCode() + s + RecordingAccount.epoch(this).hashCode(), RecordingAccount.intent(this).setAction(what).putExtra("s", s),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)).build()
 

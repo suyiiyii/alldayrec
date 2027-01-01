@@ -57,6 +57,7 @@ protocol BeanIo: AnyObject {
   /// Joins the bean's hotspot and opens its WebSocket (`endpoint`: the 1A/05 answer); send and receive go over it then,
   /// until wifiLeave() (FINISH, the hotspot forgotten).
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws
+  func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8], config: BeanHotspotConfig) throws
   func wifiLeave()
   /// reconnect_s (SU-722): the WebSocket closed and a new one on the same hotspot, within about 5 s, or it throws
   func wifiReconnect() throws
@@ -71,6 +72,8 @@ protocol BeanIo: AnyObject {
   func dfuBusy() -> Bool
   /// Manual slow-BLE teardown reconnect requested from the UI (once: reading it clears it).
   func slowReconnectAsked() -> Bool
+  /// Server-configured D3200 fast-transfer and sync parameters (PROTOCOLS.md §2.7).
+  func hotspotConfig() -> BeanHotspotConfig
 }
 
 extension BeanIo {  // a link without Wi-Fi (the checks' fakes unless they say otherwise)
@@ -81,6 +84,9 @@ extension BeanIo {  // a link without Wi-Fi (the checks' fakes unless they say o
   func fastKept() -> BeanSync.Kept { .none }
   func fastProgress(_ doneKb: Int64, _ totalKb: Int64) {}
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws { throw Bean.Fail("no Wi-Fi") }
+  func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8], config: BeanHotspotConfig) throws {
+    try wifiJoin(ssid, password, endpoint)
+  }
   func wifiLeave() {}
   func wifiReconnect() throws { throw Bean.Fail("no Wi-Fi") }
   func wifiState() -> [String: Any] { [:] }
@@ -89,7 +95,7 @@ extension BeanIo { func phoneState() -> [String: Any] { [:] }; func notification
 extension BeanIo { func heat() -> [String: Any] { [:] }; func bootNow() -> Int64 { monotonicNow() } }
 extension BeanIo { func coverage(_ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? { nil } }
 extension BeanIo { func detach(_ work: @escaping () -> Void) { Thread.detachNewThread(work) } }
-extension BeanIo { func dfuBusy() -> Bool { false }; func slowReconnectAsked() -> Bool { false } }
+extension BeanIo { func dfuBusy() -> Bool { false }; func slowReconnectAsked() -> Bool { false }; func hotspotConfig() -> BeanHotspotConfig { BeanHotspotConfig() } }
 
 /// FastTask's bookkeeping (BeanWifi.swift; here for BeanCheck, BackgroundTasks being iOS only), `T` its task. A task
 /// a tap (SU-859): 12-15 a tap 16 s after a skip went on with the skip's task, which had said 100% and 「快传结束」,
@@ -615,6 +621,8 @@ final class BeanSync {
   /// units sent again too (they are had by then); it stays as it is, for reopen and tries.
   private var wifiAgain = 0, wifiNew = 0, wifiLost: Int64 = 0, wifiShort: Int64 = 0
   private var wifiReopens = 0  // hotspots opened anew after a read stopped mid-file or a late join, since the last tap
+  private var wifiLateReopens = 0  // late-join reopens since the last tap (bounded by both joinReopens and reopens)
+  private var wifiCfg = BeanHotspotConfig()  // snapshotted at user tap so a fast transfer uses one consistent config
   private var wifiGot = 0, wifiTook: Int64 = 0  // since the last tap, all its hotspots: units over Wi-Fi, ms they took (wifiEnd())
   private var wifiEnded: Int64 = 0, wifiBattery: Any = NSNull()  // for the log of the way back (wifiOff())
   private(set) var timeline = Bean.Timeline()  // since recording (the bean link) started (SU-722): /state, bean_wifi_socket
@@ -753,7 +761,7 @@ final class BeanSync {
           _ = try control(.resume)
         }
         if io.wifiAsked() {  // a transfer cannot be stopped but by the link going: Wi-Fi first in the next session
-          wifiReopens = 0; wifiGot = 0; wifiTook = 0
+          wifiReopens = 0; wifiLateReopens = 0; wifiGot = 0; wifiTook = 0; wifiCfg = io.hotspotConfig()
           if recording { wifiRecording() } else {
             wifiNext = true
             if xfer != nil { flush(); xfer = nil; throw Again(description: "Wi-Fi asked for: the transfer stops") }
@@ -1121,16 +1129,18 @@ final class BeanSync {
     var t1 = io.monotonicNow(), why = "", rollover = false, note: String?
     Bean.Timeline.atJoin = tl
     do {
-      try io.wifiJoin(ssid, password, a.payload)
+      try io.wifiJoin(ssid, password, a.payload, config: wifiCfg)
       t1 = io.monotonicNow()
       wifiAt(["step": "transfer"])
       reader = Bean.Reader(); inbox = []
       why = try wifiLoop()
     } catch let e as Again { why = "豆子换了文件"; rollover = e.naturalRollover } catch { why = "\(error)"; note = (error as? Bean.Fail)?.note ?? "beanWifiFailed" }
     // joined late (BeanWifi.open()): a new hotspot, the page told nothing till they are all done. It counts in
-    // wifiReopens with the reopens after a stop: one late past `tries` hotspots ends the transfer, BLE reads the rest
-    if note == "beanWifiJoinLate" && wifiReopens < BeanSync.tries && debugRead == nil { wifiReopens += 1; wifiNext = true }
-    else if wifiUnits == 0, let code = note ?? Bean.wifiEnds[why] { wifiNote = ["code": code, "detail": why] }
+    // wifiReopens with the reopens after a stop and is also capped by joinReopens.
+    let maxReopens = BeanDebug.on ? BeanDebug.reopens : wifiCfg.reopens
+    if note == "beanWifiJoinLate" && wifiLateReopens < wifiCfg.joinReopens && wifiReopens < maxReopens && debugRead == nil {
+      wifiLateReopens += 1; wifiReopens += 1; wifiNext = true
+    } else if wifiUnits == 0, let code = note ?? Bean.wifiEnds[why] { wifiNote = ["code": code, "detail": why] }
     // ended for the app in the background: the page says so even with units
     if why == "App 进了后台" || ["beanWifiLeft", "beanWifiBackground"].contains(note ?? "") {
       if wifiNote == nil { wifiNote = ["code": "beanWifiLeft"] }
@@ -1203,7 +1213,7 @@ final class BeanSync {
             return nil
           }
           // a file Wi-Fi gave up on (tried()) is not had: BLE reads it after
-          guard let x = backlog() else { return files.values.contains { $0.wifiTries > BeanSync.tries && gap($0) != nil } ? "Wi-Fi 上有文件取不全，留给蓝牙" : "都取到了" }
+          guard let x = backlog() else { return files.values.contains { $0.wifiTries > wifiCfg.fileRetries && gap($0) != nil } ? "Wi-Fi 上有文件取不全，留给蓝牙" : "都取到了" }
           try begin(x)
         }
         if let f = try next(1000) { try take(f) }
@@ -1271,7 +1281,8 @@ final class BeanSync {
         // hotspot right after a stop sent each time (6 of 6, by hand). So the hotspot off and a new one (the next session:
         // 1A/02, then wifi(); iOS asks the person again, the name being new), while each hotspot brings units new to
         // the phone (none: it ends), up to `reopens` since the last tap
-        let reopen = debugRead == nil && wifiUnits > wifiDupes && wifiReopens < BeanDebug.reopens
+        let maxReopens = BeanDebug.on ? BeanDebug.reopens : wifiCfg.reopens
+        let reopen = debugRead == nil && wifiUnits > wifiDupes && wifiReopens < maxReopens
         if reopen { wifiReopens += 1; wifiNext = true }
         log("bean_wifi_stall", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(waited) s 没收到单元（同热点重连已用 \(wifiReconnected) 次），" +
             (reopen ? "关掉热点，新开一个再要（第 \(wifiReopens) 次）" : "结束快传"), "warn",
@@ -1999,11 +2010,12 @@ final class BeanSync {
     case 2 where !x.live && x.from > 0 && file(x.file, x.file * 1000).total < 0:
       log("bean_xfer", "补传文件 \(x.file) 从单元 \(x.from) 要被拒（code 2），长度不明：从单元 0 再要一次取长度", fields: ["file": x.file, "from": x.from])
       files[x.file]!.fromStart = true; xfer = nil
-    case 1: file(x.file, x.file * 1000).tries = BeanSync.dayTries - 1; failed(x, "no such file")  // its last try today
+    case 1: file(x.file, x.file * 1000).tries = io.hotspotConfig().dayTries - 1; failed(x, "no such file")  // its last try today
     case 4:  // still at the transfer before (10-25: asked 2 ms after its end): again in a moment, not a try
       if busy == 0 { log("bean_xfer", "\(x.live ? "实时" : "补传")文件 \(x.file) 豆子还忙（code 4），稍后再要", fields: ["file": x.file]) }
       busy += 1
-      quietUntil = io.now() + min(5000, BeanSync.paceMs * busy)
+      let pace = Int64(overWifi ? wifiCfg.fileGapMs : io.hotspotConfig().fileGapMs)
+      quietUntil = io.now() + min(5000, pace * busy)
       xfer = nil
       // its own 20 in a row over BLE (about a minute and more; Wi-Fi's and live reads' not counted): a read that brought
       // nothing, and a new connection, the bean perhaps stuck in a transfer before
@@ -2055,10 +2067,12 @@ final class BeanSync {
     if overWifi { f.wifiTries += 1 } else {
       f.tries += 1
       // 11-19: refused four times in 0.27 s, then never asked again: each ask waits longer, up to 5 s, as for code 4
-      quietUntil = max(quietUntil, io.now() + min(5000, BeanSync.paceMs * Int64(f.tries)))
+      let pace = Int64(io.hotspotConfig().fileGapMs)
+      quietUntil = max(quietUntil, io.now() + min(5000, pace * Int64(f.tries)))
     }
     let n = overWifi ? f.wifiTries : f.tries
-    guard n == (overWifi ? BeanSync.tries + 1 : BeanSync.dayTries) else { return }
+    let limit = overWifi ? wifiCfg.fileRetries + 1 : io.hotspotConfig().dayTries
+    guard n >= limit else { return }
     if !overWifi { f.tries = 0; f.wait = io.now() + 86_400_000 }  // the next day, its tries anew
     log("bean_xfer", "文件 \(id) 从单元 \(gap(f) ?? -1) 起\(overWifi ? "在 Wi-Fi 上" : "")取了 \(n) 次仍不全，" +
         (overWifi ? "这次快传不再取它，留给蓝牙" : "取不到，明天再试"), overWifi ? "warn" : "error", ["file": id, "gap": gap(f) ?? -1, "wifi": overWifi])
@@ -2222,7 +2236,7 @@ final class BeanSync {
   private func complete(_ x: Xfer, _ result: Int, _ why: String = "") {
     flush()
     xfer = nil
-    quietUntil = io.now() + BeanSync.paceMs
+    quietUntil = io.now() + Int64(overWifi ? wifiCfg.fileGapMs : io.hotspotConfig().fileGapMs)
     let f = files[x.file]
     // what of it never came, to where it was to end (the debug read's `to`, rest()'s cut, else the file's end): nil unknown
     let end = x.until >= 1 ? x.until : f?.total ?? -1
@@ -2328,7 +2342,7 @@ final class BeanSync {
     return f.total >= 0 && f.total <= at ? nil : f.have.last { $0.1 <= at }?.1 ?? 0
   }
 
-  private func done(_ f: F) -> Bool { gap(f) == nil || io.now() < f.wait || overWifi && f.wifiTries > BeanSync.tries }
+  private func done(_ f: F) -> Bool { gap(f) == nil || io.now() < f.wait || overWifi && f.wifiTries > wifiCfg.fileRetries }
 
   /// Where the first range the phone has after `from` that is long enough to skip begins: a new connection costs less
   /// than taking it again (the bean sends from the offset to the end and cannot be stopped mid-file). -1: take it all.
