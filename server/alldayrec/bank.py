@@ -55,8 +55,7 @@ def owner_bank(decision=None) -> dict[str, np.ndarray]:
     if not allowed:
         return {}
     if db.kv("voiceprints_owner_rebuild") or voiceprints.expired_sources("owner"):
-        return {f"vault-{v['id']}": v["embedding"] for v in voiceprints.list_vault("owner")
-                if v["embedding"] is not None}
+        return voiceprints.owner_centroids(voiceprints.list_vault("owner"))[0]
     with T().owner_lock:
         if owner_npz().is_symlink() or not owner_npz().exists():
             return {}
@@ -158,6 +157,8 @@ def learn(t, name: str, conv: str | None, sentences: list[tuple[dict, np.ndarray
     pending = []
     kept_embs: list[np.ndarray] = []
     for r, e in sentences:
+        if voiceprints.is_ignored_voice(conv, name, e):
+            continue
         candidates = t.execute(
             "SELECT rowid FROM sentences WHERE start = ? AND source IS ? AND speaker = ? AND (? IS NULL OR id = ?) LIMIT 2",
             (r["start"], r.get("source"), name, r.get("id"), r.get("id")),
@@ -202,18 +203,23 @@ def _sync_vault_for_convs(t, name: str, convs: set[str]) -> None:
                 embedding=mean_v,
                 source_conv_id=conv,
                 quality_score=min(1.0, total / 5.0),
+                replace=True,
             )
 
 
-def forget(t, name: str, rows: list[int]) -> list[tuple]:
+def forget(t, name: str, rows: list[int], *, conv: str | None = None) -> list[tuple]:
     """The ledger rows of these sentences (rowids) taken out of the name's; what they were, for an undo (restore)."""
     from alldayrec import voiceprints
     if not voiceprints.policy_allows_others():
         return []
     q = f"FROM enrolled WHERE name = ? AND row IN ({','.join('?' * len(rows))})"
-    gone = [tuple(r) for r in t.execute("SELECT * " + q, (name, *rows))]
+    args = (name, *rows)
+    if conv is not None:
+        q += " AND conv = ?"
+        args += (conv,)
+    gone = [tuple(r) for r in t.execute("SELECT * " + q, args)]
     if gone:
-        t.execute("DELETE " + q, (name, *rows))
+        t.execute("DELETE " + q, args)
         recompute(t, name)
         _sync_vault_for_convs(t, name, {g[1] for g in gone if g[1]})
     return gone

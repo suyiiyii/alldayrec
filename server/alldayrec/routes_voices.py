@@ -3,6 +3,7 @@ round of them may pop (selfvoice.py)."""
 import datetime as dt
 import json
 import logging
+import secrets
 
 import anyio.to_thread
 import numpy as np
@@ -10,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from alldayrec import compute
 from alldayrec import db
-from alldayrec import audio_window, people
+from alldayrec import account_time, audio_window, bank, people, summary
 from alldayrec import selfvoice
 from alldayrec import sounds
 from alldayrec import threads
@@ -20,7 +21,7 @@ from alldayrec import ws
 from alldayrec.core import all_conversations, conversation_rows, find_conversation, owner_npz, state
 from alldayrec.bank import current_owner, save_owner
 from alldayrec.people import self_voices, speaker_groups
-from alldayrec.voice_learning import enroll_soon, label_voice, learnable, voice_of
+from alldayrec.voice_learning import label_voice, learn_me, voice_of
 from alldayrec.tenant import T
 
 log = logging.getLogger("live")
@@ -92,16 +93,16 @@ CLIP_CONVS = 6  # a candidate's clips come from its biggest conversations: a sen
 def self_cands() -> list[dict]:
     """self_voices, those the card's candidates are made of: BG_GATE in effect, only those shown free of music under
     them (voice_of; a voice made before the gate is not one), so that the bank picked is one self_answer can learn."""
-    vs = self_voices()
+    ignored = voiceprints.list_vault("ignored")
+    vs = [v for v in self_voices() if not voiceprints.matches_ignored(ignored, v["conv"], v["label"], v["e"])]
     return [v for v in vs if voice_of(v["conv"], v["label"])] if sounds.gating() else vs
 
 
-def self_bank(members: list | None) -> np.ndarray | None:
-    """BG_GATE: a candidate's bank again from its voices (members, conv and label) still shown free of music under
-    them now (voice_of: scores may have come in since the card), the unit mean selfvoice.wearer makes; None: none
-    left, or a card made before the gate (no members), nothing to learn."""
-    es = [selfvoice.unit(v[0]) for c, label in members or [] if (v := voice_of(c, label))]
-    return selfvoice.unit(np.mean(es, 0)) if es else None
+def self_bank(members: list | None) -> dict:
+    """Re-read each source after the pick. Old cards without provenance cannot teach."""
+    ignored = voiceprints.list_vault("ignored")
+    return {c: selfvoice.unit(v[0]) for c, label in members or []
+            if (v := voice_of(c, label)) and not voiceprints.matches_ignored(ignored, c, label, v[0])}
 
 
 async def self_round():
@@ -159,7 +160,7 @@ async def self_card(cands: list[dict], vs: list[dict], why: str, n: int) -> dict
         out.append({"tier": selfvoice.tier(c["p"]), "p": round(c["p"], 3), "convs": c["convs"], "speech_s": round(c["speech_s"]),
                     "bank": [float(x) for x in c["bank"]],
                     "clips": [{"start": r["start"], "end": r["end"], "device": r.get("source"), "text": r.get("text")} for r in clips],
-                    **({"members": [[m["conv"], m["label"]] for m in c["members"]]} if sounds.gating() else {})})  # self_bank
+                    "members": [[m["conv"], m["label"]] for m in c["members"]]})  # self_bank
     return {"at": dt.datetime.now().isoformat(timespec="seconds"), "why": why, "convs": n, "candidates": out}
 
 
@@ -198,13 +199,13 @@ async def self_answer(body: dict, request: Request = None):
     elif a == "later":
         st["wait"] = {"until": (now + dt.timedelta(seconds=selfvoice.LATER_S)).isoformat(timespec="seconds")}
     elif isinstance(a, int) and not isinstance(a, bool) and 0 <= a < len(card["candidates"]):
-        bank = card["candidates"][a]["bank"]
-        if sounds.gating():
-            bank = await anyio.to_thread.run_sync(self_bank, card["candidates"][a].get("members"), limiter=threads.DB)
-        if bank is None:
+        sources = await anyio.to_thread.run_sync(self_bank, card["candidates"][a].get("members"), limiter=threads.DB)
+        if generation != voiceprints.clear_generation():
+            raise HTTPException(409, "[no_pending_voice] 声音已更改")
+        if not sources:
             learned = {"learned": 0, "reason": "background_music"}
         else:
-            unit_bank = selfvoice.unit(bank).astype(np.float32)
+            unit_bank = selfvoice.unit(np.mean(list(sources.values()), 0)).astype(np.float32)
             st["confirmed"] = {"at": now.isoformat(timespec="seconds"), "pick": a}
     else:
         raise HTTPException(400, "bad answer")
@@ -219,8 +220,13 @@ async def self_answer(body: dict, request: Request = None):
             raise HTTPException(409, "[no_pending_voice] 没有待确认的声音，刷新页面再试")
         db.put_kv("selfvoice", st, t)
         if unit_bank is not None:
-            if voiceprints.upsert_vote(t, name="我", role="owner", embedding=unit_bank) is None:
-                raise HTTPException(403, "[voiceprints_blocked] voiceprint learning disabled")
+            ignored = voiceprints.list_vault("ignored")
+            if any(voiceprints.matches_ignored(ignored, cid, None, e) for cid, e in sources.items()):
+                raise HTTPException(409, "[no_pending_voice] 声音已更改")
+            for cid, e in sources.items():
+                if voiceprints.upsert_vote(t, name="我", role="owner", embedding=e, source_conv_id=cid) is None:
+                    raise HTTPException(403, "[voiceprints_blocked] voiceprint learning disabled")
+            db.put_kv("me_centroids", {"self": [f"{cid}|我" for cid in sources]}, t)
             save_owner({"self": unit_bank})
     if "confirmed" in st:
         ws.note(f"「我」的声音已确认（第 {a + 1} 个）：从下一段对话起认出「我」，已有的对话不变", "state")
@@ -228,150 +234,267 @@ async def self_answer(body: dict, request: Request = None):
     return {"ok": True, **learned}
 
 
-# 「这是你吗？」/「这是 P 吗？」(selfvoice.unsure): one voice at a time, CHECK_DAY a day, each conversation asked once; kv
-# voicecheck: card (the one up), asked {conv: when}, day [date, cards, kind a cards], log (every answer, what NEAR and
-# NEAR_ME are to be checked by)
+# One batch per local date. Only the current question leaves the server.
+def log_check(st, c, answer):
+    st["log"] = (st.get("log") or [])[-199:] + [{
+        "at": dt.datetime.now().isoformat(timespec="seconds"), "kind": c["kind"],
+        "score": c["score"], "shown_at": c.get("shown_at"), "answer": answer}]
+
+
+def expire_check(st, today):
+    c = st.get("card")
+    if c and c.get("at", "")[:10] != today:
+        if c.get("shown_at") and not st.get("answered"):
+            st["skips"] = st.get("skips", 0) + 1
+        log_check(st, c, "expired")
+        st["card"] = None
+    if (st.get("undo") or {}).get("question", {}).get("at", "")[:10] != today:
+        st.pop("undo", None)
 
 
 async def check_round():
-    """Pop the next card when none is up (one unanswered CHECK_H is taken down, logged expired) and the day has cards
-    left: the first voice of selfvoice.unsure of a conversation not asked yet that has a clip to hear (a conversation
-    without one is passed over for good), and of kind c, sentences a yes would teach; of kind a, CHECK_ME_DAY a day."""
+    """Expire yesterday's card even when no new question is due or available."""
     if not voiceprints.policy_allows_others():
         return
-    generation = voiceprints.clear_generation()
-    st = await anyio.to_thread.run_sync(db.kv, "voicecheck", limiter=threads.DB) or {}
-    today = dt.date.today().isoformat()
-    day = (st.get("day") if (st.get("day") or [None])[0] == today else [today, 0]) + [0]
-    since = (dt.datetime.now() - dt.timedelta(hours=selfvoice.CHECK_H)).isoformat()
-    if gone := (c := st.get("card")) and c["at"] < since:  # unanswered that long: it went away, or no card ever came after it
-        st["card"] = None
-        st["log"] = (st.get("log") or [])[-199:] + [{"at": dt.datetime.now().isoformat(timespec="seconds"), "kind": c["kind"], "score": c["score"], "answer": "expired"}]
-    if st.get("card") or day[1] >= selfvoice.CHECK_DAY:
+    now = dt.datetime.now()
+    with db.tx() as t:
+        local_now = account_time.clock(t).now(now)
+        today = local_now.date().isoformat()
+        generation = voiceprints.clear_generation(t)
+        st = db.kv("voicecheck", t) or {}
+        previous, undo = st.get("card"), st.get("undo")
+        expire_check(st, today)
+        if previous != st.get("card") or undo != st.get("undo"):
+            db.put_kv("voicecheck", st, t)
+    if previous and not st.get("card"):
+        await ws.broadcast({"type": "voicecheck"})
+    if st.get("card") or not selfvoice.check_due(st, local_now.date()):
         return
-    st["asked"] = {k: v for k, v in (st.get("asked") or {}).items() if v >= since}
+    since = (now - dt.timedelta(hours=selfvoice.CHECK_H)).isoformat()
+    asked = {k: v for k, v in st.get("asked", {}).items() if v >= since}
 
     def voices():
-        end = {c["id"]: c["end"] for c in all_conversations() if c["end"] >= since and c["id"] not in st["asked"]}
-        vs = [{**v, "end": end[v["conv"]]} for v in self_voices() if v["conv"] in end and not voiceprints.is_ignored_voice(v["conv"], v["label"], v.get("e"))]
-        people = {k: e for k, (_, e) in db.people().items()}
-        return selfvoice.unsure(vs, list(current_owner().values()), people, named(), db.apart())
+        end = {c["id"]: c["end"] for c in all_conversations() if c["end"] >= since and c["id"] not in asked}
+        ignored = voiceprints.list_vault("ignored")
+        vs = [{**v, "end": end[v["conv"]]} for v in self_voices() if v["conv"] in end
+              and not voiceprints.matches_ignored(ignored, v["conv"], v["label"], v["e"])]
+        people_bank = {k: e for k, (_, e) in db.people().items()}
+        return selfvoice.unsure(vs, list(current_owner().values()), people_bank, named(), db.apart())
+
+    questions = []
     for c in await anyio.to_thread.run_sync(voices, limiter=threads.DB):
-        if c["conv"] in st["asked"] or (c["kind"] == "a" and day[2] >= selfvoice.CHECK_ME_DAY):
+        if c["conv"] in asked or (c["kind"] == "a" and any(q["kind"] == "a" for q in questions)):
             continue
-        st["asked"][c["conv"]] = dt.datetime.now().isoformat(timespec="seconds")
-        if c["kind"] == "c" and not taught_by(c):
-            continue
-        if clip := await check_clip(c):
-            st["card"] = {**c, "clip": clip, "at": st["asked"][c["conv"]]}
-            st["day"] = [today, day[1] + 1, day[2] + (c["kind"] == "a")]
-            log.info("voice check card %s %.3f", c["kind"], c["score"])
-            break
+        if sample := await check_clip(c):
+            asked[c["conv"]] = now.isoformat()
+            questions.append({**c, **sample, "id": secrets.token_hex(8), "at": local_now.isoformat()})
+            if len(questions) == selfvoice.CHECK_LIMIT:
+                break
+    if not questions:
+        return
     with db.tx() as t:
-        if generation != voiceprints.clear_generation(t) or not voiceprints.policy_allows_others():
+        if (generation != voiceprints.clear_generation(t) or not voiceprints.policy_allows_others()
+                or (db.kv("voicecheck", t) or {}) != st or account_time.clock(t).now().date() != local_now.date()):
             return
+        st.update(card={**questions[0], "rest": questions[1:]}, asked=asked, day=today, answered=False)
         db.put_kv("voicecheck", st, t)
-    if st.get("card") or gone:
-        await ws.broadcast({"type": "voicecheck"})
+    await ws.broadcast({"type": "voicecheck"})
 
 
 def named() -> set[tuple[str, str]]:
-    """(conv, name) the user gave (kv named, apply_rename) or taught the bank from: never asked about as the diarist's."""
+    """Names the user gave or taught, never to be overwritten by a pending check."""
     return ({tuple(r) for r in db.conn().execute("SELECT DISTINCT conv, name FROM enrolled WHERE conv IS NOT NULL")}
             | {tuple(k.split("|", 1)) for k in db.kv("named") or []})
 
 
-def taught_by(c: dict) -> list[dict]:
-    """The sentences of the card's label a yes teaches its name (as a rename would)."""
-    conv = find_conversation(c["conv"])
-    return learnable(c["conv"], c["name"], [r for r in conversation_rows(conv) if r.get("speaker") == c["label"]]) if conv else []
+def clean_rows(c):
+    conv = db.conversation(c["conv"])
+    if not conv or conv["id"] != c["conv"]:
+        return []
+    return selfvoice.check_rows(conversation_rows(conv), c["label"], summary.not_live(db.summary(c["conv"])))
 
 
 async def check_clip(c: dict) -> dict | None:
-    """The card's clip: of the label's sentences, the one sounding most like its voice and least like the name asked
-    about (selfvoice.shortlist, pick); none when the recording is not here."""
-    conv = db.conversation(c["conv"])
-    v = conv and db.conn().execute("SELECT e,coalesce(first_sample_ms,clip_start) AS sample_at,used FROM voices WHERE conv = ? AND label = ?", (c["conv"], c["label"])).fetchone()
-    if not v or not voiceprints.may_extract_at(v["sample_at"], v["used"]):
+    v = voice_of(c["conv"], c["label"])
+    if not v:
         return None
-    pool = []
-    for r in await anyio.to_thread.run_sync(selfvoice.shortlist, conversation_rows(conv), c["label"], limiter=threads.DB):
+    for r in (await anyio.to_thread.run_sync(clean_rows, c, limiter=threads.DB))[:3]:
+        placed = {}
         try:
-            x = await audio_window.cut(r["start"], r["end"], "pcm", r.get("source"))
+            x = await audio_window.cut(r["start"], r["end"], "pcm", r["source"], placed)
         except audio_window.Unavailable:
             continue
-        if not voiceprints.policy_allows_others() or not voiceprints.may_extract_at(r["start"]):
+        if not placed.get("complete") or not voiceprints.policy_allows_others() or not voiceprints.may_extract_at(r["start"]):
             continue
         try:
-            emb = await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER)
+            e = selfvoice.unit(await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER))
         except compute.InferDegraded:
-            break
-        pool.append({**r, "conv": c["conv"], "lvl": selfvoice.level(x), "e": emb})
-    got = selfvoice.pick(pool, selfvoice.unit(db.vec(v[0])), [], 1)
-    return got and {"start": got[0]["start"], "end": got[0]["end"], "device": got[0].get("source"), "text": got[0].get("text")}
+            return None
+        if (float(e @ selfvoice.unit(v[0])) >= bank.OWN_MIN
+                and not voiceprints.is_ignored_voice(c["conv"], c["label"], e)):
+            return {"speech_s": v[1], "clip": {"start": r["start"], "end": r["end"], "device": r["source"], "text": r.get("text")},
+                    "sentence": r["id"], "sample": e.tolist()}
+    return None
+
+
+def next_question(rest):
+    return {**rest[0], "rest": rest[1:]} if rest else None
+
+
+def current_row(c):
+    """Reject a changed label, a late media annotation or a newly ignored voice."""
+    cid, label = c["conv"], c["label"]
+    v = voice_of(cid, label)
+    if (not v or (cid, label) in named() or (f"{cid}|{label}", c["name"]) in db.apart()
+            or not voiceprints.may_extract_at(c["clip"]["start"])
+            or voiceprints.is_ignored_voice(cid, label, v[0]) or voiceprints.is_ignored_voice(cid, label, c["sample"])
+            or float(selfvoice.unit(v[0]) @ c["sample"]) < bank.OWN_MIN):
+        return None
+    return next((r for r in clean_rows(c) if r["id"] == c["sentence"] and r["start"] == c["clip"]["start"]
+                 and r["end"] == c["clip"]["end"] and r["source"] == c["clip"]["device"]), None)
 
 
 @router.get("/api/voice-check")
 async def check_get(request: Request = None):
-    """The card while it is up: the voice (conversation, label, when), the name it is asked about, the clip to hear."""
+    """Fetch the current question. Only an on-screen acknowledgment counts as exposure."""
     hdrs = request.headers if request is not None else None
     if not voiceprints.policy_allows_others(hdrs):
         return {"card": None}
-    c = (db.kv("voicecheck") or {}).get("card")
-    conv = c and find_conversation(c["conv"])
-    return {"card": c and conv and {k: c[k] for k in ("kind", "conv", "label", "name", "clip")} | {"start": conv["start"]}}
+    with db.tx() as t:
+        st = db.kv("voicecheck", t) or {}
+        today = account_time.clock(t).now().date().isoformat()
+        expire_check(st, today)
+        while c := st.get("card"):
+            if c.get("id") and current_row(c):
+                break
+            log_check(st, c, "stale")
+            st["card"] = next_question(c.get("rest", []))
+        if st and st != db.kv("voicecheck", t):
+            db.put_kv("voicecheck", st, t)
+        card = c and {k: c[k] for k in ("id", "kind", "conv", "label", "name", "clip")}
+        if card:
+            card.update(start=db.conversation(c["conv"])["start"], remaining=len(c["rest"]))
+        return {"card": card}
+
+
+def undo_check(t, st, key):
+    undo = st.get("undo")
+    if not undo or undo["id"] != key or undo["generation"] != voiceprints.clear_generation(t):
+        raise HTTPException(409, "undo unavailable")
+    c = undo["question"]
+    if not db.conversation(c["conv"]) or db.resolve_conversation(c["conv"]) != c["conv"]:
+        raise HTTPException(409, "conversation changed")
+    if "rename" in undo:
+        try:
+            people.undo_changes(undo["rename"])
+        except people.UndoUnavailable as exc:
+            raise HTTPException(409, "conversation changed") from exc
+    if "pin" in undo:
+        t.execute("DELETE FROM apart WHERE voice=? AND grp=?", undo["pin"])
+    if "learned" in undo:
+        row = t.execute("SELECT e FROM enrolled WHERE rowid=? AND name=? AND conv=? AND row=?",
+                        (undo["learned"], c["name"], c["conv"], undo["row"])).fetchone()
+        if not row or not np.allclose(db.vec(row[0]), c["sample"], atol=1e-6):
+            raise HTTPException(409, "sample changed")
+        t.execute("DELETE FROM enrolled WHERE rowid=?", (undo["learned"],))
+        bank.recompute(t, c["name"])
+        bank._sync_vault_for_convs(t, c["name"], {c["conv"]})
+        bank.sync(c["name"])
+    if "ignored" in undo:
+        if not t.execute("DELETE FROM voiceprint_vault WHERE role='ignored' AND id=? AND source_conv_id=?",
+                         (undo["ignored"], c["conv"])).rowcount:
+            raise HTTPException(409, "ignore entry changed")
+    pending = st.get("card")
+    rest = [{k: v for k, v in pending.items() if k != "rest"}, *pending["rest"]] if pending else []
+    st.update(card={**c, "id": secrets.token_hex(8), "rest": rest}, skips=undo["skips"], answered=undo["answered"])
+    st.pop("undo")
+    log_check(st, c, "undo")
+
+
+def apply_check(t, st, c, answer, row):
+    """Use only the heard sample. No delayed enrollment can race a correction."""
+    cid, label, name = c["conv"], c["label"], c["name"]
+    generation = voiceprints.clear_generation(t)
+    undo = {"id": secrets.token_hex(8), "generation": generation,
+            "question": {k: v for k, v in c.items() if k != "rest"},
+            "skips": st.get("skips", 0), "answered": st.get("answered", False)}
+    e = np.asarray(c["sample"], dtype=np.float32)
+    if answer == "not_a_person":
+        undo["ignored"] = voiceprints.record_ignored(t, embedding=e, source_conv_id=cid, label=label)
+        if undo["ignored"] is None:
+            raise HTTPException(403, "voiceprints blocked")
+    elif answer == "no":
+        if c["kind"] == "c":
+            label, before = people.unnamed(cid, label)
+            undo["rename"] = people.keep_undo([before])
+        pin = (f"{cid}|{label}", name)
+        if t.execute("INSERT OR IGNORE INTO apart VALUES (?, ?)", pin).rowcount:
+            undo["pin"] = pin
+    else:
+        if c["kind"] != "c":
+            _, _, before = people.apply_rename(cid, label, name)
+            if name == "我":
+                learn_me(name, [(e, c["speech_s"])], [before], generation)
+            undo["rename"] = people.keep_undo([before])
+        if name != "我":
+            had = db.people().get(name)
+            if (bank.pick([[e]], had and had[1], current_owner().values())
+                    and bank.learn(t, name, cid, [(row, e)])):
+                if c["kind"] == "c":
+                    undo["learned"], undo["row"] = t.execute(
+                        "SELECT rowid,row FROM enrolled WHERE name=? AND conv=? ORDER BY rowid DESC LIMIT 1",
+                        (name, cid)).fetchone()
+                bank.sync(name)
+    st.update(undo=undo, answered=True, skips=0)
+    return undo["id"]
 
 
 @router.post("/api/voice-check")
 async def check_answer(body: dict, request: Request = None):
-    """yes: as a rename by hand (a, b: the label becomes 我 or the name; c: the name's sentences teach its samples);
-    no: the voice kept apart from the name (c: back to a fresh S<n> first), nothing learnt; later: the card away. The
-    conversation is not asked about again either way; every answer is logged with the card's kind and score. A voice
-    renamed since the card popped (a: named by the user; c: its label gone): nothing done, ok false, logged stale. A
-    c's yes whose sentences all have music under them (sounds.under_music): ok, but learned 0 and reason
-    background_music, nothing taught."""
+    """Send a question id with shown, yes, no, not_a_person or later, the returned undo id with undo, or an ignored id with restore. Resume daily checks with resume."""
     hdrs = request.headers if request is not None else None
-    decision = voiceprints.evaluate_policy(hdrs)
-    if not (decision.allowed and decision.enabled and not decision.geo_blocked and decision.allow_other):
-        raise HTTPException(403, f"[voiceprints_blocked] {decision.reason}")
-    if body.get("answer") not in ("yes", "no", "later"):
-        raise HTTPException(400, "bad answer")
+    if not voiceprints.policy_allows_others(hdrs):
+        raise HTTPException(403, "[voiceprints_blocked] voiceprint learning disabled")
+    a, key = body.get("answer"), body.get("id")
+    result = {"ok": True}
     with db.tx() as t:
-        generation = voiceprints.clear_generation(t)
-        st, a, learned = db.kv("voicecheck") or {}, body["answer"], {}
-        if not (c := st.get("card")):
-            raise HTTPException(409, "[no_pending_voice] 没有待确认的声音，刷新页面再试")
-        st["card"] = None
-        db.put_kv("voicecheck", st)  # taken before any await: a second answer (another page) finds no card, learns nothing twice
-    try:
-        if a == "yes" and c["kind"] == "a" and (c["conv"], c["label"]) in named():
-            raise HTTPException(409, "named by the user since")  # their name is not overwritten with 我
-        if a == "yes" and c["kind"] != "c":
-            await people.rename_label(c["conv"], c["label"], (c["name"] or "").strip(), generation=generation)
-        elif a == "yes":
-            if not (rows := taught_by(c)):
-                raise HTTPException(409, "renamed since")  # the label's sentences gone: nothing to teach, not an empty ok
-            if rows := [r for r in rows if not sounds.under_music(r, "check")]:
-                await enroll_soon(c["name"], rows, generation)
-            else:  # every one with music under it (BG_GATE): a yes that taught nothing, said so
-                learned = {"learned": 0, "reason": "background_music"}
-        elif a == "no" and c["kind"] == "c":
-            people.detach_voice(c["conv"], c["label"], c["name"])
-        elif a == "no":
-            conv, label = db.resolve_voice(c["conv"], c["label"])
-            db.conn().execute("INSERT OR IGNORE INTO apart VALUES (?, ?)", (f"{conv}|{label}", c["name"]))
-            T().speakers["at"] = 0.0
-    except (HTTPException, people.InvalidRename, people.UnknownConversation) as e:  # stale card
-        log.warning("voice check %s %s: %s", c["conv"], c["label"], e.detail if isinstance(e, HTTPException) else str(e))
-        a = "stale"
-    with db.tx() as t:
-        if generation != voiceprints.clear_generation(t) or not voiceprints.policy_allows_others():
-            return {"ok": False}
-        st = db.kv("voicecheck") or {}  # a round may have popped the next card meanwhile
-        st["log"] = (st.get("log") or [])[-199:] + [{"at": dt.datetime.now().isoformat(timespec="seconds"), "kind": c["kind"], "score": c["score"], "answer": a}]
-        db.put_kv("voicecheck", st)
+        st = db.kv("voicecheck", t) or {}
+        expire_check(st, account_time.clock(t).now().date().isoformat())
+        if a == "resume":
+            st["skips"] = 0
+        elif a == "restore":
+            if type(key) is not int or not t.execute("DELETE FROM voiceprint_vault WHERE id=? AND role='ignored'", (key,)).rowcount:
+                raise HTTPException(409, "unknown ignored voice")
+            if (st.get("undo") or {}).get("ignored") == key:
+                st.pop("undo")
+        elif a == "undo":
+            undo_check(t, st, key)
+        elif a in ("yes", "no", "later", "shown", "not_a_person"):
+            c = st.get("card")
+            if not c or not key or c.get("id") != key:
+                raise HTTPException(409, "[no_pending_voice] 没有待确认的声音，刷新页面再试")
+            c.setdefault("shown_at", dt.datetime.now().isoformat())
+            if a == "shown":
+                db.put_kv("voicecheck", st, t)
+                return result
+            st["card"] = next_question(c["rest"])
+            if a == "later":
+                st.pop("undo", None)
+                if not st.get("answered"):
+                    st["skips"] = st.get("skips", 0) + 1
+                st["card"] = None
+            elif row := current_row(c):
+                result["undo"] = apply_check(t, st, c, a, row)
+            else:
+                a = "stale"
+                result["ok"] = False
+            log_check(st, c, a)
+        else:
+            raise HTTPException(400, "bad answer")
+        db.put_kv("voicecheck", st, t)
+    T().speakers["at"] = 0.0
     await ws.broadcast({"type": "voicecheck"})
-    return {"ok": a != "stale", **learned}
+    return result
 
 
 # voice tools (tenant "voice_tools", voice_tools.py): an agent's reads over HTTP, as MCP's voiceprint, voice_compare
@@ -430,30 +553,9 @@ async def voiceprints_clear():
 
 @router.get("/api/voiceprints/state")
 async def voiceprints_state(request: Request):
-    """Current voiceprint learning state (`disabled | geo_blocked | collecting | ready_to_confirm | active`) and
-    clip selector rate-limit metadata."""
+    """Current voiceprint learning state (`disabled | geo_blocked | collecting | ready_to_confirm | active`) and daily check preferences."""
     hdrs = request.headers
     return await anyio.to_thread.run_sync(lambda: voiceprints.voice_learning_state(hdrs), limiter=threads.DB)
-
-
-@router.get("/api/voiceprints/clips")
-async def voiceprints_clips(request: Request, limit: int | None = None):
-    """Clean single-speaker clips from closed conversations within the last 48 hours for confirmation cards."""
-    hdrs = request.headers
-    def _load():
-        decision = voiceprints.evaluate_policy(hdrs)
-        sel = voiceprints.VoiceprintClipSelector()
-        clips = sel.select(limit=limit, allow_other=decision.allow_other, headers=hdrs)
-        return {"clips": clips, "selector": sel.status(), "allowed": bool(decision.allowed and decision.enabled and not decision.geo_blocked)}
-    return await anyio.to_thread.run_sync(_load, limiter=threads.DB)
-
-
-@router.post("/api/voiceprints/clips/skip")
-async def voiceprints_clips_skip(request: Request):
-    """Record a voiceprint card skip so cooldown and daily cap automatically back off."""
-    def _skip():
-        return {"ok": True, "selector": voiceprints.VoiceprintClipSelector().record_skip()}
-    return await anyio.to_thread.run_sync(_skip, limiter=threads.DB)
 
 
 @router.post("/api/voiceprints/ignore")
@@ -495,12 +597,11 @@ async def voiceprints_ignore(body: dict, request: Request):
                     label=label,
                     reason=reason,
                 )
-            # Clear pending voicecheck card if it matches the ignored voice
-            st = db.kv("voicecheck") or {}
-            card = st.get("card")
-            if card and conv_id and label and card.get("conv") == db.resolve_conversation(conv_id) and card.get("label") == label:
-                st["card"] = None
-                db.put_kv("voicecheck", st)
+                st = db.kv("voicecheck", t) or {}
+                card = st.get("card")
+                if card and voiceprints.is_ignored_voice(card.get("conv"), card.get("label"), card.get("sample")):
+                    st["card"] = next_question(card.get("rest", []))
+                    db.put_kv("voicecheck", st, t)
             T().speakers["at"] = 0.0
             return {"ok": True, "id": vid, "role": "ignored", "conv_id": conv_id, "label": label}
         finally:

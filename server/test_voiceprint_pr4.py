@@ -377,107 +377,6 @@ def test_transcript_degrades_gracefully_preserving_single_session_diarization(tm
 
 
 # ---------------------------------------------------------------------------
-# 4. Omi Slot 1: VoiceprintClipSelector (48h, >=2s, no crosstalk, not music/media, cap <=4, 20h cooldown, backoff)
-# ---------------------------------------------------------------------------
-
-def test_clip_selector_filtering_rate_limit_cooldown_and_skip_backoff(tmp_path):
-    _make_tenant(tmp_path, "omi1", "tok-omi1")
-    now = dt.datetime(2026, 12, 28, 12, 0, 0, tzinfo=dt.timezone.utc)
-
-    # Conv 1: >48h old -> excluded
-    old_t = now - dt.timedelta(hours=50)
-    _seed_conv(
-        "c_old",
-        old_t,
-        [{"id": "o1", "start": old_t.isoformat(), "end": (old_t + dt.timedelta(seconds=5)).isoformat(), "speaker": "S1", "text": "Too old"}],
-    )
-
-    # Conv 2: within 48h, mixes short (<2s), music, media_span, crosstalk overlap, and clean >=2s clips
-    t2 = now - dt.timedelta(hours=5)
-    _seed_conv(
-        "c_mix",
-        t2,
-        [
-            {"id": "m_short", "start": (t2 + dt.timedelta(seconds=0)).isoformat(), "end": (t2 + dt.timedelta(seconds=1.5)).isoformat(), "speaker": "S1", "text": "short"},
-            {"id": "m_music", "start": (t2 + dt.timedelta(seconds=2)).isoformat(), "end": (t2 + dt.timedelta(seconds=6)).isoformat(), "speaker": "S2", "text": "singing", "music": 1},
-            # Cross-talk overlap between S3 and S4 at [10s..14s] and [12s..16s]
-            {"id": "m_xt1", "start": (t2 + dt.timedelta(seconds=10)).isoformat(), "end": (t2 + dt.timedelta(seconds=14)).isoformat(), "speaker": "S3", "text": "overlap a"},
-            {"id": "m_xt2", "start": (t2 + dt.timedelta(seconds=12)).isoformat(), "end": (t2 + dt.timedelta(seconds=16)).isoformat(), "speaker": "S4", "text": "overlap b"},
-            # Media span at [20s..25s]
-            {"id": "m_media", "start": (t2 + dt.timedelta(seconds=20)).isoformat(), "end": (t2 + dt.timedelta(seconds=25)).isoformat(), "speaker": "S5", "text": "podcast host"},
-            # Clean segment >=2s
-            {"id": "m_clean", "start": (t2 + dt.timedelta(seconds=30)).isoformat(), "end": (t2 + dt.timedelta(seconds=34)).isoformat(), "speaker": "S6", "text": "Clean single speaker"},
-        ],
-        summary_body={
-            "status": "done",
-            "title": "Mixed",
-            "media_spans": [{"from": (t2 + dt.timedelta(seconds=19)).isoformat(), "to": (t2 + dt.timedelta(seconds=26)).isoformat(), "kind": "播客"}],
-        },
-    )
-
-    # Add 5 more recent clean conversations so >4 eligible clips exist
-    for idx in range(5):
-        ti = now - dt.timedelta(hours=1, minutes=idx * 5)
-        _seed_conv(
-            f"c_clean_{idx}",
-            ti,
-            [{"id": f"cl_{idx}", "start": ti.isoformat(), "end": (ti + dt.timedelta(seconds=4)).isoformat(), "speaker": "S1", "text": f"Clean {idx}"}],
-        )
-
-    sel = voiceprints.VoiceprintClipSelector()
-    clips = sel.select(now=now)
-    # Daily cap strictly <= 4
-    assert len(clips) == 4
-    # Eligible set excludes old, short, music, crosstalk, media_spans
-    elig = sel.eligible_clips(now=now)
-    elig_ids = {(c["conv_id"], c["label"]) for c in elig}
-    assert ("c_old", "S1") not in elig_ids
-    assert ("c_mix", "S1") not in elig_ids  # <2s
-    assert ("c_mix", "S2") not in elig_ids  # music
-    assert ("c_mix", "S3") not in elig_ids  # crosstalk
-    assert ("c_mix", "S4") not in elig_ids  # crosstalk
-    assert ("c_mix", "S5") not in elig_ids  # media_spans
-    assert ("c_mix", "S6") in elig_ids      # clean >=2s
-
-    # Recording 4 shown clips hits daily cap and enters 20h cooldown
-    st = sel.record_shown(4, now=now)
-    assert st["in_cooldown"] is True
-    assert sel.select(now=now + dt.timedelta(hours=19)) == []
-    # After 20h cooldown (and next day), clips available again
-    assert len(sel.select(now=now + dt.timedelta(hours=21))) == 4
-
-    # Consecutive skips automatically back off cooldown (20h -> 40h -> 80h) and throttle daily cap (4 -> 2 -> 1)
-    t_s1 = now + dt.timedelta(hours=25)
-    # Seed fresh conversations near t_s1 + 40h so they fall within the 48h window at t_s1 + 41h
-    for idx in range(4):
-        tf = t_s1 + dt.timedelta(hours=40, minutes=-idx * 5)
-        _seed_conv(
-            f"c_fresh_{idx}",
-            tf,
-            [{"id": f"fr_{idx}", "start": tf.isoformat(), "end": (tf + dt.timedelta(seconds=4)).isoformat(), "speaker": "S1", "text": f"Fresh {idx}"}],
-        )
-    st1 = sel.record_skip(now=t_s1)
-    assert st1["consecutive_skips"] == 1
-    assert st1["effective_cooldown_hours"] == 40.0
-    assert st1["effective_daily_cap"] == 2
-    assert sel.select(now=t_s1 + dt.timedelta(hours=39)) == []
-    assert len(sel.select(now=t_s1 + dt.timedelta(hours=41))) == 2
-
-    t_s2 = t_s1 + dt.timedelta(hours=41)
-    st2 = sel.record_skip(now=t_s2)
-    assert st2["consecutive_skips"] == 2
-    assert st2["effective_cooldown_hours"] == 80.0
-    assert st2["effective_daily_cap"] == 1
-
-    # Answering resets skip backoff back to normal 20h cooldown and cap=4
-    t_ans = t_s2 + dt.timedelta(hours=81)
-    st_ans = sel.record_answer(now=t_ans, start_cooldown=True)
-    assert st_ans["consecutive_skips"] == 0
-    assert st_ans["effective_cooldown_hours"] == 20.0
-    assert st_ans["effective_daily_cap"] == 4
-
-
-# ---------------------------------------------------------------------------
 # 5. Omi Slot 2: One-vote-per-conversation & internal retraction
 # ---------------------------------------------------------------------------
 
@@ -605,11 +504,9 @@ def test_not_a_person_ignore_suppresses_exact_and_similar_voices(tmp_path, monke
     assert (db.kv("voicecheck") or {}).get("card") is None
 
     # Both exact (c_tv1, S1) AND similar recurring voice (c_tv2, S1) are suppressed; real human (c_tv2, S2) stays!
-    clips = client.get("/api/voiceprints/clips", headers={"Authorization": "Bearer tok-ign"}).json()["clips"]
-    keys = {(c["conv_id"], c["label"]) for c in clips}
-    assert ("c_tv1", "S1") not in keys
-    assert ("c_tv2", "S1") not in keys
-    assert ("c_tv2", "S2") in keys
+    assert voiceprints.is_ignored_voice("c_tv1", "S1")
+    assert voiceprints.is_ignored_voice("c_tv2", "S1", v_tv_similar)
+    assert not voiceprints.is_ignored_voice("c_tv2", "S2", v_human)
 
 
 # ---------------------------------------------------------------------------
@@ -627,7 +524,7 @@ def test_voice_learning_state_all_five_states_and_policy_hook(tmp_path, monkeypa
     assert r.status_code == 200
     assert r.json()["voice_learning_state"] == "collecting"
 
-    # 2. Add a clean recent clip -> ready_to_confirm
+    # 2. A real pending daily check -> ready_to_confirm
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     _seed_conv(
         "c_ready",
@@ -635,6 +532,9 @@ def test_voice_learning_state_all_five_states_and_policy_hook(tmp_path, monkeypa
         [{"id": "r1", "start": (now - dt.timedelta(hours=1)).isoformat(), "end": (now - dt.timedelta(hours=1) + dt.timedelta(seconds=4)).isoformat(), "speaker": "S1", "text": "Hello world"}],
         participants=["S1"],
     )
+    assert client.get("/api/voiceprints/clips", headers=hdr).status_code == 404
+    assert client.post("/api/voiceprints/clips/skip", headers=hdr).status_code == 404
+    db.put_kv("voicecheck", {"card": {"at": dt.datetime.now().isoformat(), "conv": "c_ready"}})
     r = client.get("/api/voiceprints/state", headers=hdr)
     assert r.json()["voice_learning_state"] == "ready_to_confirm"
     assert r.json()["pending_clips_count"] == 1
@@ -673,7 +573,9 @@ def test_voice_learning_state_all_five_states_and_policy_hook(tmp_path, monkeypa
 
         # Clips and cards hidden under geo_blocked
         db.put_kv("voicecheck", {"card": {"conv": "c_ready", "label": "S1", "kind": "b", "name": "Alice", "clip": {}}})
-        assert client.get("/api/voiceprints/clips", headers={**hdr, "x-test-policy": "geo_blocked"}).json()["clips"] == []
+        for action in ("resume", "shown", "restore", "undo", "not_a_person"):
+            assert client.post("/api/voice-check", headers={**hdr, "x-test-policy": "geo_blocked"},
+                               json={"answer": action}).status_code == 403
         assert client.get("/api/voice-check", headers={**hdr, "x-test-policy": "geo_blocked"}).json()["card"] is None
 
         # DELETE /api/voiceprints STILL allowed even under geo_blocked (right to delete!)
@@ -694,7 +596,9 @@ def test_self_and_voice_check_answer_blocked_by_policy_and_self_vault_sync(tmp_p
     t = _make_tenant(tmp_path, "p01", "tok-p01")
     monkeypatch.setattr(core, "TENANTS", [t])
     v_owner = _unit(61)
-    db.put_kv("selfvoice", {"card": {"why": "clear", "convs": 3, "candidates": [{"p": 0.99, "convs": 3, "speech_s": 200, "bank": v_owner.tolist(), "clips": []}]}})
+    with db.tx() as c:
+        db.insert_voices(c, [{"conv": "c1", "label": "S1", "n": 4, "speech_s": 20, "e": v_owner}])
+    db.put_kv("selfvoice", {"card": {"why": "clear", "convs": 3, "candidates": [{"p": 0.99, "convs": 3, "speech_s": 200, "bank": v_owner.tolist(), "clips": [], "members": [["c1", "S1"]]}]}})
     db.put_kv("voicecheck", {"card": {"kind": "b", "conv": "c1", "label": "S1", "name": "Alice", "score": 0.1, "clip": {}}})
 
     seen_client_ips = []
@@ -726,7 +630,7 @@ def test_self_and_voice_check_answer_blocked_by_policy_and_self_vault_sync(tmp_p
         assert len(owners) == 1 and float(np.dot(owners[0]["embedding"], v_owner)) > 0.99
 
         # forget_me removes owner rows from both owner-redimnet2.npz and voiceprint_vault
-        db.put_kv("me_centroids", {"self": ["c1|我"]})
+        assert db.kv("me_centroids") == {"self": ["c1|我"]}
         voice_learning.forget_me(key="self")
         assert not (t.data / "owner-redimnet2.npz").exists()
         assert voiceprints.list_vault("owner") == []
@@ -794,7 +698,6 @@ def test_late_and_remote_up_non_blocking_under_fail_fast_and_music_retained(tmp_
 def test_p1_enrolled_exclusion_merged_alias_retract_one_time_backfill_and_symlink_safety(tmp_path, monkeypatch):
     """P1-4 + P1-5 + P1-6 + P2-1:
     - contacts_backfilled_v1 gates one-time historical scan;
-    - VoiceprintClipSelector excludes already-enrolled speakers and '我' when owner enrolled;
     - deleting a merged conversation retracts voiceprint_vault rows stored under old conversation_aliases;
     - clear_voiceprints refuses to follow symlinks for clips or owner-redimnet2.npz."""
     t = _make_tenant(tmp_path, "p1all", "tok-p1all")
@@ -828,14 +731,6 @@ def test_p1_enrolled_exclusion_merged_alias_retract_one_time_backfill_and_symlin
             (cid_bob, "EnrolledBob", db.blob_f16(v_bob), now.isoformat(), now.isoformat()),
         )
         c.execute("INSERT INTO people VALUES (?, 1, ?)", ("EnrolledBob", db.blob(v_bob)))
-
-    # P1-5: VoiceprintClipSelector excludes '我' (owner enrolled) and 'EnrolledBob' (enrolled other), keeps 'S1'
-    sel = voiceprints.VoiceprintClipSelector()
-    elig = sel.eligible_clips(now=now)
-    labels = {(c["conv_id"], c["label"]) for c in elig}
-    assert ("c_merged_new", "我") not in labels
-    assert ("c_merged_new", "EnrolledBob") not in labels
-    assert ("c_merged_new", "S1") in labels
 
     # P1-6: deleting c_merged_new retracts EnrolledBob's vault row stored under c_merged_old alias!
     res = db.delete_conversation("c_merged_new")

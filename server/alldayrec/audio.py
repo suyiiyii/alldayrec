@@ -1539,6 +1539,9 @@ def cut(a: dt.datetime, b: dt.datetime, fmt: str, device: str | None = None, pla
         f = free[i:i + len(y)]
         x[i:i + len(y)][f] = y[f]
         free[i:i + len(y)] = False
+    if placed is not None:
+        pad = round(pad_ms * SR / 1000)
+        placed["complete"] = not free[pad:need - pad].any()
     if fmt == "pcm":
         return x
     if fmt == "s16le":

@@ -110,13 +110,17 @@ def learn_me(to: str, vs: list[tuple[np.ndarray, float] | None], befores: list[d
         return {}
     if not voiceprints.policy_allows_vault():
         return {"learned": False}
-    # a label without one: an open conversation, too little speech, no recording here
-    vs, convs = [v for v in vs if v], [b["conv"] for v, b in zip(vs, befores) if v]
-    s = sum(x for _, x in vs)
-    if s < ME_MIN_S or not befores:
-        return {"learned": False}
     with db.tx() as t:
         if generation is not None and generation != voiceprints.clear_generation(t):
+            return {"learned": False}
+        # Do not mix a new label into a different, independently undoable click.
+        represented = {row["source_conv_id"] for row in voiceprints.list_vault("owner")}
+        pairs = [(v, b["conv"]) for v, b in zip(vs, befores)
+                 if v and b["conv"] not in represented
+                 and not voiceprints.is_ignored_voice(b["conv"], b.get("from"), v[0])]
+        vs, convs = [v for v, _ in pairs], [c for _, c in pairs]
+        s = sum(x for _, x in vs)
+        if s < ME_MIN_S:
             return {"learned": False}
         bank = owner_bank()
         if not voiceprints.policy_allows_vault():
@@ -136,8 +140,6 @@ def learn_me(to: str, vs: list[tuple[np.ndarray, float] | None], befores: list[d
 def forget_me(key: str | None = None, voice: str | None = None):
     """Centroids 「这是我」 added to 我's voiceprint taken out again: `key` (its undo), and those left without a voice
     once `voice` (conv|我, 不是他) leaves their list. No centroid left: no npz, nobody is 我."""
-    # ponytail: a centroid of several voices keeps the share of one taken out until its last goes; keep each voice's
-    # vector and speech with the list and recompute it if a mixed one ever lets others in
     with db.tx() as t:
         if not voiceprints.policy_allows_vault():
             return
@@ -151,18 +153,31 @@ def forget_me(key: str | None = None, voice: str | None = None):
             for entry in orig.get(k) or ():
                 if "|" in entry:
                     removed_convs.add(db.resolve_conversation(entry.split("|", 1)[0]))
-        db.put_kv("me_centroids", {k: vs for k, vs in m.items() if k not in gone})
+        if not gone and orig == m:
+            return
         bank = owner_bank()
-        if [bank.pop(k) for k in gone if k in bank]:
-            save_owner(bank)
-        if not bank:
-            t.execute("DELETE FROM voiceprint_vault WHERE role = 'owner'")
-        elif removed_convs:
+        kept = {k: vs for k, vs in m.items() if k not in gone}
+        db.put_kv("me_centroids", kept, t)
+        removed_convs.difference_update(x.split("|", 1)[0] for vs in kept.values() for x in vs)
+        if removed_convs:
             ph = ",".join("?" * len(removed_convs))
-            t.execute(
-                f"DELETE FROM voiceprint_vault WHERE role = 'owner' AND source_conv_id IN ({ph})",
-                sorted(removed_convs),
-            )
+            t.execute(f"DELETE FROM voiceprint_vault WHERE role = 'owner' AND source_conv_id IN ({ph})",
+                      sorted(removed_convs))
+        # Keep hand-imported keys, but never reuse a partial or pre-rebuild centroid.
+        rebuilt, mapping = voiceprints.owner_centroids(voiceprints.list_vault("owner"))
+        for k in list(bank):
+            if k in gone or k.startswith("vault-") or (k in orig and orig[k] != mapping.get(k)):
+                bank.pop(k)
+        db.put_kv("me_centroids", mapping, t)
+        for name, vector in rebuilt.items():
+            bank.setdefault(name, vector)
+        save_owner(bank)
+        if not T().owner and (st := db.kv("selfvoice", t)) and "confirmed" in st:
+            st.pop("confirmed")
+            db.put_kv("selfvoice", st, t)
+        owner_npz().with_name(owner_npz().name + ".prev").unlink(missing_ok=True)
+        for dia in T().dias:
+            dia.set_bank(T().owner or {})
 
 
 async def enroll_soon(to: str, rows: list[dict], generation: int | None = None):

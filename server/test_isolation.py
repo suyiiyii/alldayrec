@@ -240,8 +240,6 @@ REQUESTS = {
     ("GET", "/api/voiceprint/nearest"): ("GET", "/api/voiceprint/nearest", dict(params={"sentence": "f1"})),  # a's people only
     ("GET", "/api/transcript/window"): ("GET", "/api/transcript/window", dict(params={"at": AT, "device": DEV})),
     ("GET", "/api/voiceprints/state"): ("GET", "/api/voiceprints/state", {}),
-    ("GET", "/api/voiceprints/clips"): ("GET", "/api/voiceprints/clips", {}),
-    ("POST", "/api/voiceprints/clips/skip"): ("POST", "/api/voiceprints/clips/skip", {}),
     ("POST", "/api/voiceprints/ignore"): ("POST", "/api/voiceprints/ignore", dict(json={"embedding": [1.0] + [0.0] * 191, "label": "tv"})),
     ("DELETE", "/api/voiceprints"): ("DELETE", "/api/voiceprints", {}),
     ("POST", "/api/recorder-ownership/certificate"): ("POST", "/api/recorder-ownership/certificate", dict(json={})),

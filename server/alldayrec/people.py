@@ -130,10 +130,14 @@ def apply_rename(conv_id: str, frm: str, to: str) -> tuple[dict, list[dict], dic
         before["todo_labels"] = db.rename_todos(conv_id, frm, to, t)
         if to != "我" and not speakers.ANON.fullmatch(to):  # the user's name: never asked about as the diarist's (voice check)
             # shortcut: one kv list growing a key per rename; a table if it reaches tens of thousands
-            db.put_kv("named", sorted(set(db.kv("named") or []) | {f"{conv_id}|{to}"}), t)
+            added = f"{conv_id}|{to}"
+            names = set(db.kv("named") or [])
+            if added not in names:
+                before["added_name"] = added
+                db.put_kv("named", sorted(names | {added}), t)
         person_identity.observe_label(t, before)
         if frm != "我" and not speakers.ANON.fullmatch(frm):  # what these sentences taught the people bank as frm
-            before["enrolled"] = bank.forget(t, frm, before["rows"])
+            before["enrolled"] = bank.forget(t, frm, before["rows"], conv=conv_id)
         queue_summary(c, keep=True, reason="rename")
     if before.get("enrolled"):
         bank.sync(frm)
@@ -212,8 +216,10 @@ def undo_changes(key: str | None) -> dict:
                 t.executemany("INSERT INTO apart VALUES (?, ?)", b["apart"])
             if b["hints"]:
                 db.put_name_hints(b["hints"], t)
+            if added := b.get("added_name"):
+                db.put_kv("named", [x for x in db.kv("named") or [] if x != added], t)
             db.undo_todo_rename(b["conv"], b.get("todo_labels") or {}, b["to"], t)
-            bank.forget(t, b["to"], b["rows"])  # learnt already (enroll); a later one skips sentences no longer to's
+            bank.forget(t, b["to"], b["rows"], conv=b["conv"])  # learnt already (enroll); a later one skips sentences no longer to's
             bank.restore(t, b.get("enrolled") or [])
             # Keep the original id: corrections and merge history can outlive voice learning.
             person_identity.observe_label(t, b, undo=True)
