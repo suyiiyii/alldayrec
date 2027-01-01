@@ -175,13 +175,16 @@ extension _BridgeControls on _HomeState {
     }
     final hw = s['hw'] as Map;
     Map? firmware;
+    String? deviceTransport;
     if (op == 'firmware_update') {
       if (version is! String || version.trim().isEmpty) fail();
       checkBridgeDfu(hw);
-      if (Platform.isAndroid && (await Recorder.recorder())['bootloader'] == '0.6.0') {
+      final rec = await Recorder.recorder();
+      deviceTransport = deviceOtaTransport(rec);
+      if (Platform.isAndroid && deviceTransport != otaTransportMcumgr && rec['bootloader'] == '0.6.0') {
         fail('device_not_supported');
       }
-      firmware = await boardFirmware(hw['model'], version, settings!);
+      firmware = await boardFirmware(hw['model'], version, settings!, transport: deviceTransport);
     }
     if (!await trusted() || !mounted) fail('untrusted_origin');
     final duration = action == 'resume' ? 0 : seconds ?? (op == 'find' ? 30 : null);
@@ -215,6 +218,7 @@ extension _BridgeControls on _HomeState {
           hw['battery'],
           hw['mv'],
           hw['charge'],
+          deviceTransport: deviceTransport,
           account: settings!,
           current: () async => current() && (await Recorder.recorder())['name'] == device && await trusted(),
         );

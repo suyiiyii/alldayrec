@@ -477,6 +477,7 @@
   "errLowBatteryMv": "Recorder battery voltage is too low (now {volts} V). Charge to at least {minVolts} V or connect power before updating",
   "errLowBatteryUnknown": "Recorder battery is too low. Charge to at least {min}% (3.65 V) or connect power before updating",
   "errSha256": "The firmware download is incomplete, try again",
+  "errTransportMismatch": "This firmware package does not match the recorder's update transport. Refresh the firmware list and try again",
   "errZip": "Cannot open the firmware package: {detail}",
   "beanBehind": "{time} still only on the bean",
   "beanHeldLive": "the live page is open; fetched once it closes",

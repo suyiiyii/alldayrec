@@ -1657,6 +1657,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get errSha256 => '固件下载不完整，再试一次';
 
   @override
+  String get errTransportMismatch => '固件通道与录音设备不匹配，无法刷入，请刷新固件列表后重试';
+
+  @override
   String errZip(Object detail) {
     return '固件包打不开：$detail';
   }

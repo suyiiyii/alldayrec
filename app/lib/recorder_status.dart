@@ -500,6 +500,7 @@ String nativeText(BuildContext context, Object? v, {bool managed = false}) {
         minMv: (v['minMv'] as num?)?.toInt() ?? 3650,
       ),
     'sha256' => l.errSha256,
+    'transportMismatch' => l.errTransportMismatch,
     'zip' => l.errZip(detail),
     'findUnsupported' => l.errFindUnsupported,
     'findNotFound' => l.errFindNotFound,

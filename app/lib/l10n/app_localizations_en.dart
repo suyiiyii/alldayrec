@@ -1738,6 +1738,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get errSha256 => 'The firmware download is incomplete, try again';
 
   @override
+  String get errTransportMismatch =>
+      'This firmware package does not match the recorder\'s update transport. Refresh the firmware list and try again';
+
+  @override
   String errZip(Object detail) {
     return 'Cannot open the firmware package: $detail';
   }
