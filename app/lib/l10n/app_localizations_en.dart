@@ -1299,6 +1299,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get beanNeedsLink => 'Connect to the bean to control recording.';
 
   @override
+  String get beanStorageTile => 'Unreadable';
+
+  @override
+  String get beanNoStorage =>
+      'The bean can\'t read its own storage, so it can\'t record now. Reconnect it, or charge it in its case for a while, then try again.';
+
+  @override
   String get beanControlFailed =>
       'The bean did not confirm the change. Check its status and try again.';
 
@@ -1781,7 +1788,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get audioFailed => 'Couldn\'t export the audio, try again later';
 
   @override
-  String get findRecorders => 'Find nearby recorders';
+  String get findRecorders => 'Find nearby LR recorders';
 
   @override
   String get findRecordersSub =>
@@ -1789,7 +1796,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get findRecordersHelp =>
-      'Lists nearby AllDayRec recorders. Tap Ring to beep and flash red/green, or set an alias to tell devices apart.';
+      'Lists nearby LR recorders. Tap Ring to beep and flash red/green, or set an alias to tell devices apart.';
 
   @override
   String get findRing => 'Ring';
@@ -1812,7 +1819,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get findConnectedHere => 'Connected';
 
   @override
-  String get findRecorderAction => 'Find recorder';
+  String get findRecorderAction => 'Find LR recorder';
 
   @override
   String get findRecorderSub =>
@@ -2242,7 +2249,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get manageHelp =>
-      '\"Find recorder\" makes it beep and flash red and green; press its button to silence it. Aliases are kept on this phone only.';
+      '\"Find LR recorder\" makes it beep and flash red and green; press its button to silence it. Aliases are kept on this phone only.';
 
   @override
   String get beanWifiHelp =>

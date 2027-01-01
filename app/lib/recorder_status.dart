@@ -70,6 +70,9 @@ String? powerText(AppLocalizations l, Map hw) {
   return s.isEmpty ? null : s;
 }
 
+/// A D3200 whose 01/01 gives a capacity of 0 has lost its storage: it echoes a start and records nothing (01-01).
+bool beanNoStorage(Map hw) => hw['model'] == 'D3200' && hw['total_kb'] == 0;
+
 /// A BLE recorder's card when it does not record to it: its status' store is an errno. An error with nothing mounted
 /// this boot (total_kb 0) is no card or one not seated (-19; a mount that timed out, -116: LR-P3-2420 without one,
 /// 10-07); -28 full; -16 busy (legacy firmware card lent); any other error a card that failed once mounted. A newer firmware says
@@ -77,6 +80,7 @@ String? powerText(AppLocalizations l, Map hw) {
 /// volume the board cannot mount, never is (a computer's job: it may still hold files). tile: under 存储卡; help: the whole of it, behind the tile's "?".
 ({String tile, String sub, String help})? cardState(AppLocalizations l, Map hw) {
   final store = hw['store'] as int?, total = (hw['total_kb'] as num?) ?? 0;
+  if (beanNoStorage(hw)) return (tile: l.beanStorageTile, sub: l.cardNoneSub, help: l.beanNoStorage);
   if (store == null || store == 0) return null;
   return switch (store) {
     -28 => (tile: l.cardFullTile, sub: l.cardFullSub, help: l.cardFullSub),

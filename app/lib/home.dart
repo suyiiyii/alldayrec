@@ -2414,7 +2414,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       ..._tileRow(tiles),
       if (bean) ...[
         const SizedBox(height: 12),
-        BeanControls(connected: connected, recording: hw['recording'] == true, pausedMin: pausedMin, onDone: _pauseNote),
+        BeanControls(connected: connected, recording: hw['recording'] == true, noStorage: beanNoStorage(hw), pausedMin: pausedMin, onDone: _pauseNote),
       ] else if (connected) ...[
         const SizedBox(height: 12),
         Align(alignment: AlignmentDirectional.centerStart, child: PauseButton(paused: pausedMin > 0, onDone: _pauseNote, labels: true)),

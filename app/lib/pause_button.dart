@@ -44,11 +44,12 @@ class PauseButton extends StatelessWidget {
 
 /// Both the status sheet and recorder page use the bean's last reported state.
 class BeanControls extends StatefulWidget {
-  final bool connected, recording;
+  final bool connected, recording, noStorage;
   final int pausedMin;
   final void Function(PlatformException? error) onDone;
 
-  const BeanControls({super.key, required this.connected, required this.recording, required this.pausedMin, required this.onDone});
+  const BeanControls({super.key, required this.connected, required this.recording, required this.noStorage,
+      required this.pausedMin, required this.onDone});
 
   @override
   State<BeanControls> createState() => _BeanControlsState();
@@ -81,7 +82,9 @@ class _BeanControlsState extends State<BeanControls> {
       else if (paused)
         Text(l.pausedResumesIn(widget.pausedMin))
       else if (widget.recording)
-        Text(l.recordingNow),
+        Text(l.recordingNow)
+      else if (widget.noStorage)  // the button stays: the bean may be back before its next 01/01
+        Text(l.beanNoStorage, style: TextStyle(color: Theme.of(context).colorScheme.error)),
       Wrap(spacing: 8, runSpacing: 4, children: [
         if (widget.recording || paused) ...[
           OutlinedButton.icon(

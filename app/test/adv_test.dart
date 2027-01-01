@@ -32,6 +32,13 @@ void main() {
     expect(cEn?.sub, contains('unplug USB'));
   });
 
+  test('a D3200 with no capacity has lost its storage', () {
+    expect(status.cardState(zh, {'model': 'D3200', 'total_kb': 0})?.tile, '读不到');
+    expect(status.cardState(zh, {'model': 'D3200', 'total_kb': 7551136}), isNull);
+    expect(status.cardState(zh, {'model': 'D3200'}), isNull);  // not read yet
+    expect(status.cardState(zh, {'model': 'P3', 'total_kb': 0}), isNull);
+  });
+
   test('nothing from an older firmware or no scan response yet', () {
     expect(advText({'state': 1, 'mv': -1, 'card': -1}), '');
     expect(advText({'state': -1, 'mv': -1, 'card': -1}), '');

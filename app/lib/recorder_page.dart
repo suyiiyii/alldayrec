@@ -302,7 +302,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
             help: helpButton(context, label, help));
 
     final card = cardState(l, hw);
-    final cardColor = store == null || store == -16 ? cs.outline : store != 0 ? cs.error : free < total * 0.1 ? Colors.orange.shade700 : cs.primary;
+    final cardColor = beanNoStorage(hw) ? cs.error : store == null || store == -16 ? cs.outline : store != 0 ? cs.error : free < total * 0.1 ? Colors.orange.shade700 : cs.primary;
     final offline = linked && card == null ? offlineText(l, hw['model'] ?? model, free, total) : null;  // a small flash: time, not MB
     final (String cardValue, String? cardSub) = !linked ? ('—', null) : card != null ? (card.tile, card.sub)
         : offline != null ? (offline, l.offlineLeft) : (sizeText(free), l.cardFreeOf(sizeText(total)));
@@ -354,7 +354,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
         // pause
         if (bean)
           section(l.beanControls, BeanControls(connected: live && hw['name'] == name, recording: hw['recording'] == true,
-              pausedMin: pausedMin, onDone: _pauseDone), [l.beanRecorderHelp])
+              noStorage: beanNoStorage(hw), pausedMin: pausedMin, onDone: _pauseDone), [l.beanRecorderHelp])
         else section(l.pauseRecording, Row(children: [
           Expanded(child: Text(!linked ? l.pauseNeedsLink : pausedMin > 0 ? l.pausedResumesIn(pausedMin) : l.recordingNow)),
           if (linked) PauseButton(paused: pausedMin > 0, onDone: _pauseDone, labels: true),

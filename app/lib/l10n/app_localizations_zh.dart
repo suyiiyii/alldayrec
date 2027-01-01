@@ -1245,6 +1245,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get beanNeedsLink => '连上录音豆后才能控制录音。';
 
   @override
+  String get beanStorageTile => '读不到';
+
+  @override
+  String get beanNoStorage => '录音豆读不到自己的存储，现在录不了音。断开后重连，或放进充电仓充一会儿再试。';
+
+  @override
   String get beanControlFailed => '未确认操作成功，请查看录音豆状态后再试。';
 
   @override
@@ -1697,14 +1703,14 @@ class AppLocalizationsZh extends AppLocalizations {
   String get audioFailed => '没能导出音频，稍后再试';
 
   @override
-  String get findRecorders => '查找周边录音豆';
+  String get findRecorders => '查找周边LR录音豆';
 
   @override
   String get findRecordersSub => '列出附近设备，点响定位并设置别名';
 
   @override
   String get findRecordersHelp =>
-      '列出附近扫描到的 AllDayRec 录音硬件，点一下即可让它蜂鸣并红绿爆闪；支持为每台设备设置别名方便区分。';
+      '列出附近扫描到的LR录音豆，点一下即可让它蜂鸣并红绿爆闪；支持为每台设备设置别名方便区分。';
 
   @override
   String get findRing => '响一下';
@@ -1727,7 +1733,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get findConnectedHere => '当前已连接';
 
   @override
-  String get findRecorderAction => '寻找录音豆';
+  String get findRecorderAction => '寻找LR录音豆';
 
   @override
   String get findRecorderSub => '蜂鸣并红绿爆闪，按豆子按键也可立即静音';
@@ -2116,7 +2122,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get beanSyncMore => '取回录音豆录下而这台手机还没有的部分：正在录的文件边录边补，已经录完的文件在豆子停录后补传。';
 
   @override
-  String get manageHelp => '「寻找录音豆」让它蜂鸣并红绿闪灯，按一下它的按键就静音。别名只存在这台手机上。';
+  String get manageHelp => '「寻找LR录音豆」让它蜂鸣并红绿闪灯，按一下它的按键就静音。别名只存在这台手机上。';
 
   @override
   String get beanWifiHelp =>
