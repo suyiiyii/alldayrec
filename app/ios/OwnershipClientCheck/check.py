@@ -91,7 +91,7 @@ with tempfile.TemporaryDirectory() as tmp, Local(("127.0.0.1", 0), Peer) as serv
     subprocess.run(["swiftc", "-emit-library", "-static", "-emit-module", "-module-name", "CoreBluetooth", "-emit-module-path",
                     Path(tmp) / "CoreBluetooth.swiftmodule", "-o", radio, "ios/BleLinkCheck/CoreBluetooth.swift"], check=True)
     builds.append(subprocess.Popen(["swiftc", "-I", tmp, "-o", link, *runner, radio, "ios/BleLinkCheck/main.swift",
-                                    *(f"ios/Runner/{f}.swift" for f in ("Ble", "Store", "DeviceLog", "Dfu", "Listen", "SmpDfu"))]))
+                                    *(f"ios/Runner/{f}.swift" for f in ("Ble", "Store", "DeviceLog", "Dfu", "SmpDfu"))]))
     assert [b.wait() for b in builds] == [0, 0]
     links = {s: subprocess.Popen([link, s], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
              for s in ("refused", "stale", "lost", "accepted")}

@@ -58,9 +58,11 @@ let auth = CBCharacteristic(Ble.auth, [.indicate, .write]), secure = CBCharacter
 let recorder = CBPeripheral(name, [CBAdvertisementDataLocalNameKey: name, CBAdvertisementDataManufacturerDataKey: Data([0xFF, 0xFF, 33])],
                             [CBService(Ble.store, [auth, secure])])
 CBPeripheral.only = recorder
+var secured = false  // over all its connections: the phone got as far as the encrypted write
 recorder.onConnect = { board.connect() }
 recorder.onWrite = { p, c, frame in
   let d = p.delegate!
+  if c === secure { secured = true }
   if scenario == "stale" && c === secure { return d.peripheral(p, didWriteValueFor: c, error: CBError(.peerRemovedPairingInformation)) }
   board.write(Int(frame[1]), frame)
   d.peripheral(p, didWriteValueFor: c, error: nil)
@@ -89,7 +91,7 @@ let again = wait(4) { recorder.connects > 1 }, kicked = prefs.bool(forKey: "bleK
 switch scenario {
 case "refused", "stale": precondition(kicked && !again && link.state["code"] as? String == "kicked", "\(link.state) \(recorder.connects)")
 case "lost": precondition(!kicked && !again, "\(link.state) \(recorder.connects)")  // tried again after 30 s
-case "accepted": precondition(!kicked && again && board.writes.contains(5))  // a proven link that drops later: again at once
+case "accepted": precondition(!kicked && again)  // a proven link that drops later: again at once
 default: preconditionFailure(scenario)
 }
-precondition(scenario == "stale" || !board.paired || scenario == "accepted")
+precondition(secured == ["stale", "accepted"].contains(scenario))
