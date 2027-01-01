@@ -166,6 +166,54 @@ object Ble {
     /** Coordinates per-address unpaired FIND short-links with bind/reconnect so they never collide on the same radio
      *  while leaving other devices completely independent. */
     internal val addressGate = BleAddressGate()
+
+    /** Hands off connect() to a poster (main thread) while holding an address gate:
+     *  post failure or timeout atomically cancels an unstarted task and returns false for backoff retry;
+     *  if the task already started running before timeout, waits until it finishes before releasing the gate. */
+    internal fun runCancellableHandoff(
+        timeoutMs: Long = 5_000L,
+        post: (Runnable) -> Boolean,
+        run: () -> Unit,
+        onCancel: () -> Unit,
+    ): Boolean {
+        val claimed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val done = CompletableFuture<Unit>()
+        val enqueued = post(Runnable {
+            if (!claimed.compareAndSet(false, true)) return@Runnable
+            try {
+                run()
+            } finally {
+                done.complete(Unit)
+            }
+        })
+        if (!enqueued) {
+            if (claimed.compareAndSet(false, true)) onCancel()
+            return false
+        }
+        return try {
+            done.get(timeoutMs, TimeUnit.MILLISECONDS)
+            true
+        } catch (_: Exception) {
+            if (claimed.compareAndSet(false, true)) {
+                onCancel()
+                false
+            } else {
+                var interrupted = false
+                while (true) {
+                    try {
+                        done.get()
+                        break
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+                if (interrupted) Thread.currentThread().interrupt()
+                true
+            }
+        }
+    }
     fun state(r: ScanResult) = r.scanRecord?.getManufacturerSpecificData(0xFFFF)?.firstOrNull()?.toInt()?.and(0xff) ?: -1
     /** The two bytes after it: the battery, mV / 20, and the card, the store's errno; -1: an older
      *  firmware, or no scan response in this result. */
@@ -804,21 +852,17 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                             check(flags < 0 || flags and 1 != 0)
                             val access = Ownership(ctx, prefs, name, r.device.address, flags)
                             access.prepareLink()
-                            val posted = CompletableFuture<Unit>()
-                            val enqueued = main.post {
-                                try {
+                            Ble.runCancellableHandoff(
+                                post = { task -> main.post(task) },
+                                run = {
                                     if (on && gatt == null && access.valid() && prefs.getString("bleName", null) == name &&
                                         prefs.getString("bleAddress", null) == access.address) {
                                         permit = access
                                         connect(r.device, false)
                                     } else access.close()
-                                } finally {
-                                    posted.complete(Unit)
-                                }
-                            }
-                            if (!enqueued) access.close()
-                            else runCatching { posted.get(5_000L, TimeUnit.MILLISECONDS) }
-                            true
+                                },
+                                onCancel = { access.close() },
+                            )
                         }
                         if (!started) main.post { if (on && gatt == null) retry(say("away")) { scan() } }
                     } catch (_: Exception) {

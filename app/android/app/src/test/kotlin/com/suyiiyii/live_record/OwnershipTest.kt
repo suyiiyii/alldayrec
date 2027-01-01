@@ -293,6 +293,94 @@ class OwnershipTest {
         reconnectThread.join(3_000L)
     }
 
+    @Test fun delayedMainThreadHandoffCancelsOnTimeoutAndNeverConnectsPastAddressGate() {
+        val gate = BleAddressGate()
+        val addr = "AA:BB:CC:DD:EE:33"
+
+        // Case 1: main thread is delayed past timeout -> handoff cancels, returns false for backoff,
+        // releases address gate for bind/FIND, and the stale queued runnable skips connect() when it later wakes up.
+        run {
+            var queuedTask: Runnable? = null
+            val connects = java.util.concurrent.atomic.AtomicInteger(0)
+            val cancels = java.util.concurrent.atomic.AtomicInteger(0)
+            val started = gate.withExclusive(addr, waitMs = 1_000L, onTimeout = { false }) {
+                Ble.runCancellableHandoff(
+                    timeoutMs = 50L,
+                    post = { task -> queuedTask = task; true },
+                    run = { connects.incrementAndGet() },
+                    onCancel = { cancels.incrementAndGet() },
+                )
+            }
+            assertFalse(started)
+            assertEquals(1, cancels.get())
+            assertEquals(0, connects.get())
+
+            // Another same-address bind/FIND can now enter the released gate; waking the stale task must NOT connect.
+            assertEquals("bind-ok", gate.withBind(addr, waitMs = 500L) {
+                queuedTask!!.run()
+                "bind-ok"
+            })
+            assertEquals(0, connects.get())
+        }
+
+        // Case 2: main.post returns false -> cancels immediately and returns false for backoff.
+        run {
+            val connects = java.util.concurrent.atomic.AtomicInteger(0)
+            val cancels = java.util.concurrent.atomic.AtomicInteger(0)
+            val started = Ble.runCancellableHandoff(
+                timeoutMs = 50L,
+                post = { false },
+                run = { connects.incrementAndGet() },
+                onCancel = { cancels.incrementAndGet() },
+            )
+            assertFalse(started)
+            assertEquals(1, cancels.get())
+            assertEquals(0, connects.get())
+        }
+
+        // Case 3: main-thread task already started before timeout -> address gate stays held until task finishes.
+        run {
+            val taskEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseTask = java.util.concurrent.CountDownLatch(1)
+            val order = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val reconnectResult = java.util.concurrent.atomic.AtomicBoolean(false)
+            val reconnectThread = kotlin.concurrent.thread {
+                reconnectResult.set(gate.withExclusive(addr, waitMs = 1_000L, onTimeout = { false }) {
+                    Ble.runCancellableHandoff(
+                        timeoutMs = 40L,
+                        post = { task ->
+                            kotlin.concurrent.thread { task.run() }
+                            true
+                        },
+                        run = {
+                            order.add("connect:start")
+                            taskEntered.countDown()
+                            assertTrue(releaseTask.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                            order.add("connect:done")
+                        },
+                        onCancel = { order.add("unexpected:cancel") },
+                    )
+                })
+            }
+            assertTrue(taskEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            val bindEntered = java.util.concurrent.CountDownLatch(1)
+            val bindThread = kotlin.concurrent.thread {
+                gate.withBind(addr, waitMs = 3_000L) {
+                    order.add("bind:start")
+                    bindEntered.countDown()
+                }
+            }
+            Thread.sleep(100) // past the 40ms handoff timeout; running connect task must still hold address gate
+            assertEquals(listOf("connect:start"), order)
+            releaseTask.countDown()
+            assertTrue(bindEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            reconnectThread.join(3_000L)
+            bindThread.join(3_000L)
+            assertTrue(reconnectResult.get())
+            assertEquals(listOf("connect:start", "connect:done", "bind:start"), order)
+        }
+    }
+
     @Test fun earlyCallbackBeforeConnectGattReturnsClosesHandleExactlyOnce() {
         // Case 1: early failure callback fires before connectGatt returns opened handle.
         run {
