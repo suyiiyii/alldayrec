@@ -95,6 +95,18 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
          *  and retry without reverting server-delivered capture_upload parameters. */
         fun countsForConfigFallback(code: Int): Boolean = code == 408 || code == 429 || code in 500..599
 
+        /** Whether an upload exception counts toward capture_upload automatic fallback (PROTOCOLS.md §2.7):
+         *  only HTTP 408/429/500..599 or genuine network transport/timeout IOExceptions (excluding local URL
+         *  syntax, local file I/O, or non-IOException runtime errors such as ClassCastException). */
+        fun countsForConfigFallback(e: Throwable): Boolean = when (e) {
+            is RetryableHttpException -> countsForConfigFallback(e.code)
+            is java.net.MalformedURLException,
+            is java.io.FileNotFoundException,
+            is java.nio.file.FileSystemException -> false
+            is java.io.IOException -> true
+            else -> false
+        }
+
         private class RetryableHttpException(val code: Int) : Exception("HTTP $code")
 
         /** The first pieces of the queue `q` of one device that follow each other without a gap (a stop or a kill
@@ -265,11 +277,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                 Log.w("live-record", "upload failed (${fails + 1}): ${e.message}")
                 val reason = e.message ?: e.javaClass.simpleName
                 val reportDev = deviceOf(b[0]).ifEmpty { device }
-                val countsForFallback = when (e) {
-                    is RetryableHttpException -> countsForConfigFallback(e.code)
-                    else -> true
-                }
-                if (countsForFallback) {
+                if (countsForConfigFallback(e)) {
                     CaptureUploadStore.onUploadRetryableFailure(prefs, reason, snap.sessionGen, snap.signature) { count, why ->
                         events.app(reportDev, "capture_upload_fallback",
                             "下发参数连续上传失败 $count 次，已自动退回内置默认值（$why）", "warn",

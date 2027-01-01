@@ -4,6 +4,9 @@
 // the frames since at the boot's rate (Store.bootRate, ~10 ms). Foundation only (UIKit for Awake, where there is one):
 // app/ios/StoreCheck runs it on a Mac and in CI (Linux).
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -633,6 +636,42 @@ enum UploadAnswer: Equatable {
   /// and retry without reverting server-delivered `capture_upload` parameters.
   static func countsForConfigFallback(_ code: Int) -> Bool {
     code == 408 || code == 429 || (500...599).contains(code)
+  }
+
+  /// Explicit whitelist of `NSURLErrorDomain` transport/timeout error codes that count toward
+  /// `capture_upload` automatic fallback (excludes local errors such as `.badURL` (-1000),
+  /// `.unsupportedURL` (-1002), `.cancelled` (-999), and local file I/O errors).
+  private static let retryableTransportUrlErrorCodes: Set<Int> = [
+    -1001, // timedOut
+    -1003, // cannotFindHost
+    -1004, // cannotConnectToHost
+    -1005, // networkConnectionLost
+    -1006, // dnsLookupFailed
+    -1007, // httpTooManyRedirects
+    -1008, // resourceUnavailable
+    -1009, // notConnectedToInternet
+    -1010, // redirectToNonExistentLocation
+    -1011, // badServerResponse
+    -1014, // zeroByteResource
+    -1018, // internationalRoamingOff
+    -1019, // callIsActive
+    -1020, // dataNotAllowed
+    -1200, // secureConnectionFailed
+    -1201, // serverCertificateHasBadDate
+    -1202, // serverCertificateUntrusted
+    -1203, // serverCertificateHasUnknownRoot
+    -1204, // serverCertificateNotYetValid
+    -1205, // clientCertificateRejected
+    -1206, // clientCertificateRequired
+    -2000, // cannotLoadFromNetwork
+  ]
+
+  /// Whether a thrown upload error counts toward `capture_upload` automatic fallback:
+  /// only genuine network transport/timeout errors; local errors never revert server config.
+  static func countsForConfigFallback(_ error: Error) -> Bool {
+    let ns = error as NSError
+    guard ns.domain == NSURLErrorDomain else { return false }
+    return retryableTransportUrlErrorCodes.contains(ns.code)
   }
   /// A refused queue (.auth, .refused) tries again on its own this long after (a proxy fixed meanwhile: a recorder as the
   /// source has no start to tap), as the Android Uploader.HALT_MS.

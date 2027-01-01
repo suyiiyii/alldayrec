@@ -5,6 +5,9 @@
 // device log (Runner/Dfu.swift); and listening on the phone (Runner/Listen.swift). Foundation only, so CI runs it on Linux:
 //   cd app/ios && swiftc -o /tmp/storecheck Runner/Store.swift Runner/DeviceLog.swift Runner/Dfu.swift Runner/Listen.swift "$PWD/StoreCheck/main.swift" && /tmp/storecheck
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(AVFoundation)
 import AVFoundation
 #endif
@@ -1567,6 +1570,39 @@ do {
     }
   }
   check(CaptureUploadStore.isFallback(p204), true, "3 consecutive HTTP 503 trigger fallback")
+
+  // P1-1: Non-HTTP exception whitelist: only genuine network transport/timeout URLErrors count toward fallback
+  for err in [URLError(.timedOut), URLError(.cannotConnectToHost), URLError(.networkConnectionLost),
+              URLError(.notConnectedToInternet), URLError(.dnsLookupFailed), URLError(.secureConnectionFailed)] {
+    check(UploadAnswer.countsForConfigFallback(err), true, "transport URLError \(err.code.rawValue) counts toward fallback")
+  }
+  for err: Error in [URLError(.badURL), URLError(.unsupportedURL), URLError(.cancelled),
+                     CocoaError(.fileReadNoSuchFile), NSError(domain: "local.error", code: 42)] {
+    check(UploadAnswer.countsForConfigFallback(err), false, "local error \((err as NSError).domain)/\((err as NSError).code) excluded from fallback")
+  }
+  CaptureUploadStore.resetSession()
+  CaptureUploadStore.clear(p204)
+  _ = CaptureUploadStore.applySnapshot(p204, raw: ["batch_max": 11], requestStartedAtMs: 1000)
+  let snapLocal = CaptureUploadStore.snapshot(p204)
+  for _ in 0..<3 {
+    let err = URLError(.badURL)
+    if UploadAnswer.countsForConfigFallback(err) {
+      _ = CaptureUploadStore.onUploadRetryableFailure(p204, reason: "badURL",
+                                                      expectedSessionGen: snapLocal.sessionGen,
+                                                      expectedSignature: snapLocal.signature)
+    }
+  }
+  check(CaptureUploadStore.isFallback(p204), false, "3 consecutive URLError.badURL do not trigger fallback")
+  check(CaptureUploadStore.effective(p204).batchMax, 11, "non-default config stays active after 3x badURL")
+  for _ in 0..<3 {
+    let err = URLError(.timedOut)
+    if UploadAnswer.countsForConfigFallback(err) {
+      _ = CaptureUploadStore.onUploadRetryableFailure(p204, reason: "timedOut",
+                                                      expectedSessionGen: snapLocal.sessionGen,
+                                                      expectedSignature: snapLocal.signature)
+    }
+  }
+  check(CaptureUploadStore.isFallback(p204), true, "3 consecutive URLError.timedOut trigger fallback")
 
   // P2-3: Same-ms client-config (nil token) must not overwrite an already-adopted native RequestToken
   CaptureUploadStore.resetSession()

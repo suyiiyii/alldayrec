@@ -627,4 +627,44 @@ class CaptureUploadTest {
         assertTrue(changedNewer)
         assertEquals(5, cfgNewer.batchMax)
     }
+
+    @Test fun localNonTransportExceptionsDoNotTriggerCaptureUploadFallback() {
+        // Whitelist checks: genuine network/timeout IOExceptions count; local URL/file/runtime exceptions do not.
+        assertTrue(Uploader.countsForConfigFallback(java.net.SocketTimeoutException("timeout")))
+        assertTrue(Uploader.countsForConfigFallback(java.net.ConnectException("refused")))
+        assertTrue(Uploader.countsForConfigFallback(java.net.UnknownHostException("dns")))
+        assertTrue(Uploader.countsForConfigFallback(javax.net.ssl.SSLException("tls")))
+        assertFalse(Uploader.countsForConfigFallback(ClassCastException("bad pref type")))
+        assertFalse(Uploader.countsForConfigFallback(java.net.MalformedURLException("bad url")))
+        assertFalse(Uploader.countsForConfigFallback(IllegalArgumentException("bad arg")))
+        assertFalse(Uploader.countsForConfigFallback(java.io.FileNotFoundException("missing")))
+
+        // End-to-end Uploader: 3+ consecutive ClassCastException failures inside the upload try block must NOT trigger fallback.
+        val dir = tmp.newFolder()
+        val basePrefs = fakePrefs(mapOf("managedAuth" to false))
+        val badPrefs = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, args ->
+            if (m.name == "getBoolean" && args?.firstOrNull() == "glancePollTalk") {
+                throw ClassCastException("glancePollTalk is not Boolean")
+            }
+            if (args == null) m.invoke(basePrefs) else m.invoke(basePrefs, *args)
+        } as SharedPreferences
+        CaptureUploadStore.resetSession()
+        CaptureUploadStore.applySnapshotMap(basePrefs, mapOf("batch_max" to 10, "retry_min_s" to 1, "retry_max_s" to 1), requestStartedAtMs = 1000L)
+        File(dir, "1700000000000.ogg").writeBytes(ByteArray(32) { 3 })
+        val prevGlance = RecorderService.glance
+        RecorderService.glance = true
+        val up = Uploader(badPrefs, dir, "http://127.0.0.1:1", "tok", "phone", null).apply { start() }
+        try {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+            fun failCount() = (up.queued("phone")["upload_fails"] as? Int) ?: 0
+            while (failCount() < 3 && System.nanoTime() < deadline) Thread.sleep(50)
+            assertTrue("expected >= 3 local ClassCastException retries, got ${failCount()}", failCount() >= 3)
+            assertFalse("local ClassCastException must NOT trigger capture_upload fallback", CaptureUploadStore.isFallback(basePrefs))
+            assertEquals(10, CaptureUploadStore.effective(basePrefs).batchMax)
+        } finally {
+            RecorderService.glance = prevGlance
+            up.running = false
+            up.join(3000)
+        }
+    }
 }
