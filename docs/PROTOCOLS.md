@@ -886,7 +886,7 @@
 | `lease` | 前置条件、`action` | 只接受 `connect`、`repair`（本人或共享者 use）、`board_clear`（原主 manage，另需 `confirmed:true,previous_lease_id`） |
 | `renew` | 前置条件、当前 `lease_id` | 仅已提交且仍有效的使用会话，重新核权，动作 `renew`，同一链路换发新许可 |
 | `release` | 前置条件、`confirmed:true`、`media` 为 `cleared` 或 `replaced` | 仅原主 manage，核验 §8.3 后预约 `release`。成功提交才释放 |
-| `grant` | 许可引用、`hello,challenge`（§9 完整消息体） | 仅受管板，返回 `grant`。每份许可仅签一份挑战 |
+| `grant` | 许可引用、`hello,challenge`（§9 完整消息体） | 仅受管板，返回 `grant` 与无填充 Base64url 的 `board_key`（32 B，见 §9.3）。每份许可仅签一份挑战 |
 | `commit` | 许可引用、`outcome`，受管成功另带 `result` | `ok` 提交、`cancelled` 仅限确定未执行、`uncertain` 冻结待核。返回视图 |
 | `result` | 原请求号，无附加字段 | 返回该请求当前状态与视图，不重发指令 |
 | `close` | 当前许可引用及对应原请求号 | 手机停止重连、断开后交还使用许可，保留配对与归属 |
@@ -966,7 +966,7 @@
 
 ### 9.1 能力与信任起点
 
-- 服务端启用时，§7.1 的 `protocol_versions` 包含整数 1，能力块另含 `issuer_key`（32 B 公钥）。仅在可信配置中固定该键，签发全程走已验证的 HTTPS。未启用时数组为空，省略 issuer_key。板与服务端各持独立签名密钥，手机每轮生成临时密钥，仅在内存保存私钥。使用标准库的 [Ed25519](https://www.rfc-editor.org/rfc/rfc8032.html#section-5.1)（纯模式，原始公钥 32 B、签名 64 B），`H` 表示 SHA-256。
+- 服务端启用时，§7.1 的 `protocol_versions` 包含整数 1，能力块另含 `issuer_key`（32 B 公钥，无填充 Base64url）。仅在可信配置中固定该键，签发全程走已验证的 HTTPS。未启用时数组为空，省略 issuer_key。板与服务端各持独立签名密钥，手机每轮生成临时密钥，仅在内存保存私钥。使用标准库的 [Ed25519](https://www.rfc-editor.org/rfc/rfc8032.html#section-5.1)（纯模式，原始公钥 32 B、签名 64 B），`H` 表示 SHA-256。
 - 首次启用须在现场经可信管理通道双向登记板公钥和签发公钥，例如本机有线初始化。管理端核对设备、原归属与介质，板固定签发公钥，服务端固定板公钥，双方对齐 owner_epoch 和是否已有原主。未认领时约定空归属，迁入现有设备不得清空原归属。设备键 `device_key_id = H(板公钥)`，与蓝牙密钥分区持久化。禁止从首次 BLE 写入或未经核实的广播采信公钥。释放后再次认领前（含换实例）须现场重新登记签发键，继承板端代次。遗失密钥时停止，不能以换址或回滚固件恢复权限。
 - §5.1 的厂商数据 state **bit5** 为支持验权，bit6 为已认领提示，低 5 位不变。广播不含账号、公钥、指纹或挑战。App 在连接前结合扫描、持久最低版本、服务端记录判断。任一方要求验权而签发不可用时停止。持许可连接后必须完整发现 §5.2 LR 服务的特征，先于 TIME 读写、配对和业务订阅。
 - 新增 `AUTH`（`7c3e0006-…`，Write With Response + Indicate，含 CCC）和 `AUTH_SECURE`（`7c3e0007-…`，仅加密 Write With Response），UUID 后 12 字节与 STORE 相同。前者允许明文启用指示、交换公开证明，后者用于加密链路上的最终持钥确认。两者共用的 UUID 后缀四段依次为 `1a2b`、`4c5d`、`8e9f`、`6c6976657265`。仅当完整发现成功、两者均不存在且无任何受管要求时，旧 LR 原样继续。特征不全、发现失败、受管标志与记录冲突或已见新特征却仍为旧记录时停止并提示核对升级，不能试写旧固件。
