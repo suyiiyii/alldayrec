@@ -128,7 +128,7 @@ var configBlock: [String: Any] = [
   "protocol_versions": [2],
   "certificate_endpoint": "/api/recorder-ownership/certificate",
 ]
-Ownership.transport = { base, bearer, path, body in
+let issuing: (String, String, String, [String: Any]?) throws -> [String: Any] = { base, bearer, path, body in
   precondition(base == server && !bearer.isEmpty)
   httpPaths.append(path)
   if path == "client-config" {
@@ -148,6 +148,7 @@ Ownership.transport = { base, bearer, path, body in
     "cert": cert.encoded,
   ]
 }
+Ownership.transport = issuing
 // Reject v1-only config and bad certificate_endpoint before accepting v2-only config
 configBlock["protocol_versions"] = [1]
 precondition((try? Ownership(prefs, "LR-R2C-V2CFG", "p", 0x20).open()) == nil)
@@ -194,6 +195,27 @@ func link(_ board: FakeBoard, explicit: Bool = false, flags: Int = 33, device: S
 }
 let board = FakeBoard()
 precondition((try? link(board)) == nil && Ble.failures == [.noCertificate] && board.writes.isEmpty)  // none cached: no pairing either
+func refusal(_ explicit: Bool = false) -> String? {
+  do { _ = try link(board, explicit: explicit); return nil } catch { return deniedCode(error) }
+}
+precondition(refusal() == "accountUnverified" && refusal(true) == "accountUnverified")
+// A cached certificate that is not valid now: renewed online, and offline the account cannot be verified. Issued an hour
+// ahead, as one that lasts 100 years cannot have run out yet; cached() refuses both the same way.
+do {
+  let offline = Ownership.transport, account = server + "\ninst-v2/tenant-v2", phone = testKey("phone", "tenant-v2")
+  let invalid = phone.rawRepresentation + issue(testKey("root", "tenant-v2"), "tenant-v2", phone.publicKey.rawRepresentation, at: clock + 3600)
+  items[account] = invalid
+  prefs.set("inst-v2/tenant-v2", forKey: "certTenant:" + server)
+  precondition(refusal() == "accountUnverified" && items[account] == invalid && board.writes.isEmpty)
+  Ownership.transport = issuing
+  let renewed = try Ownership(prefs, r2c, "peer", 33)
+  try renewed.open()
+  precondition(renewed.offline && items[account] != invalid && items[account]!.prefix(32) == phone.rawRepresentation)
+  renewed.close()
+  Ownership.transport = offline
+  precondition((try? Ownership(prefs, r2c, "peer", 33).open()) != nil)  // the renewed one is cached
+  items.removeAll()
+}
 seed("t"); seed("u")
 prefs.set("i/t", forKey: "certTenant:" + server)
 prefs.set(true, forKey: "managedAuth")  // a managed account restored without its session: no bearer
@@ -230,10 +252,10 @@ precondition((try? old.commit()) == nil && !old.active)
 // Foreign tenant & delayed erase confirmation
 prefs.set("i/u", forKey: "certTenant:" + server)
 precondition(!again2.valid)  // another tenant signed in
-precondition((try? link(board, explicit: true)) == nil && Ble.failures.last == .rejected(status: 8, failed: 3) && !board.paired)
+precondition(refusal(true) == "otherOwner" && Ble.failures.last == .rejected(status: 8, failed: 3) && !board.paired)
 board.longPress()
 precondition((try? link(board)) == nil && Recorder.asked == 0)
-precondition((try? link(board, explicit: true)) == nil && Recorder.asked == 1 && !board.paired && board.recordings == ["old"])
+precondition(refusal(true) == "permission_denied" && Recorder.asked == 1 && !board.paired && board.recordings == ["old"])  // erase declined
 Recorder.erase = true
 linked = false  // the link, or the person, gone while asking: nothing is erased
 precondition((try? link(board, explicit: true)) == nil && Recorder.asked == 2)

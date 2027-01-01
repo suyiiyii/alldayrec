@@ -95,6 +95,7 @@ final class Flow: XCTestCase {
   }
 
   /// 解除绑定, then forgetting it in Settings › Bluetooth as the app asks.
+  /// Stale: the page no longer has 解除绑定. Its board-side clearing is now 设备诊断 › 重置设备蓝牙配对 on the recorder's own page.
   func testUnbind() {
     page("录音设备")
     tap(reveal(text("解除绑定"), in: app))  // at the bottom of the page

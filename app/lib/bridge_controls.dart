@@ -88,7 +88,7 @@ extension _BridgeControls on _HomeState {
 
     final link = s['link'];
     if (source != 'phone' && link is Map &&
-        (link['code'] == 'permission_denied' || link['detail'] == 'permission_denied')) {
+        (link['code'] == 'permission_denied' || deniedLinks.contains(link['detail']))) {
       fail('permission_denied');
     }
     final recording = method == 'recording_control';

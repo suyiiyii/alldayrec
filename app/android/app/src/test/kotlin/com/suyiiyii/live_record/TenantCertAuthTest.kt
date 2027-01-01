@@ -190,6 +190,14 @@ class TenantCertAuthTest {
         assertThrows(IllegalStateException::class.java) { transfer(true, 0, pairingDelay = 16_000) }
     }
 
+    @Test fun onlyAnotherAccountsRecorderAsksForItsButton() {
+        assertTrue(TenantCertAuth.otherOwner(byteArrayOf(2, 7, 0, 0, 2, 0, 8, 3)))
+        for (status in listOf<Byte>(1, 2, 5, 7, 9, 10)) assertFalse(TenantCertAuth.otherOwner(byteArrayOf(2, 7, 0, 0, 2, 0, status, 3)))
+        assertEquals("otherOwner", Ownership.deniedCode(TenantCertAuth.OtherOwner()))
+        assertEquals("accountUnverified", Ownership.deniedCode(TenantCertStore.Unavailable()))
+        assertEquals("permission_denied", Ownership.deniedCode(IllegalStateException()))  // an erase turned down, too
+    }
+
     @Test fun malformedFramesCancellationAndDeadlinesFailClosed() {
         val auth = credential("A1")
         for (fault in listOf("order", "short", "long", "duplicate", "type", "total", "version", "capability",

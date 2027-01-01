@@ -13,7 +13,7 @@ final codes = <Map<String, Object?>>[
   {'code': 'scanFailed', 'err': 2, 's': 5}, {'code': 'connectFailed', 's': 5}, {'code': 'away', 'lastSeen': null},
   {'code': 'away', 'lastSeen': 1800000000000}, {'code': 'connecting'}, {'code': 'stalePairing', 'name': 'LR-P3-2420'},
   {'code': 'stalePairing', 'name': null}, {'code': 'mtu'}, {'code': 'pairing'}, {'code': 'pairingDialog'}, {'code': 'encrypting'},
-  {'code': 'pairingFailed'}, {'code': 'services'}, {'code': 'clock'}, {'code': 'status'}, {'code': 'permission_denied'}, {'code': 'uncertain'}, {'code': 'joining'},
+  {'code': 'pairingFailed'}, {'code': 'services'}, {'code': 'clock'}, {'code': 'status'}, {'code': 'permission_denied'}, {'code': 'accountUnverified'}, {'code': 'otherOwner'}, {'code': 'uncertain'}, {'code': 'joining'},
   {'code': 'connected'}, {'code': 'beanIdle'}, {'code': 'linkError', 'detail': 'GATT 133'}, {'code': 'synced', 'at': 1800000000000, 'kb': 1234},
   {'code': 'notConnected'}, {'code': 'rejected'},
   {'code': 'uploadFailed', 'detail': 'HTTP 502'}, {'code': 'uploadRefused', 'detail': 'HTTP 404'},
@@ -71,7 +71,7 @@ void main() {
     expect(nativeText(zh, {'code': 'repairNotFound'}), contains('重新配对'));
     expect(nativeText(zh, {'code': 'scanning', 'name': 'LR-P3-2420'}), '正在找 LR-P3-2420');
     expect(nativeText(zh, {'code': 'dfuProgress', 'pct': 42, 'kbps': 1.94}), '升级中 42% · 1.9 KB/s');
-    expect(nativeText(zh, {'code': 'dfuFailed', 'why': 'dfuNoConnect'}), '升级失败：连不上录音设备（录音设备还在就再试一次，不见了就插 USB 用 lr.sh flash 刷）');
+    expect(nativeText(zh, {'code': 'dfuFailed', 'why': 'dfuNoConnect'}), '升级失败：连不上录音设备（录音设备还在就再试一次，不见了就请连接电脑按官网教程通过 USB 恢复）');
     const refused = {'code': 'uploadUnauthorized', 'detail': 'HTTP 401'};  // only a self-hosted connection has a code to scan
     expect(nativeText(zh, refused), contains('扫码'));
     expect(nativeText(zh, refused, managed: true), allOf(contains('重新登录'), isNot(contains('扫码'))));
@@ -81,12 +81,25 @@ void main() {
     expect(nativeText(en, refused), contains('Scan the code'));
     expect(nativeText(en, refused, managed: true), allOf(contains('sign in again'), isNot(contains('Scan'))));
     expect(nativeText(en, {'code': 'dfuFailed', 'why': 'dfuRefused', 'detail': 'Write not permitted'}),
-        'Update failed: The recorder refused update mode (Write not permitted) (recorder still there: try again; gone: plug it into USB and flash it with lr.sh flash)');
+        'Update failed: The recorder refused update mode (Write not permitted) (recorder still there: try again; gone: connect it to a computer and recover it over USB, following the guide on our website)');
     expect(nativeText(en, {'code': 'dfuFailed', 'detail': 'Device disconnected'}), startsWith('Update failed: Device disconnected ('));
     expect(platformText(en, PlatformException(code: 'model', details: {'code': 'model', 'want': 'LR-X1', 'model': 'LR-P3'})),
         'This firmware is for LR-X1 and the recorder is LR-P3: it cannot go on');
     expect(platformText(en, PlatformException(code: 'listen', message: 'busy')), 'Cannot play: busy');
     expect(platformText(en, PlatformException(code: 'start', message: 'Error Domain=x Code=1')), 'Error Domain=x Code=1');  // the system's own
     expect(nativeText(en, 'java.io.IOException: EIO'), 'java.io.IOException: EIO');
+  });
+
+  testWidgets('only a recorder another account holds asks for its button to be held', (tester) async {
+    for (final (locale, hold, account) in [(const Locale('zh'), '长按', '暂时无法验证账号，请联网重试。仍无法连接时，请重新登录。'),
+        (const Locale('en'), 'hold the', "Can't verify your account right now. Connect to the internet and try again, or sign in again.")]) {
+      final c = await contextIn(tester, locale);
+      for (final code in deniedLinks) {
+        final bind = platformText(c, PlatformException(code: code));
+        expect(nativeText(c, {'code': 'linkError', 'detail': code}), bind);  // adding it and reconnecting say the same
+        expect(bind.contains(hold), code == 'otherOwner', reason: bind);
+      }
+      expect(platformText(c, PlatformException(code: 'accountUnverified')), account);
+    }
   });
 }

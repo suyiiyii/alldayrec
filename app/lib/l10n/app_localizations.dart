@@ -779,7 +779,7 @@ abstract class AppLocalizations {
   /// No description provided for @updateFailedHelp.
   ///
   /// In zh, this message translates to:
-  /// **'中途失败、录音设备不见了：插 USB 用 lr.sh flash 刷（升级模式下的录音设备换了地址，再点升级连不上）'**
+  /// **'中途失败、录音设备不见了：再点升级也连不上，请连接电脑按官网教程通过 USB 恢复'**
   String get updateFailedHelp;
 
   /// No description provided for @startUpdate.
@@ -911,7 +911,7 @@ abstract class AppLocalizations {
   /// No description provided for @lrP1UsbOnly.
   ///
   /// In zh, this message translates to:
-  /// **'LR-P1 只能插 USB 升级：lr.sh flash promicro（蓝牙升级中途一断，只能插 USB 救回）'**
+  /// **'LR-P1 只能通过 USB 升级，请连接电脑按官网教程操作（蓝牙升级中途断开，也用这个办法恢复）'**
   String get lrP1UsbOnly;
 
   /// No description provided for @updateToLatest.
@@ -1151,7 +1151,7 @@ abstract class AppLocalizations {
   /// No description provided for @pairConfirmV2.
   ///
   /// In zh, this message translates to:
-  /// **'请核对设备名。绑定后这台录音设备将归属当前账号，其他账号无法连接。若以后换绑到新账号，会先请你确认，再清除设备内的旧录音。'**
+  /// **'请核对设备名。这台录音设备将绑定到当前账号，其他账号无法连接。若以后换绑到新账号，会先请你确认，再清除设备内的旧录音。'**
   String get pairConfirmV2;
 
   /// No description provided for @pairConfirm.
@@ -1175,8 +1175,20 @@ abstract class AppLocalizations {
   /// No description provided for @ownershipDenied.
   ///
   /// In zh, this message translates to:
-  /// **'无法连接这台录音设备。请确认它已绑定当前账号，或先在原账号解除绑定后重试。'**
+  /// **'无法连接这台录音设备。请确认它已绑定当前账号，或长按录音豆按键 10 秒后重试。'**
   String get ownershipDenied;
+
+  /// No description provided for @accountUnverified.
+  ///
+  /// In zh, this message translates to:
+  /// **'暂时无法验证账号，请联网重试。仍无法连接时，请重新登录。'**
+  String get accountUnverified;
+
+  /// No description provided for @recorderUnreachable.
+  ///
+  /// In zh, this message translates to:
+  /// **'没有连上这台录音设备。请确认它已开机并在手机附近，然后重试。'**
+  String get recorderUnreachable;
 
   /// No description provided for @clearPending.
   ///
@@ -1613,7 +1625,7 @@ abstract class AppLocalizations {
   /// No description provided for @deviceNameHelp.
   ///
   /// In zh, this message translates to:
-  /// **'取自系统设置里的手机名称；BLE 录音硬件的音频按硬件名上传'**
+  /// **'取自系统设置里的手机名称；连接录音设备时，将使用录音设备名称'**
   String get deviceNameHelp;
 
   /// No description provided for @recordingSection.
@@ -1757,13 +1769,13 @@ abstract class AppLocalizations {
   /// No description provided for @dfuUsbRequired.
   ///
   /// In zh, this message translates to:
-  /// **'当前引导程序版本需通过 USB 更新'**
+  /// **'当前设备版本需用电脑连接 USB 更新'**
   String get dfuUsbRequired;
 
   /// No description provided for @dfuBootUnknown.
   ///
   /// In zh, this message translates to:
-  /// **'无法读取引导程序版本。0.6.0 的蓝牙更新可能卡在 0%，只能用 USB 恢复。建议取消并通过 USB 更新。'**
+  /// **'无法读取设备版本，蓝牙更新可能卡住，建议取消并通过电脑 USB 更新'**
   String get dfuBootUnknown;
 
   /// No description provided for @localNetworkDenied.
@@ -1793,7 +1805,7 @@ abstract class AppLocalizations {
   /// No description provided for @pieceLength.
   ///
   /// In zh, this message translates to:
-  /// **'切片长度（服务端下发）'**
+  /// **'录音分段时长'**
   String get pieceLength;
 
   /// No description provided for @piecesIos.
@@ -2117,7 +2129,7 @@ abstract class AppLocalizations {
   /// No description provided for @updateUnauthorized.
   ///
   /// In zh, this message translates to:
-  /// **'服务器不认这次登录（401）：重新扫码登录后再试'**
+  /// **'登录已失效，请重新扫码登录后再试'**
   String get updateUnauthorized;
 
   /// No description provided for @updateNoApk.
@@ -2267,7 +2279,7 @@ abstract class AppLocalizations {
   /// No description provided for @linkMtu.
   ///
   /// In zh, this message translates to:
-  /// **'已连接，协商包长'**
+  /// **'正在连接…'**
   String get linkMtu;
 
   /// No description provided for @linkPairing.
@@ -2783,7 +2795,7 @@ abstract class AppLocalizations {
   /// No description provided for @dfuFailed.
   ///
   /// In zh, this message translates to:
-  /// **'升级失败：{why}（录音设备还在就再试一次，不见了就插 USB 用 lr.sh flash 刷）'**
+  /// **'升级失败：{why}（录音设备还在就再试一次，不见了就请连接电脑按官网教程通过 USB 恢复）'**
   String dfuFailed(Object why);
 
   /// No description provided for @dfuNoBluetooth.
@@ -2915,7 +2927,7 @@ abstract class AppLocalizations {
   /// No description provided for @errTransportMismatch.
   ///
   /// In zh, this message translates to:
-  /// **'固件通道与录音设备不匹配，无法刷入，请刷新固件列表后重试'**
+  /// **'当前固件包不适用于这台设备，请刷新后重试'**
   String get errTransportMismatch;
 
   /// No description provided for @errZip.
@@ -3119,8 +3131,14 @@ abstract class AppLocalizations {
   /// No description provided for @findRecorders.
   ///
   /// In zh, this message translates to:
-  /// **'查找周边LR录音豆'**
+  /// **'查找附近其他设备'**
   String get findRecorders;
+
+  /// No description provided for @findNearbyRecorders.
+  ///
+  /// In zh, this message translates to:
+  /// **'查找附近设备'**
+  String get findNearbyRecorders;
 
   /// No description provided for @findRecordersSub.
   ///
@@ -3185,7 +3203,7 @@ abstract class AppLocalizations {
   /// No description provided for @findRecorderAction.
   ///
   /// In zh, this message translates to:
-  /// **'寻找LR录音豆'**
+  /// **'让设备响一下'**
   String get findRecorderAction;
 
   /// No description provided for @findRecorderSub.
@@ -3221,7 +3239,7 @@ abstract class AppLocalizations {
   /// No description provided for @errFindUnsupported.
   ///
   /// In zh, this message translates to:
-  /// **'这台设备的固件暂不支持寻找功能，请先升级固件'**
+  /// **'这台设备的固件暂不支持响铃，请先升级固件'**
   String get errFindUnsupported;
 
   /// No description provided for @errFindNotFound.
@@ -3257,7 +3275,7 @@ abstract class AppLocalizations {
   /// No description provided for @beanBleSlowTitle.
   ///
   /// In zh, this message translates to:
-  /// **'蓝牙受限，约 0.67×'**
+  /// **'当前蓝牙传输较慢'**
   String get beanBleSlowTitle;
 
   /// No description provided for @beanBleSlowBody.
@@ -3419,7 +3437,7 @@ abstract class AppLocalizations {
   /// No description provided for @clearVoiceprintsSub.
   ///
   /// In zh, this message translates to:
-  /// **'删除所有已学习的声纹特征与声音切片；人物档案、联系人与文字转写会完整保留。'**
+  /// **'删除所有已学习的说话人声音特征和声音样本；人物档案、联系人与文字转写会完整保留。'**
   String get clearVoiceprintsSub;
 
   /// No description provided for @clearVoiceprintsConfirmTitle.
@@ -3431,7 +3449,7 @@ abstract class AppLocalizations {
   /// No description provided for @clearVoiceprintsConfirmBody.
   ///
   /// In zh, this message translates to:
-  /// **'将立即永久删除当前账号下所有声纹向量与声音切片，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。'**
+  /// **'将立即永久删除当前账号下所有已学习的说话人声音特征和声音样本，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。'**
   String get clearVoiceprintsConfirmBody;
 
   /// No description provided for @clearVoiceprintsAction.
@@ -3743,7 +3761,7 @@ abstract class AppLocalizations {
   /// No description provided for @phoneRecordingSub.
   ///
   /// In zh, this message translates to:
-  /// **'设备名、切片长度'**
+  /// **'设备名、录音分段时长'**
   String get phoneRecordingSub;
 
   /// No description provided for @otherDevices.
@@ -3923,7 +3941,7 @@ abstract class AppLocalizations {
   /// No description provided for @manageHelp.
   ///
   /// In zh, this message translates to:
-  /// **'「寻找LR录音豆」让它蜂鸣并红绿闪灯，按一下它的按键就静音。别名只存在这台手机上。'**
+  /// **'「让设备响一下」会让它蜂鸣并红绿闪灯，按一下它的按键就静音。别名只存在这台手机上。'**
   String get manageHelp;
 
   /// No description provided for @beanWifiHelp.

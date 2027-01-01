@@ -91,6 +91,7 @@ void main() {
     expect(find.text('88%'), findsOneWidget);
     expect(find.text('已关闭'), findsOneWidget);
     expect(find.text('添加录音设备'), findsOneWidget);
+    expect(find.text('查找附近其他设备'), findsOneWidget);
     for (final jargon in ['本机待传队列', '板端', '归属', '切片', 'BLE 并发槽']) {
       expect(find.textContaining(jargon), findsNothing);
     }
