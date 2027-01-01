@@ -96,7 +96,7 @@ CHARGE_NAMES = {0: "battery", 1: "charging", 2: "full", 3: "usb_idle"}
 
 DEFAULT_CACHE = Path("~/.config/alldayrec/lr_auth_v2.json").expanduser()
 DEFAULT_HCI_KEYS = Path("~/.config/alldayrec/bumble_keys.json").expanduser()
-DEFAULT_LOCAL_ADDR = "F0:F1:F2:F3:F4:F6"
+DEFAULT_LOCAL_ADDR = "F0:F1:F2:F3:F4:F7"
 
 
 class AuthError(RuntimeError):
@@ -891,10 +891,12 @@ class BoardConnection:
 
     def __init__(
         self,
-        name: str,
+        name: str = "",
         *,
         exact: bool = False,
+        exclude_prefix: str | None = None,
         service_uuid: str | None = None,
+        authenticate: bool = True,
         auth: AuthOptions | None = None,
         timeout: float = 20.0,
         connectable_only: bool = False,
@@ -902,7 +904,9 @@ class BoardConnection:
     ):
         self.name = name
         self.exact = exact
+        self.exclude_prefix = exclude_prefix
         self.service_uuid = service_uuid.lower() if service_uuid else None
+        self.authenticate = authenticate
         self.auth = auth or AuthOptions()
         self.timeout = timeout
         self.connectable_only = connectable_only
@@ -911,9 +915,14 @@ class BoardConnection:
         self.seen_non_connectable = False
 
     def _name_ok(self, found: str | None) -> bool:
-        if not found:
+        s = found or ""
+        if self.exclude_prefix and s.startswith(self.exclude_prefix):
             return False
-        return found == self.name if self.exact else found.startswith(self.name)
+        if not self.name:
+            return True
+        if not s:
+            return False
+        return s == self.name if self.exact else s.startswith(self.name)
 
     async def __aenter__(self) -> BleakLink | BumbleLink:
         hci = resolve_hci_port(self.auth.hci)
@@ -922,10 +931,11 @@ class BoardConnection:
         else:
             self.link = await self._connect_bleak()
         try:
-            self.link.auth_result = await authenticate_link(self.link, self.auth, log=self.log)
-            # Legacy boards over Bumble still need encryption for protected LR characteristics
-            if self.link.auth_result is None and isinstance(self.link, BumbleLink):
-                await self.link.ensure_encrypted()
+            if self.authenticate:
+                self.link.auth_result = await authenticate_link(self.link, self.auth, log=self.log)
+                # Legacy boards over Bumble still need encryption for protected LR characteristics
+                if self.link.auth_result is None and isinstance(self.link, BumbleLink):
+                    await self.link.ensure_encrypted()
             return self.link
         except BaseException:
             await self.link.disconnect()
@@ -957,21 +967,25 @@ class BoardConnection:
         return BleakLink(client, dev.name or self.name, dev.address, gone)
 
     async def _connect_bumble(self, hci_port: str) -> BumbleLink:
-        from bumble.core import AdvertisingData
+        from bumble.core import AdvertisingData, UUID
         from bumble.device import Peer
 
         key_file = self.auth.hci_keys or (
             Path(os.environ["LR_HCI_KEYS"]).expanduser() if os.environ.get("LR_HCI_KEYS") else DEFAULT_HCI_KEYS
         )
+        want_svc = UUID(self.service_uuid) if self.service_uuid else None
         transport, dev = await _open_bumble_device(hci_port, key_file)
         try:
             target_addr = None
             target_name = None
+            seen_names: dict[str, str] = {}
+            seen_svcs: dict[str, list[Any]] = {}
 
             def on_adv(adv):
                 nonlocal target_addr, target_name
                 if target_addr is not None:
                     return
+                addr_s = str(adv.address)
                 n = (
                     adv.data.get(AdvertisingData.COMPLETE_LOCAL_NAME)
                     or adv.data.get(AdvertisingData.SHORTENED_LOCAL_NAME)
@@ -979,6 +993,23 @@ class BoardConnection:
                 )
                 if isinstance(n, bytes):
                     n = n.decode("utf-8", "ignore")
+                if n:
+                    seen_names[addr_s] = n
+                else:
+                    n = seen_names.get(addr_s, "")
+                if want_svc is not None:
+                    svcs = seen_svcs.setdefault(addr_s, [])
+                    for key_id in (
+                        AdvertisingData.COMPLETE_LIST_OF_128_BIT_SERVICE_CLASS_UUIDS,
+                        AdvertisingData.INCOMPLETE_LIST_OF_128_BIT_SERVICE_CLASS_UUIDS,
+                        AdvertisingData.COMPLETE_LIST_OF_16_BIT_SERVICE_CLASS_UUIDS,
+                        AdvertisingData.INCOMPLETE_LIST_OF_16_BIT_SERVICE_CLASS_UUIDS,
+                    ):
+                        vals = adv.data.get(key_id)
+                        if vals:
+                            svcs.extend(vals)
+                    if not any(u == want_svc for u in svcs):
+                        return
                 if not self._name_ok(n):
                     return
                 if self.connectable_only and not adv.is_connectable:
