@@ -241,7 +241,7 @@ bool lr_sd_blank, lr_sd_foreign;  // sdcard.h: the last mount's card had no file
 uint32_t lr_sd_sectors;
 static int formats, format_err;  // format_sd_card's calls; what the next returns
 static uint32_t format_kb;       // the code the last one was given
-int format_sd_card(uint32_t kb, void *work, uint32_t len) { formats++, format_kb = kb; return format_err; }
+int format_sd_card(uint32_t kb, void *work, uint32_t len, bool force) { formats++, format_kb = kb; return format_err; }
 
 // a phone following the stream: file -> bytes by offset
 #define FILES 48
@@ -1216,28 +1216,46 @@ int main(void)
     // FORMAT: only a card that answers and holds no file system, only with its size as TIME gave it; then recorded to
     int fe;
     store_err = -ENODEV, lr_sd_sectors = 62333952, n_logged = 0;  // a 32 GB card, a file system that did not mount
-    assert(format_card(31166976) == -EEXIST && !formats);
+    assert(format_card(31166976, false) == -EEXIST && !formats);
     lr_sd_foreign = true;  // GPT, or a FAT/exFAT volume FatFs cannot take: never formatted, shown apart
     time_read(&the_conn, 0, 0, 0, 0);
-    assert(status[48] >> 1 == 6 && sys_get_le32(status + 49) == 31166976 && format_card(31166976) == -EEXIST && !formats);
+    assert(status[48] >> 1 == 6 && sys_get_le32(status + 49) == 31166976 && format_card(31166976, false) == -EEXIST && !formats);
     lr_sd_foreign = false;
     lr_sd_sectors = 0;  // none answers
     time_read(&the_conn, 0, 0, 0, 0);
-    assert(status[48] >> 1 == 2 && sys_get_le32(status + 49) == 0 && format_card(0) == -ENODEV && !formats);
+    assert(status[48] >> 1 == 2 && sys_get_le32(status + 49) == 0 && format_card(0, false) == -ENODEV && !formats);
     lr_sd_sectors = 62333952, lr_sd_blank = true;
     time_read(&the_conn, 0, 0, 0, 0);
     assert(status[48] >> 1 == 4 && sys_get_le32(status + 49) == 31166976);
-    assert(format_card(31166975) == -EINVAL && !formats);
+    assert(format_card(31166975, false) == -EINVAL && !formats);
     format_err = -EIO;
-    assert(format_card(31166976) == -EIO && formats == 1 && format_kb == 31166976);  // checked again on the fresh probe
+    assert(format_card(31166976, false) == -EIO && formats == 1 && format_kb == 31166976);  // checked again on the fresh probe
     fe = last_code(LR_FORMAT);
     assert(fe >= 0 && logged[fe].x == EIO && logged[fe].a == 62333952);
     store_err = -ENODEV, format_err = 0, n_logged = 0;
-    assert(format_card(31166976) == 0 && formats == 2 && !store_err);
+    assert(format_card(31166976, false) == 0 && formats == 2 && !store_err);
     fe = last_code(LR_FORMAT);
     assert(fe >= 0 && logged[fe].x == 0);
     time_read(&the_conn, 0, 0, 0, 0);
     assert(status[48] >> 1 == 1);
+    uint8_t fmt[] = {FORMAT, 1, 0, 0, 0, 1, 0};
+    assert(ctrl_write(&the_conn, CTRL_ATTR, fmt, 4, 0, 0) < 0);
+    assert(ctrl_write(&the_conn, CTRL_ATTR, fmt, 7, 0, 0) < 0);
+    assert(ctrl_write(&the_conn, CTRL_ATTR, fmt, 6, 1, 0) < 0);
+    assert(ctrl_write(&the_conn, CTRL_ATTR, fmt, 5, 0, 0) == 5 && !((struct cmd *)last_cmd_raw)->force);
+    assert(ctrl_write(&the_conn, CTRL_ATTR, fmt, 6, 0, 0) == 6 && ((struct cmd *)last_cmd_raw)->force);
+    fmt[5] = 2;
+    assert(ctrl_write(&the_conn, CTRL_ATTR, fmt, 6, 0, 0) < 0);
+    lr_sd_blank = false;
+    assert(format_card(1, true) == -EINVAL && formats == 2);
+    read_close_error = -EIO;
+    assert(format_card(31166976, true) == -EIO && formats == 2);
+    read_close_error = 0;
+    seg_open = true;
+    close_fail = -EIO;
+    assert(format_card(31166976, true) == -EIO && formats == 2);
+    close_fail = store_err = 0;
+    assert(format_card(31166976, true) == 0 && formats == 3 && !seg_open);
     // GAIN: at once, never queued (a command would end a READ); TIME says it in half dB, and whether NVS keeps it;
     // refused past 0x50 or not 2 bytes, the gain in force unchanged
     int q0 = queued;
