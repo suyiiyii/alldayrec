@@ -161,6 +161,7 @@ export default withMermaid(defineConfig({
 
   themeConfig: {
     logo: { light: "/brand/mark-light.svg", dark: "/brand/mark-dark.svg", alt: "" }, // public/brand/: the logo files
+    siteTitle: "AllDayRec", // the home page is the project's site, not only its docs
     socialLinks: [{ icon: "github", link: REPO }],
     editLink: { pattern: `${REPO}/edit/main/docs/:path` },
     search: {

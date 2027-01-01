@@ -6,10 +6,10 @@ titleTemplate: "AllDayRec — :title"
 hero:
   name: AllDayRec（全天录）
   text: "Record your whole day, so your agent knows you"
-  tagline: 'Record every day with the devices you already have: wear an open-source recorder, use your phone, or import audio from other devices. It becomes a personal memory on your own server—with playable original audio for every sentence and an MCP endpoint your AI agent can query.<br>Pronounced "all day rec".'
+  tagline: 'AllDayRec listens from morning to night and gives you a day you can search: who said what, what was decided, what you promised. Recordings and text stay on a server you run.<br>Pronounced "all day rec".'
   image:
     src: https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/live-en-20261229.png
-    alt: "The Live page: real-time captions with an AI topic summary keeping up (sample data)"
+    alt: "The Live page: captions as people talk, with a running summary (sample data)"
   actions:
     # the online demo is pages of its own next to the docs: target keeps the docs' router from taking the link
     - theme: brand
@@ -17,77 +17,94 @@ hero:
       link: /demo/
       target: _self
     - theme: alt
-      text: Start here
+      text: Get started
       link: /en/start
-    - theme: alt
-      text: Quickstart
-      link: /en/tutorial/first-run
-    - theme: alt
-      text: Architecture
-      link: /en/explanation/architecture
     - theme: alt
       text: GitHub
       link: https://github.com/suyiiyii/alldayrec
 features:
-  - title: Multi-source capture & open hardware
-    details: iPhone (App Store), Android (Google Play / APK), browser recording, and audio file import; live sync with open-source BLE recorders (LR-X1 / LR-P3) and Anker Soundcore Work.
-    link: /en/how-to/install-app
-  - title: Dual-layer ASR & local voiceprints
-    details: In-process FireRed VAD and ReDimNet2 voiceprints (pure-NumPy clustering; optional standalone <code>--infer</code> node). Cloud finalization supports Qwen, Doubao, StepFun, and AssemblyAI Universal-2, or local <code>ENGINE=local</code>.
-    link: /en/how-to/change-asr-engine
-  - title: L1 + S1 + L2 layered memory
-    details: Strictly linear L1 segments underneath; opt-in S1 Curator extracts embedded phone calls and L2 <code>Episode</code> folds interrupted same-session segments with unified summaries, deduplicated to-dos, and lossless unmerge.
-    link: /en/explanation/architecture
-  - title: Speaker recognition & persona_v2
-    details: Recognizes your voice and named people with audio evidence review and one-click voiceprint wipe (<code>DELETE /api/voiceprints</code>); opt-in <code>persona_v2</code> builds profiles strictly from each speaker's own verified sentences.
-    link: /en/explanation/privacy
-  - title: Todo Gate, FTS5 & MCP
-    details: Opt-in 5-dimension Todo Gate filters casual remarks (with one-tap restore), and <code>todo_auto</code> auto-closes items when later speech confirms completion or cancellation; SQLite FTS5 bigram full-text search; remote MCP for web/cloud AI (revocable read-only links) and local agents.
+  - title: See who said what
+    details: On the Live page, captions appear seconds after the words. They become a transcript with names on it. Name a voice once and it is recognized next time.
+  - title: Keep track of promises
+    details: Each conversation gets a title, a summary, decisions and to-dos. A to-do keeps the sentence it came from, so you can check it.
+  - title: Find any sentence
+    details: Search titles, summaries and full transcripts. While the audio is kept, tap a line to hear the moment it was said.
+  - title: Read a recap each day
+    details: A few minutes to see what you talked about yesterday, with whom, and what is still open.
+  - title: Ask your agent
+    details: Connect Claude Code, Codex or Cursor and ask “What did I promise people last Tuesday?”
     link: /en/how-to/connect-mcp
-  - title: Audio ownership & multi-tenant
-    details: Hourly storage on local disk or S3, four audio retention choices and isolated tenants.
-    link: /en/reference/configuration
+    linkText: How to connect
+  - title: Keep your own data
+    details: Keep original audio for good, or clear it after 90, 30 or 0 days. Delete every voiceprint in one step.
+    link: /en/explanation/privacy
+    linkText: Where your data goes
 ---
 
 <div class="vp-doc" style="max-width: 960px; margin: 40px auto 0; padding: 0 24px">
 
-## Get the app
+## What it looks like {#interface-preview}
 
-<div class="home-badges">
+<div class="home-gallery">
+  <figure>
+    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/timeline-feed-en-20261229.png" alt="Timeline: a summary of each conversation, yesterday's recap and to-dos">
+    <figcaption>Timeline and yesterday's recap</figcaption>
+  </figure>
+  <figure>
+    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/episode-en-20261229.png" alt="One conversation: summary, people and topics">
+    <figcaption>A conversation, summarized by topic</figcaption>
+  </figure>
+  <figure>
+    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/person-en-20261229.png" alt="A person page: introduction and recent news, each with the time it came from">
+    <figcaption>A person page, with sources</figcaption>
+  </figure>
+  <figure>
+    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/search-en-20261229.png" alt="Searching for “firmware”: matching conversations with the sentences highlighted">
+    <figcaption>Search every sentence</figcaption>
+  </figure>
+</div>
+
+The people and conversations in these screenshots are samples. So is the data in the <a href="../demo/" target="_self">online demo</a>, which needs no installation.
+
+## What you can record with
+
+- **Your phone**: iPhone and Android keep recording with the screen locked.
+- **A recorder**: [build one](./reference/hardware.md) from open-source plans and firmware, or connect an [Anker Soundcore Work](./how-to/bind-recorder.md#anker-soundcore-work).
+- **A browser**: open the record page and use your computer's microphone.
+- **Recordings you already have**: [import audio files](./how-to/import-recordings.md). Each lands on the day it was recorded.
+
+## What you need
+
+- **A computer or server to keep the recordings**: Mac, Windows or Linux. While it is off, your phone keeps recording and uploads later.
+- **A phone**: to record and to read your days. A computer's browser is enough for a first try.
+- **An API key for speech recognition and a language model**: one Alibaba Cloud Bailian key covers both by default. The software is free. You pay the provider you choose, about ¥0.05 per hour of audio for the default speech engine, plus the language model. You can also [transcribe on your own machine](./how-to/change-asr-engine.md).
+
+Outside services receive the audio or text they work on. Tell the people around you before you record, and follow local law.
+
+## How to start
+
+1. **Start the server on your computer**: follow [Start here](./start.md), or [ask an AI agent on that computer](./start.md#agent) to install it.
+2. **Install the phone app**: pick one below. The App Store version is not available in mainland China or the EU. See [the install guide](./how-to/install-app.md).
+3. **Connect your phone and say something**: [compare six digits or scan a QR code](./start.md#phone), start recording, and the conversation appears in your timeline once it is transcribed.
+
+<div class="home-badges" id="get-the-app">
   <a href="https://apps.apple.com/app/id6838781769"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-app-store-en-20261229.svg" alt="Download on the App Store"></a>
   <a href="https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-google-play-en-20261229.svg" alt="Get it on Google Play"></a>
   <a href="https://github.com/suyiiyii/alldayrec/releases"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-android-apk-en-20261229.svg" alt="Download Android APK from GitHub Releases"></a>
 </div>
 
-## Interface preview
+## Technical details {#docs}
 
-<div class="home-gallery">
-  <figure>
-    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/timeline-feed-en-20261229.png" alt="Timeline showing an L2 Episode folded card and Daily Recap">
-    <figcaption>Timeline with L2 Episode &amp; Daily Recap</figcaption>
-  </figure>
-  <figure>
-    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/episode-en-20261229.png" alt="L2 Episode detail with unified summary, interruption divider, and deduplicated todos">
-    <figcaption>L2 Episode detail &amp; lossless unmerge</figcaption>
-  </figure>
-  <figure>
-    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/person-en-20261229.png" alt="persona_v2 person profile with sentence-grounded evidence links">
-    <figcaption>persona_v2 sentence-grounded profile</figcaption>
-  </figure>
-  <figure>
-    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/search-en-20261229.png" alt="FTS5 bigram full-text search with ranked results">
-    <figcaption>FTS5 ranked full-text search</figcaption>
-  </figure>
-</div>
-
-## Docs
-
-- [Start here](./start.md) to run the server with the desktop launcher, an AI agent or the command line. Set up your key in the local wizard, then compare six digits or scan a QR code to connect your phone.
-- [Tutorials](./tutorial/first-run.md): start from scratch, run the server, and see your first transcribed sentence in the web UI.
-- [How-to guides](./how-to/run-uvx.md): deploy with uvx, Docker, or source; install and pair the phone app; bind a recorder; import audio; switch ASR engines; connect MCP; add tenants; back up and upgrade.
-- [Reference](./reference/configuration.md): configuration, HTTP API, MCP tools, the `lr.py` CLI, web pages and app settings, data layout, model files, hardware, and app privacy policy.
-- [Explanation](./explanation/intro.md): what AllDayRec is, architecture and data flow, domain model, privacy, ASR benchmarks, and limitations & roadmap.
+- **Transcription**: speech detection and voiceprints run on your server. Text comes from [the engine you choose](./how-to/change-asr-engine.md): Qwen, Doubao, StepFun, AssemblyAI or a local model.
+- **Organizing**: optionally join the parts of one interrupted conversation, and split them again at any time. See [Architecture and data flow](./explanation/architecture.md) and the [domain model](./explanation/domain-model.md).
+- **Access**: [MCP](./reference/mcp.md), an [HTTP API](./reference/api.md) and a [command line](./reference/cli.md).
+- **Deployment**: run it with [uvx](./how-to/run-uvx.md), [Docker](./how-to/deploy-docker.md) or [from source](./how-to/deploy-without-docker.md), keep audio on a local disk or S3, and serve [several people](./how-to/add-person.md) separately from one server. See [Configuration](./reference/configuration.md).
+- **Open source**: MIT licensed. [Contributions](./how-to/contribute.md) are welcome.
 
 For AI agents: <a href="../llms.txt" target="_self">llms.txt</a> (an index of all pages), <a href="../llms-full.txt" target="_self">llms-full.txt</a> (all the content in one file), <a href="../SKILL.md" target="_self">SKILL.md</a> (an agent skill file to deploy and connect AllDayRec). To get any page's Markdown source, replace `.html` in its address with `.md`.
+
+## Contact
+
+For questions and ideas, open a [GitHub issue](https://github.com/suyiiyii/alldayrec/issues). For anything private, write to [suyiiyii@gmail.com](mailto:suyiiyii@gmail.com). See also the [app privacy policy](./reference/app-privacy.md).
 
 </div>
