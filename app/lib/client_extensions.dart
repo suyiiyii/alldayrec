@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'recorder.dart';
+import 'l10n/app_localizations.dart';
 
 /// Whether [url] is a page of [server] itself: scheme, host and port the same. Only such a page gets the AllDayRec bridge
 /// and the microphone, and the WebViews go nowhere else (App Store age rating: no unrestricted web access).
@@ -21,7 +22,8 @@ bool strictOrigin(String? url, String server) {
   }
   if (s.userInfo.isNotEmpty || url!.contains('\\') || RegExp(r'%(?:2f|5c|25)', caseSensitive: false).hasMatch(u.path)) return false;
   final base = s.path.replaceFirst(RegExp(r'/+$'), '');
-  return base.isEmpty || u.path == base || u.path.startsWith('$base/');
+  return (base.isEmpty || u.path == base || u.path.startsWith('$base/')) &&
+      (u.path.isEmpty || localPath(u.path));
 }
 
 bool webUrl(String? value) {
@@ -36,8 +38,11 @@ bool localPath(String path) {
   final u = Uri.tryParse(path);
   if (u == null || u.hasScheme || u.hasAuthority) return false;
   try {
-    final decoded = Uri.decodeComponent(path.split(RegExp('[?#]')).first);
-    return !decoded.startsWith('//') && !decoded.contains('\\') && !decoded.split('/').contains('..');
+    final raw = path.split(RegExp('[?#]')).first;
+    if (RegExp(r'%(?:2f|5c|25)', caseSensitive: false).hasMatch(raw)) return false;
+    final decoded = Uri.decodeComponent(raw);
+    return !RegExp(r'[\s\x00-\x1f\x7f]|%[0-9a-fA-F]{2}|^/[a-zA-Z][a-zA-Z0-9+.-]*:').hasMatch(decoded) &&
+        !decoded.startsWith('//') && !decoded.contains('\\') && !decoded.split('/').contains('..');
   } on FormatException {
     return false;
   } on ArgumentError {
@@ -52,14 +57,18 @@ class ServerEntry {
   final IconData icon;
   const ServerEntry(this.title, this.path, this.icon);
 
+  Map<String, String> toJson() => {
+    'title': title, 'path': path,
+    if (icons.containsValue(icon)) 'icon': icons.keys.firstWhere((k) => icons[k] == icon),
+  };
+
   Widget tile(BuildContext context, void Function(String, String) open) => ListTile(
     leading: Icon(icon), title: Text(title, maxLines: 2, overflow: TextOverflow.ellipsis),
     trailing: Icon(Icons.chevron_right_rounded, color: Theme.of(context).colorScheme.onSurfaceVariant),
     onTap: () => open(title, path),
   );
 
-  static List<ServerEntry> parse(Object? list) {
-    const icons = {
+  static const icons = {
       'tune': Icons.tune, 'sparkles': Icons.auto_awesome_outlined, 'mic': Icons.mic_none,
       'shield': Icons.shield_outlined, 'download': Icons.download_outlined, 'bell': Icons.notifications_none,
       'search': Icons.search, 'history': Icons.history, 'bolt': Icons.bolt, 'terminal': Icons.terminal,
@@ -68,12 +77,14 @@ class ServerEntry {
       'devices': Icons.devices, 'calendar': Icons.calendar_month_outlined,
       'link': Icons.link, 'folder': Icons.folder_outlined,
     };
+  static List<ServerEntry> parse(Object? list) {
     final seen = <String>{};
     final entries = <ServerEntry>[];
     if (list is List) {
       for (final item in list.whereType<Map>()) {
         final title = nonempty(item['title']), path = item['path'];
         final id = nonempty(item['id']);
+        if (UiLayout.fixed.contains(id) || reservedTitle(title)) continue;
         if (title != null && path is String && localPath(path) && seen.add(id ?? path)) {
           entries.add(ServerEntry(title, path, icons[item['icon']] ?? Icons.language));
         }
@@ -139,4 +150,107 @@ class NoticeTile extends StatelessWidget {
       onTap: notice.url == null ? null : () => Recorder.open(notice.url!).ignore(),
     ),
   );
+}
+
+String _labelKey(String value) =>
+    value.toLowerCase().replaceAll(RegExp(r'[\s\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]'), '');
+
+final _reservedLabels = {
+  for (final locale in AppLocalizations.supportedLocales)
+    for (final l in [lookupAppLocalizations(locale)])
+      for (final label in [
+        l.tabMe, l.account, l.connectServer, l.signOut, l.recorder, l.settings,
+        l.permissions, l.phoneRecording, l.versionAndLicenses, l.privacyPolicy,
+        l.interfaceTitle, l.appInterface, l.webInterface, l.backToApp,
+      ]) _labelKey(label),
+  '录音来源','recordingsource','录音设备','系统权限','隐私说明','版本与许可','连接服务器','退出登录',
+};
+
+bool reservedTitle(String? title) => title != null && _reservedLabels.contains(_labelKey(title));
+
+class UiItem {
+  final String id;
+  final String? zh, en, path, icon;
+  final bool hidden;
+  const UiItem(this.id, {this.zh, this.en, this.path, this.icon, this.hidden = false});
+
+  String label(BuildContext context, [String fallback = '']) =>
+      (Localizations.localeOf(context).languageCode == 'zh' ? zh : en) ?? en ?? zh ?? fallback;
+
+  Map<String, Object> toJson() => {
+    'id': id,
+    if (zh != null || en != null) 'title': {'zh': ?zh, 'en': ?en},
+    'icon': ?icon, 'path': ?path, if (hidden) 'hidden': true,
+  };
+
+  static Map<String, UiItem> parse(Object? list, String server, {Set<String>? ids}) {
+    final result = <String, UiItem>{};
+    if (list is! List) return result;
+    for (final row in list.whereType<Map>()) {
+      final id = row['id'], title = row['title'], path = row['path'];
+      final tab = ids == null;
+      if (id is! String || result.containsKey(id)) continue;
+      if (tab ? id == 'me' || !RegExp(r'^[A-Za-z0-9._-]{1,64}$').hasMatch(id) : !ids.contains(id)) continue;
+      if (!tab && row.containsKey('hidden') && row['hidden'] is! bool) continue;
+      if ((tab || row.containsKey('path')) && !uiPath(path, server)) continue;
+      String? en, zh;
+      if (tab || row.containsKey('title')) {
+        if (title is! Map) continue;
+        en = nonempty(title['en']);
+        zh = nonempty(title['zh']);
+        if (en == null && zh == null || title.containsKey('zh') && zh == null ||
+            title.containsKey('en') && en == null || reservedTitle(en) || reservedTitle(zh)) {
+          continue;
+        }
+      }
+      result[id] = UiItem(id, en: en, zh: zh, path: path as String?,
+          hidden: !tab && row['hidden'] == true, icon: tab && ServerEntry.icons.containsKey(row['icon']) ? row['icon'] : null);
+      if (tab && result.length == 4) break;
+    }
+    return result;
+  }
+}
+
+bool uiPath(Object? path, String server) => path is String && localPath(path) &&
+    strictOrigin(server.replaceFirst(RegExp(r'/+$'), '') + path, server);
+
+class UiLayout {
+  static const meIds = {'upload', 'todos', 'saved', 'incoming', 'import'};
+  static const settingsIds = {'copies','language','lock_screen_talk','terms','connect_ai','audio_retention',
+    'clear_voiceprints','check_update','terms_of_service','progress'};
+  static const fixed = {...meIds,...settingsIds,'account','connect','logout','source','recorder',
+    'settings','permissions','phone_recording','version_licenses','privacy','interface'};
+  final List<UiItem> tabs;
+  final Map<String, UiItem> me, settings;
+  final String? fullscreen;
+  final bool preferWeb;
+  final List<int?> retention;
+  const UiLayout({this.tabs = const [], this.me = const {}, this.settings = const {},
+      this.fullscreen, this.preferWeb = false, this.retention = const []});
+
+  factory UiLayout.parse(Map data, String server) {
+    final full = data['fullscreen_web'], options = data['audio_retention_options'];
+    final path = full is Map ? full['path'] : null;
+    return UiLayout(
+      tabs: UiItem.parse(data['tabs'], server).values.toList(),
+      me: UiItem.parse(data['me_items'], server, ids: meIds),
+      settings: UiItem.parse(data['settings_items'], server, ids: settingsIds),
+      fullscreen: uiPath(path, server) ? path as String : null,
+      preferWeb: data['ui_mode'] == 'web',
+      retention: <int?>{if (options is List) for (final d in options)
+        if (d == null || d is int && d >= 0 && d <= 36500) d as int?}.toList(),
+    );
+  }
+
+  List<int?> orderedDays(List<int?> allowed) {
+    final order = retention.isEmpty ? const <int?>[null,90,30,0] : retention;
+    if (allowed.isEmpty) return order;
+    return {...order.where(allowed.contains), ...allowed}.toList();
+  }
+
+  Map<String, Object> toJson() => {
+    'tabs': tabs, 'me_items': me.values.toList(), 'settings_items': settings.values.toList(),
+    'audio_retention_options': retention, 'ui_mode': preferWeb ? 'web' : 'app',
+    if (fullscreen != null) 'fullscreen_web': {'path':fullscreen},
+  };
 }
