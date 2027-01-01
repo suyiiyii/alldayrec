@@ -334,7 +334,7 @@ void main() {
       await tester.pump();
       expect(count('progress'), waits(w) ? lessThanOrEqualTo(1) : greaterThan(0), reason: '$w');  // 0.05 s but at reopen and back
       expect(tile('Wi‑Fi 快传').onTap, isNull, reason: '$w');
-      expect(tile('解除绑定').onTap, isNull, reason: '$w');
+      expect(tile('移除这台设备').onTap, isNull, reason: '$w');
       final all = texts(), at = all.indexWhere((s) => s.startsWith('正在'));
       seen.add([all[at], all.skip(at + 1).firstWhere((s) => s.startsWith('第 ') || s.isEmpty)].join(' | '));  // the step, the line under the bar
     }
@@ -375,10 +375,10 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('unbinding is off from the tap to Bluetooth back, each step, said as for the transfer (#405 review)', (tester) async {
-    ListTile unbind() => tester.widget<ListTile>(find.ancestor(of: find.text('解除绑定'), matching: find.byType(ListTile)));
+  testWidgets('removing bean is off from the tap to Bluetooth back, each step, said as for the transfer (#405 review)', (tester) async {
+    ListTile removeTile() => tester.widget<ListTile>(find.ancestor(of: find.text('移除这台设备'), matching: find.byType(ListTile)));
     await open(tester, at: null, locale: const Locale('zh'));
-    expect(unbind().onTap, isNotNull);
+    expect(removeTile().onTap, isNotNull);
     for (final w in <Map<String, Object?>>[
       {'step': 'asked'}, {'step': 'hotspot'}, {'step': 'join', 'try': 1}, {'step': 'socket', 'try': 2}, {'step': 'transfer'},
       {'step': 'reopen', 'reopen': 1}, {'step': 'back', 'end': 'fail'},
@@ -386,13 +386,13 @@ void main() {
       step = w;
       await tester.pump(const Duration(seconds: 2));  // the 2 s status says the step
       await tester.pump();
-      expect(unbind().onTap, isNull, reason: '$w');
-      expect(find.text('正在取回录音豆里的录音，取完再解除'), findsOneWidget, reason: '$w');
+      expect(removeTile().onTap, isNull, reason: '$w');
+      expect(find.text('正在取回录音豆里的录音，取完再移除'), findsOneWidget, reason: '$w');
     }
     step = {'step': 'done', 'end': 'all', 's': 45, 'ms': 2000};
     await tester.pump(const Duration(seconds: 2));  // Bluetooth back: the 2 s status (no 0.05 s reads while it is waited for)
     await tester.pump();
-    expect(unbind().onTap, isNotNull);  // over: unbinding again
+    expect(removeTile().onTap, isNotNull);  // over: removing again
     await tester.pumpWidget(const SizedBox());
   });
 

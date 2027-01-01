@@ -422,24 +422,6 @@ abstract class AppLocalizations {
   /// **'加载失败，点重试'**
   String get pageLoadFailed;
 
-  /// No description provided for @unbindTitle.
-  ///
-  /// In zh, this message translates to:
-  /// **'解除绑定 {name}？'**
-  String unbindTitle(Object name);
-
-  /// No description provided for @unbindLinkedBody.
-  ///
-  /// In zh, this message translates to:
-  /// **'清除录音设备上所有手机的配对，录音仍留在设备上。'**
-  String get unbindLinkedBody;
-
-  /// No description provided for @unbindAwayBody.
-  ///
-  /// In zh, this message translates to:
-  /// **'离线时可仅从本机移除。'**
-  String get unbindAwayBody;
-
   /// No description provided for @unbindIosForget.
   ///
   /// In zh, this message translates to:
@@ -452,11 +434,59 @@ abstract class AppLocalizations {
   /// **'取消'**
   String get cancel;
 
-  /// No description provided for @unbind.
+  /// No description provided for @remove.
   ///
   /// In zh, this message translates to:
-  /// **'解除绑定'**
-  String get unbind;
+  /// **'移除'**
+  String get remove;
+
+  /// No description provided for @removeRecorder.
+  ///
+  /// In zh, this message translates to:
+  /// **'移除这台设备'**
+  String get removeRecorder;
+
+  /// No description provided for @removeRecorderSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'这台手机不再连接它，改用手机麦克风'**
+  String get removeRecorderSub;
+
+  /// No description provided for @removeRecorderTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'移除 {name}？'**
+  String removeRecorderTitle(Object name);
+
+  /// No description provided for @removeRecorderBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'这台手机将不再连接它，改用手机麦克风。设备里的录音不会删除，同账号的其他手机不受影响。\n\n如需重新配对或交给他人，长按录音豆按键 10 秒（进入绿灯呼吸配对模式）。'**
+  String get removeRecorderBody;
+
+  /// No description provided for @removeBeanBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'这台手机将不再连接这颗录音豆，改用手机麦克风。录音豆本身和里面未取回的录音都不会更改。'**
+  String get removeBeanBody;
+
+  /// No description provided for @resetPairing.
+  ///
+  /// In zh, this message translates to:
+  /// **'重置设备蓝牙配对'**
+  String get resetPairing;
+
+  /// No description provided for @resetPairingSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'仅在无法长按设备按键时使用：清除设备上的手机配对，保留设备里的录音'**
+  String get resetPairingSub;
+
+  /// No description provided for @resetPairingOffline.
+  ///
+  /// In zh, this message translates to:
+  /// **'连上录音设备后可用'**
+  String get resetPairingOffline;
 
   /// No description provided for @connectedCatchingUp.
   ///
@@ -625,18 +655,6 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'设备管理'**
   String get deviceManagement;
-
-  /// No description provided for @unbindAfterSync.
-  ///
-  /// In zh, this message translates to:
-  /// **'正在取回卡上的录音，取完再解除'**
-  String get unbindAfterSync;
-
-  /// No description provided for @unbindSub.
-  ///
-  /// In zh, this message translates to:
-  /// **'清除设备上的手机配对，保留设备里的录音'**
-  String get unbindSub;
 
   /// No description provided for @listenWaiting.
   ///
@@ -1159,18 +1177,6 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'无法连接这台录音设备。请确认它已绑定当前账号，或先在原账号解除绑定后重试。'**
   String get ownershipDenied;
-
-  /// No description provided for @localRemove.
-  ///
-  /// In zh, this message translates to:
-  /// **'仅从本机移除'**
-  String get localRemove;
-
-  /// No description provided for @localBody.
-  ///
-  /// In zh, this message translates to:
-  /// **'停止重连，保留设备配对、设备里的录音和本机待传队列。'**
-  String get localBody;
 
   /// No description provided for @clearPending.
   ///
@@ -2396,12 +2402,6 @@ abstract class AppLocalizations {
   /// **'只取这台手机还没有的部分'**
   String get beanSyncHelp;
 
-  /// No description provided for @beanUnbindSub.
-  ///
-  /// In zh, this message translates to:
-  /// **'这台手机不再连它，改用手机麦克风；录音豆本身什么也不改'**
-  String get beanUnbindSub;
-
   /// No description provided for @beanWifi.
   ///
   /// In zh, this message translates to:
@@ -2654,17 +2654,11 @@ abstract class AppLocalizations {
   /// **'Wi‑Fi 快传没成，已回到蓝牙'**
   String get wifiEndFail;
 
-  /// No description provided for @beanUnbindAfterSync.
+  /// No description provided for @beanRemoveAfterSync.
   ///
   /// In zh, this message translates to:
-  /// **'正在取回录音豆里的录音，取完再解除'**
-  String get beanUnbindAfterSync;
-
-  /// No description provided for @beanUnbindBody.
-  ///
-  /// In zh, this message translates to:
-  /// **'只是这台手机忘掉这颗录音豆、改用手机麦克风。录音豆本身什么也不改：按键照样录音，厂商 App 照常能连。还没取回的录音留在豆子里。'**
-  String get beanUnbindBody;
+  /// **'正在取回录音豆里的录音，取完再移除'**
+  String get beanRemoveAfterSync;
 
   /// No description provided for @linkError.
   ///
