@@ -30,13 +30,21 @@ TRANSPORT_MCUMGR = "mcumgr_smp"
 VALID_TRANSPORTS = (TRANSPORT_LEGACY, TRANSPORT_MCUMGR)
 MCUBOOT_DIR_NAME = "mcumgr_smp"
 
+# Explicit allowlist of pure-SMP model families allowed to fall back to mcumgr_smp when `transport` is omitted.
+# Legacy and dual-channel models (e.g. LR-R2C, LR-P1..P3, LR-N4, LR-X1) NEVER fall back to mcumgr_smp when
+# `transport` is omitted, even if no legacy package has been uploaded yet.
+SMP_DEFAULT_MODELS = frozenset({"LR-N6"})
+
+MAX_UPLOAD_BYTES = 16 * 1024 * 1024
+MAX_MANIFEST_BYTES = 256 * 1024
+MCUBOOT_MAX_IMAGE_BYTES = 16 * 1024 * 1024
+
 MCUBOOT_MAGIC = 0x96F3B83D
 MCUBOOT_MAGIC_BYTES = struct.pack("<I", MCUBOOT_MAGIC)
 MCUBOOT_HEADER_MIN_SIZE = 32
 MCUBOOT_TLV_INFO_MAGIC = 0x6907
 MCUBOOT_TLV_PROT_INFO_MAGIC = 0x6908
 MCUBOOT_TLV_SHA256 = 0x0010
-MCUBOOT_MAX_IMAGE_BYTES = 16 * 1024 * 1024
 
 
 def check(model: str, version: str | None = None):
@@ -50,6 +58,10 @@ def check_transport(transport: str | None) -> str | None:
     return transport
 
 
+def _is_smp_default_model(model: str) -> bool:
+    return model in SMP_DEFAULT_MODELS or any(model.startswith(f"{prefix}-") for prefix in SMP_DEFAULT_MODELS)
+
+
 def allowed(request: Request, notes: str):
     """Writes need the firmware token, and notes the people with the recorder can read: no issue numbers
     (lr_release.py's docstring says how to write them)."""
@@ -57,6 +69,22 @@ def allowed(request: Request, notes: str):
         raise HTTPException(403, "X-Firmware-Token required")
     if not notes.strip() or re.search(r"#\d", notes):
         raise HTTPException(400, "notes: what the people with the recorder notice, without issue numbers")
+
+
+async def _read_body_limited(request: Request) -> bytes:
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        try:
+            if int(cl) > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "firmware package exceeds size limit")
+        except ValueError:
+            pass
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf.extend(chunk)
+        if len(buf) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, "firmware package exceeds size limit")
+    return bytes(buf)
 
 
 def _walk_tlv_entries(data: bytes, start: int, end: int) -> list[tuple[int, bytes]]:
@@ -138,17 +166,105 @@ def parse_mcuboot_image(data: bytes) -> dict:
     }
 
 
-def _safe_zip_member(name: object) -> str:
+def _safe_zip_member(name: object, label: str = "manifest file path") -> str:
     if not isinstance(name, str) or not name or "\\" in name or name.startswith("/"):
-        raise HTTPException(400, "invalid MCUboot manifest file path")
+        raise HTTPException(400, f"invalid {label}")
     parts = PurePosixPath(name).parts
     if not parts or any(p in ("..", "", "/") for p in parts):
-        raise HTTPException(400, "invalid MCUboot manifest file path")
+        raise HTTPException(400, f"invalid {label}")
     return name
 
 
+def _validate_legacy_zip(zf: zipfile.ZipFile, names: set[str], manifest: dict) -> tuple[str, str, str, str | None]:
+    """Positive validation for Adafruit/Nordic legacy DFU zip (matches firmware/devkit/lr_dfu.py)."""
+    if "files" in manifest:
+        raise HTTPException(400, "ambiguous manifest: NCS files list requires transport=mcumgr_smp")
+    inner = manifest.get("manifest")
+    if not isinstance(inner, dict):
+        raise HTTPException(400, "legacy DFU manifest.json requires manifest.application")
+    app = inner.get("application")
+    if not isinstance(app, dict):
+        raise HTTPException(400, "legacy DFU manifest.json requires manifest.application")
+    bin_file = _safe_zip_member(app.get("bin_file"), "legacy DFU bin_file")
+    dat_file = _safe_zip_member(app.get("dat_file"), "legacy DFU dat_file")
+    if bin_file not in names or dat_file not in names:
+        raise HTTPException(400, "legacy DFU manifest bin_file or dat_file missing from zip")
+    bin_info = zf.getinfo(bin_file)
+    dat_info = zf.getinfo(dat_file)
+    if bin_info.file_size <= 0 or bin_info.file_size > MCUBOOT_MAX_IMAGE_BYTES:
+        raise HTTPException(400, "legacy DFU bin_file size invalid")
+    if dat_info.file_size <= 0 or dat_info.file_size > MAX_MANIFEST_BYTES:
+        raise HTTPException(400, "legacy DFU dat_file size invalid")
+    return TRANSPORT_LEGACY, "legacy_dfu_zip", "zip", None
+
+
+def _validate_mcuboot_zip(
+    zf: zipfile.ZipFile, names: set[str], manifest: dict, model: str, version: str
+) -> tuple[str, str, str, str]:
+    if "manifest" in manifest:
+        raise HTTPException(400, "ambiguous manifest: cannot combine legacy manifest with transport=mcumgr_smp")
+    if "format" in manifest and manifest["format"] != "mcuboot_zip":
+        raise HTTPException(400, "MCUboot zip manifest format must be mcuboot_zip")
+    if "model" in manifest and manifest["model"] != model:
+        raise HTTPException(400, "manifest model does not match query model")
+    if "version" in manifest and manifest["version"] != version:
+        raise HTTPException(400, "manifest version does not match query version")
+
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise HTTPException(400, "MCUboot manifest requires non-empty files list")
+    primary = [
+        f
+        for f in files
+        if isinstance(f, dict)
+        and not isinstance(f.get("image_index", 0), bool)
+        and f.get("image_index", 0) == 0
+    ]
+    if len(primary) != 1:
+        raise HTTPException(400, "MCUboot manifest requires exactly one image_index=0 entry")
+    entry = primary[0]
+    member = _safe_zip_member(entry.get("file"), "MCUboot manifest file path")
+    if member not in names:
+        raise HTTPException(400, f"MCUboot image {member} missing from zip")
+    info = zf.getinfo(member)
+    if info.file_size <= 0 or info.file_size > MCUBOOT_MAX_IMAGE_BYTES:
+        raise HTTPException(400, "MCUboot image size invalid")
+
+    # All three integrity fields are required on the primary MCUboot zip entry
+    if "size" not in entry or "sha256" not in entry or "mcuboot_hash" not in entry:
+        raise HTTPException(400, "MCUboot manifest primary entry requires size, sha256, and mcuboot_hash")
+
+    bin_bytes = zf.read(member)
+
+    size_val = entry["size"]
+    if isinstance(size_val, bool) or not isinstance(size_val, int) or size_val != len(bin_bytes):
+        raise HTTPException(400, "MCUboot manifest size mismatch")
+
+    sha_val = entry["sha256"]
+    if not isinstance(sha_val, str) or not HEX64.fullmatch(sha_val.lower()):
+        raise HTTPException(400, "MCUboot manifest sha256 invalid")
+    if not hmac.compare_digest(sha_val.lower(), hashlib.sha256(bin_bytes).hexdigest()):
+        raise HTTPException(400, "MCUboot manifest sha256 mismatch")
+
+    try:
+        parsed = parse_mcuboot_image(bin_bytes)
+    except ValueError as exc:
+        raise HTTPException(400, f"invalid MCUboot image: {exc}")
+
+    mh_val = entry["mcuboot_hash"]
+    if not isinstance(mh_val, str) or not HEX64.fullmatch(mh_val.lower()):
+        raise HTTPException(400, "MCUboot manifest mcuboot_hash invalid")
+    if not hmac.compare_digest(mh_val.lower(), parsed["mcuboot_hash"]):
+        raise HTTPException(400, "MCUboot manifest mcuboot_hash mismatch")
+
+    return TRANSPORT_MCUMGR, "mcuboot_zip", "zip", parsed["mcuboot_hash"]
+
+
 def _inspect_upload(body: bytes, model: str, version: str) -> tuple[str, str, str, str | None]:
-    """Identify upload package channel/format and verify MCUboot image integrity when applicable."""
+    """Identify upload package channel/format with positive validation for both legacy DFU and MCUboot SMP."""
+    if len(body) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "firmware package exceeds size limit")
+
     try:
         zf = zipfile.ZipFile(io.BytesIO(body))
     except zipfile.BadZipFile:
@@ -159,6 +275,9 @@ def _inspect_upload(body: bytes, model: str, version: str) -> tuple[str, str, st
             names = set(zf.namelist())
             if "manifest.json" not in names:
                 raise HTTPException(400, "not a DFU package (lr.sh pkg)")
+            manifest_info = zf.getinfo("manifest.json")
+            if manifest_info.file_size <= 0 or manifest_info.file_size > MAX_MANIFEST_BYTES:
+                raise HTTPException(400, "manifest.json exceeds size limit or is empty")
             try:
                 manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -168,56 +287,10 @@ def _inspect_upload(body: bytes, model: str, version: str) -> tuple[str, str, st
 
             m_transport = manifest.get("transport")
             if m_transport is None or m_transport == TRANSPORT_LEGACY:
-                return TRANSPORT_LEGACY, "legacy_dfu_zip", "zip", None
-            if m_transport != TRANSPORT_MCUMGR:
-                raise HTTPException(400, f"unsupported manifest transport: {m_transport}")
-
-            if "format" in manifest and manifest["format"] != "mcuboot_zip":
-                raise HTTPException(400, "MCUboot zip manifest format must be mcuboot_zip")
-            if "model" in manifest and manifest["model"] != model:
-                raise HTTPException(400, "manifest model does not match query model")
-            if "version" in manifest and manifest["version"] != version:
-                raise HTTPException(400, "manifest version does not match query version")
-
-            files = manifest.get("files")
-            if not isinstance(files, list) or not files:
-                raise HTTPException(400, "MCUboot manifest requires non-empty files list")
-            primary = [f for f in files if isinstance(f, dict) and f.get("image_index", 0) == 0]
-            if len(primary) != 1:
-                raise HTTPException(400, "MCUboot manifest requires exactly one image_index=0 entry")
-            entry = primary[0]
-            member = _safe_zip_member(entry.get("file"))
-            if member not in names:
-                raise HTTPException(400, f"MCUboot image {member} missing from zip")
-            info = zf.getinfo(member)
-            if info.file_size > MCUBOOT_MAX_IMAGE_BYTES:
-                raise HTTPException(400, "MCUboot image exceeds size limit")
-            bin_bytes = zf.read(member)
-
-            if "size" in entry:
-                size_val = entry["size"]
-                if isinstance(size_val, bool) or not isinstance(size_val, int) or size_val != len(bin_bytes):
-                    raise HTTPException(400, "MCUboot manifest size mismatch")
-            if "sha256" in entry:
-                sha_val = entry["sha256"]
-                if not isinstance(sha_val, str) or not HEX64.fullmatch(sha_val.lower()):
-                    raise HTTPException(400, "MCUboot manifest sha256 invalid")
-                if not hmac.compare_digest(sha_val.lower(), hashlib.sha256(bin_bytes).hexdigest()):
-                    raise HTTPException(400, "MCUboot manifest sha256 mismatch")
-
-            try:
-                parsed = parse_mcuboot_image(bin_bytes)
-            except ValueError as exc:
-                raise HTTPException(400, f"invalid MCUboot image: {exc}")
-
-            if "mcuboot_hash" in entry:
-                mh_val = entry["mcuboot_hash"]
-                if not isinstance(mh_val, str) or not HEX64.fullmatch(mh_val.lower()):
-                    raise HTTPException(400, "MCUboot manifest mcuboot_hash invalid")
-                if not hmac.compare_digest(mh_val.lower(), parsed["mcuboot_hash"]):
-                    raise HTTPException(400, "MCUboot manifest mcuboot_hash mismatch")
-
-            return TRANSPORT_MCUMGR, "mcuboot_zip", "zip", parsed["mcuboot_hash"]
+                return _validate_legacy_zip(zf, names, manifest)
+            if m_transport == TRANSPORT_MCUMGR:
+                return _validate_mcuboot_zip(zf, names, manifest, model, version)
+            raise HTTPException(400, f"unsupported manifest transport: {m_transport}")
 
     if body.startswith(MCUBOOT_MAGIC_BYTES):
         if len(body) > MCUBOOT_MAX_IMAGE_BYTES:
@@ -266,7 +339,11 @@ def _select_versions(model: str, transport: str | None) -> list[dict]:
     if transport is not None:
         return _list_channel(model, transport)
     legacy = _list_channel(model, TRANSPORT_LEGACY)
-    return legacy if legacy else _list_channel(model, TRANSPORT_MCUMGR)
+    if legacy:
+        return legacy
+    if _is_smp_default_model(model):
+        return _list_channel(model, TRANSPORT_MCUMGR)
+    return []
 
 
 @router.post("/api/firmware")
@@ -278,7 +355,7 @@ async def upload(request: Request, model: str, version: str, commit: str, built:
     check_transport(transport)
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or not commit.startswith(version.split("-")[1]):
         raise HTTPException(400, "commit: the full hash of the version's commit")
-    body = await request.body()
+    body = await _read_body_limited(request)
     detected_transport, fmt, ext, mcuboot_hash = _inspect_upload(body, model, version)
     if transport is not None and transport != detected_transport:
         raise HTTPException(400, f"package is {detected_transport}, not {transport}")
@@ -328,7 +405,12 @@ async def edit(request: Request, model: str, version: str, notes: str, transport
     allowed(request, notes)
     check(model, version)
     check_transport(transport)
-    candidates = [transport] if transport is not None else [TRANSPORT_LEGACY, TRANSPORT_MCUMGR]
+    if transport is not None:
+        candidates = [transport]
+    elif _is_smp_default_model(model):
+        candidates = [TRANSPORT_LEGACY, TRANSPORT_MCUMGR]
+    else:
+        candidates = [TRANSPORT_LEGACY]
     for ch in candidates:
         d = _channel_dir(model, ch)
         p = d / f"{version}.json"

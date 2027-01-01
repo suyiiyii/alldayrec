@@ -11,6 +11,7 @@
   "smp_constants": {
     "header_size": 8,
     "max_frame_size": 4096,
+    "min_first_upload_data_bytes": 32,
     "versions": {
       "v1": 0,
       "v2": 1
@@ -29,6 +30,12 @@
       "os_reset": 5,
       "image_state": 0,
       "image_upload": 1
+    },
+    "img_mgmt_error_codes": {
+      "no_tlvs": 4,
+      "hash_not_found": 8,
+      "invalid_offset": 20,
+      "invalid_hash": 24
     }
   },
   "mcuboot_constants": {
@@ -226,7 +233,8 @@
           "rc": 8
         }
       },
-      "cbor_hex": "a163657272a2627263086567726f757001"
+      "cbor_hex": "a163657272a2627263086567726f757001",
+      "note": "IMG_MGMT_ERR_HASH_NOT_FOUND (group=1, rc=8)"
     },
     {
       "name": "map_nested_image_state",
@@ -394,7 +402,8 @@
         }
       },
       "body_cbor_hex": "a5636c656e18cc636f666600637368615820bc91037603dfffd4b048d66c8a2e47c0ef865fc86b09b7a9ae16cb2d2b80b9d5646461746158403db8f3960000000020000000400000000000000001020300040000000000000011181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3ea65696d61676500",
-      "frame_hex": "0200008000010201a5636c656e18cc636f666600637368615820bc91037603dfffd4b048d66c8a2e47c0ef865fc86b09b7a9ae16cb2d2b80b9d5646461746158403db8f3960000000020000000400000000000000001020300040000000000000011181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3ea65696d61676500"
+      "frame_hex": "0200008000010201a5636c656e18cc636f666600637368615820bc91037603dfffd4b048d66c8a2e47c0ef865fc86b09b7a9ae16cb2d2b80b9d5646461746158403db8f3960000000020000000400000000000000001020300040000000000000011181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3ea65696d61676500",
+      "note": "off=0 carries >=32B MCUboot fixed header"
     },
     {
       "name": "image_upload_first_req_v2",
@@ -417,7 +426,8 @@
         }
       },
       "body_cbor_hex": "a5636c656e18cc636f666600637368615820bc91037603dfffd4b048d66c8a2e47c0ef865fc86b09b7a9ae16cb2d2b80b9d5646461746158403db8f3960000000020000000400000000000000001020300040000000000000011181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3ea65696d61676500",
-      "frame_hex": "0a00008000010201a5636c656e18cc636f666600637368615820bc91037603dfffd4b048d66c8a2e47c0ef865fc86b09b7a9ae16cb2d2b80b9d5646461746158403db8f3960000000020000000400000000000000001020300040000000000000011181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3ea65696d61676500"
+      "frame_hex": "0a00008000010201a5636c656e18cc636f666600637368615820bc91037603dfffd4b048d66c8a2e47c0ef865fc86b09b7a9ae16cb2d2b80b9d5646461746158403db8f3960000000020000000400000000000000001020300040000000000000011181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3ea65696d61676500",
+      "note": "off=0 carries >=32B MCUboot fixed header"
     },
     {
       "name": "image_upload_first_rsp_v2",
@@ -469,6 +479,56 @@
       "frame_hex": "0b00000700010301a1636f66661880"
     },
     {
+      "name": "image_upload_final_rsp_v2_match_true",
+      "ver": 1,
+      "op": 3,
+      "flags": 0,
+      "len": 14,
+      "group": 1,
+      "seq": 9,
+      "id": 1,
+      "body": {
+        "off": 204,
+        "match": true
+      },
+      "body_cbor_hex": "a2636f666618cc656d61746368f5",
+      "frame_hex": "0b00000e00010901a2636f666618cc656d61746368f5",
+      "note": "Final chunk verified by firmware (match=true); proceed to post-upload Image State Read"
+    },
+    {
+      "name": "image_upload_final_rsp_v2_match_false",
+      "ver": 1,
+      "op": 3,
+      "flags": 0,
+      "len": 14,
+      "group": 1,
+      "seq": 10,
+      "id": 1,
+      "body": {
+        "off": 204,
+        "match": false
+      },
+      "body_cbor_hex": "a2636f666618cc656d61746368f4",
+      "frame_hex": "0b00000e00010a01a2636f666618cc656d61746368f4",
+      "note": "Final chunk verification failed (match=false); MUST abort and MUST NOT send Image State Write or OS Reset"
+    },
+    {
+      "name": "image_upload_final_rsp_v2_match_omitted",
+      "ver": 1,
+      "op": 3,
+      "flags": 0,
+      "len": 7,
+      "group": 1,
+      "seq": 11,
+      "id": 1,
+      "body": {
+        "off": 204
+      },
+      "body_cbor_hex": "a1636f666618cc",
+      "frame_hex": "0b00000700010b01a1636f666618cc",
+      "note": "Final chunk response with match omitted; compatible with firmware without match check, proceed to Image State Read"
+    },
+    {
       "name": "image_upload_err_v1_rc",
       "ver": 0,
       "op": 3,
@@ -481,7 +541,8 @@
         "rc": 3
       },
       "body_cbor_hex": "a162726303",
-      "frame_hex": "0300000500010401a162726303"
+      "frame_hex": "0300000500010401a162726303",
+      "note": "SMP v1 MGMT_ERR_EINVAL (rc=3)"
     },
     {
       "name": "image_upload_err_v2_group_err",
@@ -495,11 +556,31 @@
       "body": {
         "err": {
           "group": 1,
-          "rc": 4
+          "rc": 20
         }
       },
-      "body_cbor_hex": "a163657272a2627263046567726f757001",
-      "frame_hex": "0b00001100010501a163657272a2627263046567726f757001"
+      "body_cbor_hex": "a163657272a2627263146567726f757001",
+      "frame_hex": "0b00001100010501a163657272a2627263146567726f757001",
+      "note": "NCS v2.7.0 img_mgmt.h: IMG_MGMT_ERR_INVALID_OFFSET (group=1, rc=20)"
+    },
+    {
+      "name": "image_upload_err_v2_invalid_hash",
+      "ver": 1,
+      "op": 3,
+      "flags": 0,
+      "len": 18,
+      "group": 1,
+      "seq": 12,
+      "id": 1,
+      "body": {
+        "err": {
+          "group": 1,
+          "rc": 24
+        }
+      },
+      "body_cbor_hex": "a163657272a262726318186567726f757001",
+      "frame_hex": "0b00001200010c01a163657272a262726318186567726f757001",
+      "note": "NCS v2.7.0 img_mgmt.h: IMG_MGMT_ERR_INVALID_HASH (group=1, rc=24)"
     },
     {
       "name": "image_state_write_test_req_v2",
@@ -517,7 +598,8 @@
         "confirm": false
       },
       "body_cbor_hex": "a2646861736858200c9e7963cb962e0ad0389283fb1f9d98e1365c84f80759de5f5d8ebf4518d65467636f6e6669726df4",
-      "frame_hex": "0a00003100010600a2646861736858200c9e7963cb962e0ad0389283fb1f9d98e1365c84f80759de5f5d8ebf4518d65467636f6e6669726df4"
+      "frame_hex": "0a00003100010600a2646861736858200c9e7963cb962e0ad0389283fb1f9d98e1365c84f80759de5f5d8ebf4518d65467636f6e6669726df4",
+      "note": "Default Test mode (confirm=false); new firmware self-confirms via boot_write_img_confirmed()"
     },
     {
       "name": "image_state_write_test_rsp_v2",
@@ -576,7 +658,8 @@
         "confirm": true
       },
       "body_cbor_hex": "a2646861736858200c9e7963cb962e0ad0389283fb1f9d98e1365c84f80759de5f5d8ebf4518d65467636f6e6669726df5",
-      "frame_hex": "0a00003100010700a2646861736858200c9e7963cb962e0ad0389283fb1f9d98e1365c84f80759de5f5d8ebf4518d65467636f6e6669726df5"
+      "frame_hex": "0a00003100010700a2646861736858200c9e7963cb962e0ad0389283fb1f9d98e1365c84f80759de5f5d8ebf4518d65467636f6e6669726df5",
+      "note": "Optional explicit confirm mode (not default OTA path)"
     },
     {
       "name": "os_reset_req_v1",
@@ -663,6 +746,41 @@
       "expected_error": "bad_frame",
       "chunks_hex": [
         "0900200000010100a0"
+      ]
+    }
+  ],
+  "write_fragmentation_vectors": [
+    {
+      "name": "uplink_mtu23_first_packet_min_32b_header",
+      "mtu": 23,
+      "att_payload": 20,
+      "min_first_data_bytes": 32,
+      "note": "off=0 must include >=32B MCUboot fixed header; assemble full SMP frame first then slice to 20B Write Without Response chunks (firmware requires CONFIG_MCUMGR_TRANSPORT_BT_REASSEMBLY=y)",
+      "frame_hex": "0a00006000010201a5636c656e18cc636f666600637368615820bc91037603dfffd4b048d66c8a2e47c0ef865fc86b09b7a9ae16cb2d2b80b9d5646461746158203db8f3960000000020000000400000000000000001020300040000000000000065696d61676500",
+      "write_chunks_hex": [
+        "0a00006000010201a5636c656e18cc636f666600",
+        "637368615820bc91037603dfffd4b048d66c8a2e",
+        "47c0ef865fc86b09b7a9ae16cb2d2b80b9d56464",
+        "61746158203db8f3960000000020000000400000",
+        "000000000001020300040000000000000065696d",
+        "61676500"
+      ]
+    },
+    {
+      "name": "uplink_mtu23_first_packet_64b",
+      "mtu": 23,
+      "att_payload": 20,
+      "min_first_data_bytes": 32,
+      "note": "image_upload_first_req_v2 sliced into 20B Write Without Response chunks for MTU=23",
+      "frame_hex": "0a00008000010201a5636c656e18cc636f666600637368615820bc91037603dfffd4b048d66c8a2e47c0ef865fc86b09b7a9ae16cb2d2b80b9d5646461746158403db8f3960000000020000000400000000000000001020300040000000000000011181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3ea65696d61676500",
+      "write_chunks_hex": [
+        "0a00008000010201a5636c656e18cc636f666600",
+        "637368615820bc91037603dfffd4b048d66c8a2e",
+        "47c0ef865fc86b09b7a9ae16cb2d2b80b9d56464",
+        "61746158403db8f3960000000020000000400000",
+        "000000000001020300040000000000000011181f",
+        "262d343b424950575e656c737a81888f969da4ab",
+        "b2b9c0c7ced5dce3ea65696d61676500"
       ]
     }
   ],

@@ -1038,13 +1038,13 @@ result_sig = Sign(board,  "LR1/R" || RESULT[0:53])
 
 双端 App 统一采用 **仓内自研轻量纯代码 SMP v1/v2 BLE 客户端（零新增第三方依赖）**，Android（Kotlin）与 iOS（Swift）各维护独立纯代码实现，并共用 `docs/test-vectors/mcumgr_smp_v1.json` 作为字节级黄金测试集。
 
-| 评估维度 | 仓内自研轻量纯代码 SMP v1/v2 客户端（已选定） | Nordic 官方库（`mcumgr-android` + `iOSMcuManagerLibrary`） |
+| 评估维度 | 仓内自研轻量纯代码 SMP v1/v2 客户端（已选定） | Nordic 官方库（`Android-nRF-Connect-Device-Manager` + `IOS-nRF-Connect-Device-Manager`） |
 |---|---|---|
-| **开源协议（License）** | **MIT**（与本仓一致，无传递依赖许可证义务） | BSD-3-Clause / Apache-2.0，且附带传递依赖（Android 侧引入 Jackson CBOR / SLF4J；iOS 侧引入 `SwiftCBOR`、`iOS-BLE-Library` 等） |
-| **F-Droid 合规性** | **0 新增第三方/闭源依赖**，纯源码可复现构建 | 无闭源二进制，但引入多条 Maven 传递依赖，增加 F-Droid 供应链审计与构建复现面 |
-| **iOS Privacy Manifest** | **0 新增 Required Reason API 声明**（仅复用已有的 CoreBluetooth / Foundation / CryptoKit） | 需逐一核查并合并上游 SwiftPM 依赖的 `PrivacyInfo.xcprivacy` 声明 |
-| **最低系统版本与 SDK 兼容** | 完全沿用现行基线（**iOS 15+ / Android `minSdk 29` / `targetSdk 37`**），无额外工具链风险 | 需随上游适配 Xcode 27.2 / Swift 6 并发检查与 Android `targetSdk 37` 及 Jackson R8 混淆规则 |
-| **包体增量** | **~15 KB**（仅实现 OTA 必需的确定性 CBOR 子集、8 B SMP 帧、Image/OS 3 条命令与 MCUboot TLV 校验） | **~1.5–3 MB**（打包完整 FS / Shell / Stats / Config / Log 等未用管理组与完整序列化框架） |
+| **开源协议（License）** | **MIT**（与本仓一致，无传递依赖许可证义务） | 双端主库均为 **Apache-2.0**；直接/传递依赖较多（Android 侧引入 Jackson CBOR / SLF4J 等；iOS 侧直接依赖 `SwiftCBOR` + `ZIPFoundation`） |
+| **F-Droid 合规性** | **0 新增第三方/闭源依赖**，纯源码（可复现构建将在 Wave M1 客户端实现中实证） | 无闭源二进制，但引入多条 Maven 传递依赖，增加 F-Droid 供应链审计与构建复现面 |
+| **iOS Privacy Manifest** | 目标 **0 新增 Required Reason API 声明**（仅复用既有 CoreBluetooth / Foundation / CryptoKit；Wave M1 客户端实现中逐项核验 `PrivacyInfo.xcprivacy`） | 需逐一核查并合并上游 SwiftPM 依赖（含 `ZIPFoundation` 等）的 `PrivacyInfo.xcprivacy` 声明 |
+| **最低系统版本与 SDK 兼容** | 沿用现行基线（**iOS 15+ / Android `minSdk 29` / `targetSdk 37`**），不额外抬高版本（Xcode 27.2 与 `targetSdk 37` 编译兼容性将在 Wave M1 客户端实现中实证） | 需随上游适配 Xcode 27.2 / Swift 6 并发检查与 Android `targetSdk 37` 及 Jackson R8 混淆规则 |
+| **包体增量（估算）** | **估算 ~15 KB**（仅实现 OTA 必需的确定性 CBOR 子集、8 B SMP 帧、Image/OS 3 条命令与 MCUboot TLV 校验） | **估算 ~1.5–3 MB**（打包完整 FS / Shell / Stats / Config / Log 等未用管理组与完整序列化/解压框架） |
 | **CI 确定性可测性** | **Linux CI（`StoreCheck` + JUnit + pytest）100% 离线确定性测试**：直接对共享测试向量与模拟外设状态机跑字节级回归 | 深度耦合平台 BLE 栈与上游回调对象，无真机环境下难以做完整字节级状态机回归 |
 | **工程维护边界** | 仅需 1 个 GATT 特征 + 8 B 帧头 + 3 条命令，每端约 500–800 行纯代码，冻结版 App 行为完全可控 | 冻结后若上游库在 R8/新系统版本踩坑无法热修 |
 
@@ -1090,10 +1090,14 @@ result_sig = Sign(board,  "LR1/R" || RESULT[0:53])
   4. 防御上限：若 `expected > 4096`，立即清空缓冲并判为 `bad_frame`。
   5. 继续追加直到 `buf.len == expected`；若 `buf.len > expected`（越界溢出），清空缓冲并判为 `bad_frame`。
   6. 帧收齐后解析 8 字节头与 `buf[8..expected]` CBOR 载荷，清空缓冲，并核对 `op` 为对应响应（`1` 或 `3`）、`group`、`id`、`seq` 与当前在途请求一致；序号失配的迟到帧丢弃并记日志。
-- **MTU 自适应 8 字节对齐分片（手机 → 设备）**：
+- **MTU 自适应 8 字节对齐与上行分片写（手机 → 设备）**：
   - 单次 ATT 写负载上限 `att_payload = max(20, negotiated_mtu - 3)`。
-  - `Image Upload` 优先使整帧 `8 + cbor_len <= att_payload`（单包直达，避免固件侧多包写重组竞态）：从 `att_payload` 扣除 8 B SMP 头及当前包的 CBOR 键/头开销后，**将 `data` 长度向下对齐到 8 字节整数倍**（`(budget // 8) * 8`，最小 8 字节；最后一片按剩余精确长度 `len(bin) - off` 发送），兼顾 MCUboot 4 B / 8 B Flash 写块对齐。
-  - 若某帧序列化总长大于 `att_payload`（例如 MTU = 23 下的首包 `Image Upload` 含 32 B `sha`），客户端必须按 `att_payload` 连续分片经 Write Without Response 发送，直到整帧发完再等待响应（iOS 遵循 `canSendWriteWithoutResponse` 流控，Android 按写回调/短间隔节流）。
+  - **首包头完整性硬约束（`off == 0`）**：NCS `zephyr_img_mgmt.c` 在处理 `off == 0` 首包时会直接解析 32 字节 MCUboot 固定 `image_header`，因此 **`off == 0` 的 `data` 长度必须至少为 32 字节**（在 `len(bin) >= 32` 时绝不允许发送 `< 32` B 的首包 `data`）。
+  - **先组整帧、再按 `att_payload` 切分写片**：
+    1. 计算当前上传包的 `data` 长度：在大 MTU 链路（`att_payload` 扣除 8 B SMP 头与 CBOR 封装开销后仍足够容纳目标块时），按 `(budget // 8) * 8` 向下对齐到 8 字节整数倍（`off == 0` 时下限 **32 B**，`off > 0` 时下限 **8 B**；最后一片按精确剩余长度 `len(bin) - off` 发送），兼顾 MCUboot 4 B / 8 B Flash 写块对齐与高吞吐单包直达；
+    2. 组装完整的序列化 SMP 请求帧（`8 B SMP Header + CBOR 载荷`）；
+    3. 按 `att_payload`（例如小 MTU=23 时 `att_payload = 20` B）将整帧顺序切分为连续的 Write Without Response 分片发送，直至整帧发完再等待响应（iOS 遵循 `canSendWriteWithoutResponse` 流控，Android 按写回调/短间隔节流）。
+  - **固件侧必开重组**：为保证小 MTU（如 23 B）下 `off == 0`（整帧 ≥ 100 B）等多片写请求可靠收齐，固件侧**必须启用 `CONFIG_MCUMGR_TRANSPORT_BT_REASSEMBLY=y`**，且传输缓冲区（`CONFIG_MCUMGR_TRANSPORT_NETBUF_SIZE`）不小于客户端单次上传帧上限（建议 ≥ 384 B）。
   - **超时**：普通命令等待响应 10 秒；`Image Upload` 首包（`off == 0`，可能触发 Slot 1 Flash 整区擦除）等待响应上限放宽至 **20 秒**。
 
 #### 4) CBOR 确定性子集（RFC 8949）与错误码兼容
@@ -1108,10 +1112,11 @@ result_sig = Sign(board,  "LR1/R" || RESULT[0:53])
   - 支持全部上述 Major 0/1/2/3/4/5/7 类型（含 `0xF7` `undefined` 映射为 `null`）；
   - **必须同时兼容不定长数组（`0x9F ... 0xFF`）与不定长映射（`0xBF ... 0xFF`）**：Zephyr NCS v2.7.0 的 `zcbor` 在未开启 canonical 模式时默认输出不定长容器，以 `0xFF` break 终止；
   - 忽略响应映射中不认识的扩展键，保证未来固件新增字段向后兼容。
-- **SMP v1 / v2 错误响应统一判定**：
+- **SMP v1 / v2 错误响应与末包 `match` 校验**：
   - 若顶层存在整数 `rc` 且 `rc != 0` → 视为 SMP 通用错误（`MGMT_ERR_*`，如 `3 = EINVAL`、`8 = ENOTSUP`、`9 = ECORRUPT`、`10 = EBUSY`）；
-  - 若顶层存在映射 `err` 且整数 `err.rc != 0` → 视为 SMP v2 组错误（记录 `err.group` 与 `err.rc`，如 `group=1, rc=4` 为 `IMG_MGMT_ERR_INVALID_OFFSET`，`rc=8` 为 `IMG_MGMT_ERR_INVALID_HASH`）；
-  - `rc == 0` 或两者均缺省视为成功。
+  - 若顶层存在映射 `err` 且整数 `err.rc != 0` → 视为 SMP v2 组错误（记录 `err.group` 与 `err.rc`；对齐 NCS v2.7.0 `img_mgmt.h` Image 组 `group=1` 常见枚举：`4 = NO_TLVS`、`8 = HASH_NOT_FOUND`、`20 = INVALID_OFFSET`、`24 = INVALID_HASH`）；
+  - `Image Upload` 末包（`off == len(bin)`）响应若包含布尔字段 **`match: false`** → 固件端镜像校验失败，客户端**必须立即中止报错，严禁继续执行 `Image State Write`（Test）或 `OS Reset`**；`match: true` 或缺省 `match`（兼容未开启固件端 match 检查的配置）则继续进入上传后 `Image State Read` 复查；
+  - `rc == 0` 或两者均缺省（且未返回 `match: false`）视为成功。
 
 ### 10.3 AB 双槽安全升级状态机
 
@@ -1120,9 +1125,9 @@ result_sig = Sign(board,  "LR1/R" || RESULT[0:53])
    - 核验 `slot == 0` 处于 `active == true` 且 `confirmed == true`（若当前仍在未确认测试态，中止升级避免破坏回滚状态）。
    - 若 `slot == 1` 已存在且 `bootable == true` 且 `hash == tlv_sha256`，可跳过上传直接进入步骤 4。
 3. **步骤 2 · `Image Upload`（支持断点续传）**：
-   - 首包 `off = 0` 携带 `image: 0`、`len: len(bin)`、`off: 0`、`sha: SHA256(bin)`（整文件 32 B 会话标识）、`data: chunk0`；
+   - 首包 `off = 0` 携带 `image: 0`、`len: len(bin)`、`off: 0`、`sha: SHA256(bin)`（整文件 32 B 会话标识）、`data: chunk0`（**`len(chunk0) >= 32`**，先组完整 SMP 帧再按 `ATT MTU - 3` 切分写片）；
    - 固件响应返回已落盘偏移 `off`（若固件已保留同一 `sha` 的部分上传，可能直接返回大于首包长度的 `off` 实现断点续传）；
-   - 后续包仅携带 `off` 与 `data`，始终以固件回传的 `off` 为下一片起点，直到 `off == len(bin)`；持续回调 `(sentBytes, totalBytes)` 进度；若固件返回非法 `off`（大于 `len` 或倒退死循环）或非零错误码，立即中止。
+   - 后续包仅携带 `off` 与 `data`，始终以固件回传的 `off` 为下一片起点，直到 `off == len(bin)`；持续回调 `(sentBytes, totalBytes)` 进度；若固件返回非法 `off`（大于 `len` 或倒退死循环）、非零错误码，或**末包响应返回 `match: false`**，立即中止并报错，绝不进入步骤 4 或步骤 5（`match` 为 `true` 或缺省时正常进入步骤 3）。
 4. **步骤 3 · 上传后复查 `Image State Read`**：重新查询槽位，必须核验 `slot == 1` 存在、`bootable == true` 且 `hash == tlv_sha256`（与待刷 `.bin` 的 `IMAGE_TLV_SHA256` 逐字节相等）；不符则立即中止，绝不标记 pending 或复位。
 5. **步骤 4 · `Image State Write`（强制默认 Test 模式）**：
    - 默认发送 `{"hash": slot1_hash, "confirm": false}`（**Test 模式**），响应核验 `slot == 1` 的 `pending == true` 且 `permanent != true`。
@@ -1182,7 +1187,7 @@ result_sig = Sign(board,  "LR1/R" || RESULT[0:53])
 }
 ```
 
-服务端入库与 App 刷机前均须校验：`file` 为安全相对路径且存在于 zip 中、`size` 与解压后字节数一致、`sha256` 与 `SHA256(bin)` 一致、`mcuboot_hash` 与解析所得 TLV `0x10` 摘要一致；若提供 `model` / `version` 则须与目标型号和版本一致。
+服务端入库与 App 刷机前均须**强制校验**主镜像条目（`image_index == 0`）同时具备并匹配以下全部字段（缺任一项或不匹配即拒收）：`file` 为安全相对路径且存在于 zip 中、`size`（必填）与解压后字节数一致、`sha256`（必填）与 `SHA256(bin)` 一致、`mcuboot_hash`（必填）与解析所得 TLV `0x10` 摘要一致；若提供 `model` / `version` 则须与目标型号和版本一致。同时服务端对上传请求体（上限 16 MiB）与 `manifest.json`（上限 256 KiB）实施大小保护。
 
 ### 10.5 App GATT 自动路由、防错闸门与服务端双通道 API
 
@@ -1199,19 +1204,19 @@ result_sig = Sign(board,  "LR1/R" || RESULT[0:53])
 
 #### 2) 服务端 `/api/firmware*` 双通道最小兼容契约
 
-- **双通道独立落盘（同型号同 commit 零冲突共存）**：
-  - Legacy DFU `.zip`（`manifest.json` 无 `transport` 或为 `"legacy_dfu"`）：继续落盘 `DATA/firmware/<model>/{version}.zip` 与 `{version}.json`；
-  - MCUboot SMP `.zip` 或签名 `.bin`：校验魔数 `0x96f3b83d` 与 TLV `0x10` SHA-256 后，落盘至独立子目录 `DATA/firmware/<model>/mcumgr_smp/{version}.{zip|bin}` 与 `{version}.json`。旧版服务端与旧版扫描逻辑绝不会误读子目录。
+- **双通道正向识别与独立落盘（同型号同 commit 零冲突共存）**：
+  - **Legacy DFU `.zip`**（正向校验）：`manifest.json` 必须满足传统 Adafruit/Nordic DFU 格式（`manifest.application` 存在且含 `bin_file`、`dat_file`，对应成员实际存在于 ZIP 中，不含顶层 `files` 且 `transport` 为缺省或 `"legacy_dfu"`），继续落盘 `DATA/firmware/<model>/{version}.zip` 与 `{version}.json`；缺少 `transport` 的 NCS 原生 `files` 清单或混合/未知格式一律拒收（`400`），防止误入 `legacy_dfu` 通道；
+  - **MCUboot SMP `.zip` 或签名 `.bin`**：`.zip` 须显式声明 `"transport": "mcumgr_smp"` 且主镜像条目必填并核对 `size`、`sha256`、`mcuboot_hash`（缺任一项返 `400`）；原始 `.bin` 与 `.zip` 内镜像均须通过魔数 `0x96f3b83d` 与 TLV `0x10` SHA-256 校验，落盘至独立子目录 `DATA/firmware/<model>/mcumgr_smp/{version}.{zip|bin}` 与 `{version}.json`。旧版服务端与旧版扫描逻辑绝不会误读子目录。
 - **元数据字段（100% 保留原有字段，向后兼容读取旧 `.json` 时自动补齐缺省字段）**：
   - 原有字段不变：`model`、`version`、`commit`、`built`、`notes`、`size`、`sha256`、`uploaded`；
   - `legacy_dfu` 新增：`"transport": "legacy_dfu"`、`"format": "legacy_dfu_zip"`、`"download_path": "/api/firmware/{model}/{version}.zip"`；
   - `mcumgr_smp` 新增：`"transport": "mcumgr_smp"`、`"format": "mcuboot_zip" | "mcuboot_bin"`、`"download_path": "/api/firmware/{model}/mcumgr_smp/{version}.{zip|bin}"`、`"mcuboot_hash": "<64 lowercase hex>"`。
 - **接口与兼容路由规则**：
-  - `POST /api/firmware?model=...&version=...&commit=...&built=...&notes=...[&transport=legacy_dfu|mcumgr_smp]`：自动识别 Legacy `.zip`、MCUboot `.zip` 与 MCUboot 原始 `.bin`；若显式传 `transport` 且与包体不符返回 `400`；损坏/魔数错误/截断/SHA-256 不符的 MCUboot 包返回 `400`。
+  - `POST /api/firmware?model=...&version=...&commit=...&built=...&notes=...[&transport=legacy_dfu|mcumgr_smp]`：正向识别 Legacy `.zip`、MCUboot `.zip` 与 MCUboot 原始 `.bin`；请求体上限 16 MiB、`manifest.json` 上限 256 KiB；若显式传 `transport` 且与包体不符、或清单缺必填字段/镜像损坏/魔数错误/截断/SHA-256 不符，一律返回 `400`。
   - `GET /api/firmware?model=X[&transport=legacy_dfu|mcumgr_smp]` 与 `GET /api/firmware/latest?model=X[&transport=legacy_dfu|mcumgr_smp]`：
     - 非法 `transport` 返回 `400`；
     - 显式传入 `transport` 时，严格只返回对应通道的版本列表或最新版本（无包时列表返回 `[]`、`latest` 返回 `404`）；
-    - **省略 `transport`（兼容旧 1.9.x App）**：若该 `model` 存在 `legacy_dfu` 包，**仅返回 `legacy_dfu` 视图**（确保现役 `LR-R2C` / `LR-P1` / `LR-N4` 绝不误拿 MCUboot 包）；仅当该 `model` 没有任何 `legacy_dfu` 包、只有 `mcumgr_smp` 包时（如未来 `LR-N6`），才返回 `mcumgr_smp` 视图。
+    - **省略 `transport`（兼容旧 1.9.x App）**：采用**显式纯 SMP 型号白名单**（服务端 `SMP_DEFAULT_MODELS = {"LR-N6"}`，含 `LR-N6-*` 系列）。对 `LR-R2C` / `LR-P1` / `LR-P2` / `LR-P3` / `LR-N4` / `LR-X1` 等旧/混用型号，省略 `transport` 时**只查 `legacy_dfu`**（即便该型号尚未上传旧包、已先上传 SMP 包，也严格返回 `[]` / `404`，绝不把 MCUboot 包暴露给旧 1.9.x App；新版 App 显式传 `transport=mcumgr_smp` 正常获取）；仅当型号在纯 SMP 白名单内且无 `legacy_dfu` 包时，省略 `transport` 才回退返回 `mcumgr_smp`。
   - `GET /api/firmware/{model}/{version}.zip`：现役 Legacy DFU 下载路由保持不变。
   - `GET /api/firmware/{model}/mcumgr_smp/{version}.{ext}`：新增 MCUboot SMP 下载路由，`ext` 仅允许 `zip` / `bin`（其他返回 `400`，包不存在返回 `404`）。
-  - `PATCH /api/firmware/{model}/{version}?notes=...[&transport=legacy_dfu|mcumgr_smp]`：支持可选 `transport` 修改对应通道的 release notes（省略时优先 `legacy_dfu`，不存在时回退 `mcumgr_smp`）。
+  - `PATCH /api/firmware/{model}/{version}?notes=...[&transport=legacy_dfu|mcumgr_smp]`：支持可选 `transport` 修改对应通道的 release notes（省略时仅针对 `legacy_dfu`，纯 SMP 白名单型号无旧包时回退 `mcumgr_smp`）。
