@@ -236,8 +236,8 @@ type: reference
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `GET` | Tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | — |
-| `PUT` | Update tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | body: JSON object |
+| `GET` | Tenant's original audio retention policy: null/'forever' (default) or an allowed day count. | — |
+| `PUT` | Update tenant's original audio retention policy: null/'forever' (default) or an allowed day count. | body: JSON object |
 
 ### `/api/timezone`
 
