@@ -76,6 +76,7 @@ def device_status(device: str, st: PipelineState) -> dict:
             "rate": round(rate, 1) if rate else None, "eta_s": round(left / rate) if rate and rate > 0.1 and left > 30 else None,
             "last_speech": st.last_speech.isoformat(timespec="seconds") if st.last_speech else None,
             "refine": st.refine, "conversation": st.conversation, "drafting": st.drafting, "draft": st.draft,
+            **({"draft_paused": True} if st.draft_paused and not auth.hide_operator_diagnostics() else {}),
             "seg_emb_failed": st.seg_emb_failed,  # pieces whose segment voiceprints were not kept (logged)
             "standby": None,  # keep the field for older clients; every device transcribes its own speech
             "analyzing": st.analyzing,  # the live analysis is running
@@ -133,8 +134,7 @@ def status() -> dict:
             for bucket in d["late"].values():
                 bucket.pop("note", None)
     else:
-        diagnostics = {"balance": db.balance("stepfun"), "commit": state["commit"], "engine": asr.ENGINE,
-                       "draft_engine": asr.DRAFT_ENGINE, "fallback_engine": asr.ENGINE_FALLBACK or None}
+        diagnostics = {"balance": db.balance("stepfun"), "commit": state["commit"], **asr.diagnostics()}
     top = max(ds, key=lambda d: d["audio_end"] or "", default={"device": None, "audio_end": None, "behind_s": None, "done_to": None,
                                                                  "last_speech": None, "refine": None, "conversation": None, "latency_s": None,
                                                                  "latency_med_s": None, "final_latency_s": None})

@@ -55,6 +55,7 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("GET", "/api/upgrades", "upgrades"),
     ("GET", "/api/client-config", "client_config"),
     ("GET", "/api/app-setup", "app_setup"),
+    ("POST", "/api/asr/test", "test_asr"),
     ("GET", "/api/events", "events"),
     ("GET", "/api/live", "live_now"),
     ("POST", "/api/live/{device}", "live_ask"),

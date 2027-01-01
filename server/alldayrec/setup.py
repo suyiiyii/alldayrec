@@ -214,7 +214,12 @@ async def report(port: int, diagnose: bool) -> dict:
     result = {"status": status, "port": port, "bind": LOCAL if status == "setup" else host,
               "key_configured": bool(key)}
     if diagnose:
-        from alldayrec import addresses
+        from alldayrec import addresses, asr
+        if asr.OPENAI in asr.engines():
+            try:
+                result["asr"] = await asr.compatible().probe()
+            except asr.ASRError as error:
+                result["asr"] = dict(ok=False, error=error.kind, hint=error.user_hint)
         bind = result["bind"]
         result["network"] = "loopback" if bind in tenant.LOOPBACK_HOSTS else "network"
         result["interfaces"] = sorted({a["kind"] for a in addresses.pick(addresses.interfaces(), bind)})
