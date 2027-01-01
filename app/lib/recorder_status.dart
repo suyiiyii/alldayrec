@@ -535,6 +535,9 @@ int pauseLeftMin(Map status) {
   return left > 0 ? (left / 60000).ceil() : 0;
 }
 
+/// A `linkError`'s details for a link that was refused (Ownership.kt, TenantCertAuth.swift: deniedCode).
+const deniedLinks = {'permission_denied', 'accountUnverified', 'otherOwner'};
+
 /// What the native side says as a code and its values (a map with `code`: the link's state, the upload's note,
 /// the last catch-up, a firmware update's step, a method-channel error; Ble.kt and Ble.swift,
 /// RecorderService.kt and Recorder.swift, Dfu.kt and DfuRun.swift), in words in the app's language. Anything else is a
@@ -571,9 +574,11 @@ String nativeText(BuildContext context, Object? v, {bool managed = false}) {
     'connected' => l.linkConnected,
     'beanIdle' => l.linkBeanIdle,
     'beanWifi' => l.linkBeanWifi,
-    'permission_denied' => l.ownershipDenied,
+    'permission_denied' => l.recorderUnreachable,
+    'accountUnverified' => l.accountUnverified,
+    'otherOwner' => l.ownershipDenied,
     'uncertain' => l.clearPending,
-    'linkError' => detail == 'permission_denied' ? l.ownershipDenied : l.linkError(detail),
+    'linkError' => deniedLinks.contains(detail) ? nativeText(context, {'code': detail}) : l.linkError(detail),
     'synced' => l.lastSynced(time('at'), v['kb']),
     'beanWifiRecording' => l.beanWifiRecording,
     'beanWifiPhoneOff' => l.beanWifiPhoneOff,

@@ -2,10 +2,10 @@
 <!-- Any language but Chinese (res/values-zh), as the Flutter side (lib/l10n, main.dart appLocale). The rest is the
      foreground notification (RecorderService.notice), worded as lib/l10n/app_en.arb words the same codes. -->
 <resources>
-    <string name="recorder_certificate_missing">No valid recorder certificate. Connect to your server and sign in again.</string>
-    <string name="recorder_transfer_title">Transfer recorder?</string>
-    <string name="recorder_transfer_message">Check that %1$s is the recorder in your hand. Transferring it to this account permanently deletes all recordings on the recorder.</string>
-    <string name="recorder_transfer_accept">Erase and transfer</string>
+    <string name="recorder_certificate_missing">Can\'t verify your account right now. Connect to the internet and try again, or sign in again.</string>
+    <string name="recorder_transfer_title">Erase and use this recorder?</string>
+    <string name="recorder_transfer_message">Make sure %1$s is in your hand. Continuing permanently erases all recordings on this recorder. Any recordings not yet uploaded will be lost forever.</string>
+    <string name="recorder_transfer_accept">Erase and use</string>
     <string name="tile_disconnected">Connect recorder</string>
     <string name="tile_start">Start recording</string>
     <string name="tile_stop">Stop recording</string>
@@ -22,7 +22,7 @@
     <string name="link_away">The recorder is away and records offline; it catches up when back</string>
     <string name="link_away_since">The recorder is away and records offline (last connected %1$s); it catches up when back</string>
     <string name="link_connecting">Connecting to the recorder</string>
-    <string name="link_mtu">Connected, negotiating the packet size</string>
+    <string name="link_mtu">Connecting…</string>
     <string name="link_pairing">Pairing</string>
     <string name="link_pairing_failed">Pairing did not finish, retrying in 30 s</string>
     <string name="link_services">Reading the recorder\'s services</string>
@@ -34,6 +34,8 @@
     <string name="link_bean_idle">Bean connected · not recording</string>
     <string name="link_bean_wifi">Fetching over the bean\'s Wi-Fi</string>
     <string name="link_error">Recorder error: %1$s</string>
+    <string name="link_denied">Couldn\'t connect to this recorder. Make sure it is on and near your phone, then try again.</string>
+    <string name="link_other_owner">Cannot connect to this recorder. Make sure it belongs to your current account, or hold the recorder button for 10 seconds and try again.</string>
     <string name="note_rejected">Undecodable audio kept separately on this phone</string>
     <string name="note_upload_failed">Upload failed: %1$s</string>
     <string name="note_end_failed">End signal failed: %1$s</string>

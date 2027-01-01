@@ -237,7 +237,7 @@ class _FindRecordersPageState extends State<FindRecordersPage> {
     final subParts = <String>[
       if (alias != null) name,
       statusLabel,
-      if (!gone && d['address'] != null) '$near ($rssi dBm)',
+      if (!gone && d['address'] != null) near,
       if (!gone && adv.isNotEmpty) adv,
     ];
 

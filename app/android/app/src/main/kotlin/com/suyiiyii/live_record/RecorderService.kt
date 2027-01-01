@@ -396,7 +396,12 @@ class RecorderService : Service() {
                 "encrypting" -> s(R.string.link_encrypting)
                 "beanIdle" -> s(R.string.link_bean_idle)
                 "beanWifi" -> s(R.string.link_bean_wifi)
-                "linkError" -> s(R.string.link_error, v["detail"])
+                "linkError" -> when (v["detail"]) {  // Ownership.deniedCode
+                    "accountUnverified" -> s(R.string.recorder_certificate_missing)
+                    "otherOwner" -> s(R.string.link_other_owner)
+                    "permission_denied" -> s(R.string.link_denied)
+                    else -> s(R.string.link_error, v["detail"])
+                }
                 "rejected" -> s(R.string.note_rejected)
                 "uploadFailed" -> s(R.string.note_upload_failed, v["detail"])
                 "endFailed" -> s(R.string.note_end_failed, v["detail"])

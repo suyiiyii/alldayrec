@@ -397,8 +397,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get updateTakesMinutes => '升级要几分钟：手机放在录音设备旁边，别关 App；期间不录音也不同步';
 
   @override
-  String get updateFailedHelp =>
-      '中途失败、录音设备不见了：插 USB 用 lr.sh flash 刷（升级模式下的录音设备换了地址，再点升级连不上）';
+  String get updateFailedHelp => '中途失败、录音设备不见了：再点升级也连不上，请连接电脑按官网教程通过 USB 恢复';
 
   @override
   String get startUpdate => '开始升级';
@@ -478,8 +477,7 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get lrP1UsbOnly =>
-      'LR-P1 只能插 USB 升级：lr.sh flash promicro（蓝牙升级中途一断，只能插 USB 救回）';
+  String get lrP1UsbOnly => 'LR-P1 只能通过 USB 升级，请连接电脑按官网教程操作（蓝牙升级中途断开，也用这个办法恢复）';
 
   @override
   String get updateToLatest => '升级到最新版本';
@@ -632,7 +630,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get pairConfirmV2 =>
-      '请核对设备名。绑定后这台录音设备将归属当前账号，其他账号无法连接。若以后换绑到新账号，会先请你确认，再清除设备内的旧录音。';
+      '请核对设备名。这台录音设备将绑定到当前账号，其他账号无法连接。若以后换绑到新账号，会先请你确认，再清除设备内的旧录音。';
 
   @override
   String get pairConfirm => '请核对设备名。将通过普通蓝牙配对并连接使用，无需额外账号验证。';
@@ -644,7 +642,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get sameName => '发现同名设备，请分开后重扫';
 
   @override
-  String get ownershipDenied => '无法连接这台录音设备。请确认它已绑定当前账号，或先在原账号解除绑定后重试。';
+  String get ownershipDenied => '无法连接这台录音设备。请确认它已绑定当前账号，或长按录音豆按键 10 秒后重试。';
+
+  @override
+  String get accountUnverified => '暂时无法验证账号，请联网重试。仍无法连接时，请重新登录。';
+
+  @override
+  String get recorderUnreachable => '没有连上这台录音设备。请确认它已开机并在手机附近，然后重试。';
 
   @override
   String get clearPending => '设备尚未确认清除配对，请靠近设备后重试';
@@ -868,7 +872,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get deviceName => '设备名';
 
   @override
-  String get deviceNameHelp => '取自系统设置里的手机名称；BLE 录音硬件的音频按硬件名上传';
+  String get deviceNameHelp => '取自系统设置里的手机名称；连接录音设备时，将使用录音设备名称';
 
   @override
   String get recordingSection => '录音';
@@ -944,11 +948,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get copiesFull => '录音写入失败。请腾出空间后重新开始录音。待上传录音已保留。';
 
   @override
-  String get dfuUsbRequired => '当前引导程序版本需通过 USB 更新';
+  String get dfuUsbRequired => '当前设备版本需用电脑连接 USB 更新';
 
   @override
-  String get dfuBootUnknown =>
-      '无法读取引导程序版本。0.6.0 的蓝牙更新可能卡在 0%，只能用 USB 恢复。建议取消并通过 USB 更新。';
+  String get dfuBootUnknown => '无法读取设备版本，蓝牙更新可能卡住，建议取消并通过电脑 USB 更新';
 
   @override
   String get localNetworkDenied => '请在系统设置中允许附近设备权限，以连接局域网服务器。';
@@ -966,7 +969,7 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get pieceLength => '切片长度（服务端下发）';
+  String get pieceLength => '录音分段时长';
 
   @override
   String piecesIos(Object foreground, Object background) {
@@ -1155,7 +1158,7 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get updateUnauthorized => '服务器不认这次登录（401）：重新扫码登录后再试';
+  String get updateUnauthorized => '登录已失效，请重新扫码登录后再试';
 
   @override
   String get updateNoApk => '服务器上还没有安卓安装包';
@@ -1254,7 +1257,7 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get linkMtu => '已连接，协商包长';
+  String get linkMtu => '正在连接…';
 
   @override
   String get linkPairing => '正在配对';
@@ -1582,7 +1585,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String dfuFailed(Object why) {
-    return '升级失败：$why（录音设备还在就再试一次，不见了就插 USB 用 lr.sh flash 刷）';
+    return '升级失败：$why（录音设备还在就再试一次，不见了就请连接电脑按官网教程通过 USB 恢复）';
   }
 
   @override
@@ -1663,7 +1666,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get errSha256 => '固件下载不完整，再试一次';
 
   @override
-  String get errTransportMismatch => '固件通道与录音设备不匹配，无法刷入，请刷新固件列表后重试';
+  String get errTransportMismatch => '当前固件包不适用于这台设备，请刷新后重试';
 
   @override
   String errZip(Object detail) {
@@ -1784,7 +1787,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get audioFailed => '没能导出音频，稍后再试';
 
   @override
-  String get findRecorders => '查找周边LR录音豆';
+  String get findRecorders => '查找附近其他设备';
+
+  @override
+  String get findNearbyRecorders => '查找附近设备';
 
   @override
   String get findRecordersSub => '列出附近设备，点响定位并设置别名';
@@ -1820,7 +1826,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get findConnectedHere => '当前已连接';
 
   @override
-  String get findRecorderAction => '寻找LR录音豆';
+  String get findRecorderAction => '让设备响一下';
 
   @override
   String get findRecorderSub => '蜂鸣并红绿爆闪，按豆子按键也可立即静音';
@@ -1838,7 +1844,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get aliasSaved => '已更新别名';
 
   @override
-  String get errFindUnsupported => '这台设备的固件暂不支持寻找功能，请先升级固件';
+  String get errFindUnsupported => '这台设备的固件暂不支持响铃，请先升级固件';
 
   @override
   String get errFindNotFound => '附近未找到该设备，请靠近后重试';
@@ -1856,7 +1862,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get errFindBluetoothOff => '请先打开手机蓝牙';
 
   @override
-  String get beanBleSlowTitle => '蓝牙受限，约 0.67×';
+  String get beanBleSlowTitle => '当前蓝牙传输较慢';
 
   @override
   String get beanBleSlowBody =>
@@ -1942,14 +1948,14 @@ class AppLocalizationsZh extends AppLocalizations {
   String get clearVoiceprintsTitle => '清除声纹库';
 
   @override
-  String get clearVoiceprintsSub => '删除所有已学习的声纹特征与声音切片；人物档案、联系人与文字转写会完整保留。';
+  String get clearVoiceprintsSub => '删除所有已学习的说话人声音特征和声音样本；人物档案、联系人与文字转写会完整保留。';
 
   @override
   String get clearVoiceprintsConfirmTitle => '清除全部声纹？';
 
   @override
   String get clearVoiceprintsConfirmBody =>
-      '将立即永久删除当前账号下所有声纹向量与声音切片，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。';
+      '将立即永久删除当前账号下所有已学习的说话人声音特征和声音样本，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。';
 
   @override
   String get clearVoiceprintsAction => '确认清除';
@@ -2109,7 +2115,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get phoneRecording => '手机录音参数';
 
   @override
-  String get phoneRecordingSub => '设备名、切片长度';
+  String get phoneRecordingSub => '设备名、录音分段时长';
 
   @override
   String get otherDevices => '其他设备与日志';
@@ -2213,7 +2219,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get beanSyncMore => '取回录音豆录下而这台手机还没有的部分：正在录的文件边录边补，已经录完的文件在豆子停录后补传。';
 
   @override
-  String get manageHelp => '「寻找LR录音豆」让它蜂鸣并红绿闪灯，按一下它的按键就静音。别名只存在这台手机上。';
+  String get manageHelp => '「让设备响一下」会让它蜂鸣并红绿闪灯，按一下它的按键就静音。别名只存在这台手机上。';
 
   @override
   String get beanWifiHelp =>

@@ -123,11 +123,11 @@ enum Ble {
     let text: String, fields: [String: Any]
     switch error as? TenantAuthError {
     case .rejected(let status, let failed)?:
-      text = status == 8 ? "这个录音设备属于另一个账号，没有连接" : "录音设备拒绝了归属验证（状态 \(status)，步骤 \(failed)）"
+      text = status == 8 ? "这个录音设备属于另一个账号，没有连接" : "录音设备拒绝了账号验证（状态 \(status)，步骤 \(failed)）"
       fields = ["status": status, "failedType": failed]
-    case .noCertificate?: (text, fields) = ("手机上没有当前账号的设备证书，也没能从服务器取到：联网后再连一次", ["reason": "no_certificate"])
+    case .noCertificate?: (text, fields) = ("暂时无法验证账号，请联网重试。仍无法连接时，请重新登录。", ["reason": "no_certificate"])
     case .notConfirmed?: (text, fields) = ("录音设备等待重新绑定，没有得到确认", ["reason": "not_confirmed"])
-    case nil: (text, fields) = ("归属验证没有完成", ["reason": "incomplete"])
+    case nil: (text, fields) = ("账号验证没有完成", ["reason": "incomplete"])
     }
     DeviceLog.app(tag(name), "tenant_auth", text, level: "warn", fields: fields)
   }
@@ -599,6 +599,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private var restored: [CBPeripheral] = []
   private var checking = false
   private var trial: Inbox<Bool>?
+  @Shared private var refusal: Error? = nil  // why the session ended before the commit
   private let auth = Inbox<Data>()
   private var disconnected = Inbox<Bool>()
   private var authTimeout: Double?
@@ -619,7 +620,11 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       stop()
     }
     q.sync { central = CBCentralManager(delegate: self, queue: q) }
-    try requireOwnership(result.poll(240) == true)  // a v2 recorder of another account may erase first
+    guard result.poll(240) == true else {  // a v2 recorder of another account may erase first
+      // The recorder drops the link right after its refusal: let the session read what it said.
+      if one.lock(before: Date(timeIntervalSinceNow: 2)) { one.unlock() }
+      throw refusal ?? OwnershipError.denied
+    }
   }
 
   private func prove(_ c: Conn, _ access: Ownership) throws -> Data {
@@ -1000,7 +1005,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
           checking = false
           guard on, conn == nil else { return }
           peripheral = nil
-          state = matched ? ["code": "linkError", "detail": "permission_denied"] : awayState
+          state = matched ? ["code": "linkError", "detail": deniedCode(error)] : awayState
           syncRepairProbe()
           if !repair { q.asyncAfter(deadline: .now() + 20) { [self] in
             if on && peripheral == nil && conn == nil && !repairProbe.scanning && repairCandidate == nil { find() }
@@ -1244,7 +1249,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         try requireOwnership(a?.properties.contains([.indicate, .write]) == true && b?.properties.contains(.write) == true)
         try subscribe(p, Ble.auth)
         pairingFailed = true  // set first: a refusal ends with the recorder dropping the link (gone())
-        try step(adding ? "pairingDialog" : "encrypting", "验证归属并建立加密连接") {
+        try step(adding ? "pairingDialog" : "encrypting", "验证账号并建立加密连接") {
           let result = try prove(p, access), outcome = Int(result[1])
           try access.commit(result)
           let what = ["录音设备认出了这个账号", "录音设备已归这个账号", "录音设备重新配对，原有录音都在", "录音设备换到这个账号，旧录音已清除"]
@@ -1386,6 +1391,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     } catch is Gone {
     } catch {
       if !access.committed {
+        refusal = error
         q.sync {
           // The recorder drops the link right after its refusal: gone() may have been here first. What it said still
           // counts for the bound recorder.
@@ -1401,7 +1407,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             }
           }
           guard alive(p) else { return }
-          state = ["code": "linkError", "detail": "permission_denied"]
+          state = ["code": "linkError", "detail": deniedCode(error)]
           central?.cancelPeripheralConnection(p.p)
         }
         return

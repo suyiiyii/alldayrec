@@ -409,7 +409,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get updateFailedHelp =>
-      'If it fails midway and the recorder is gone: plug in USB and flash it with lr.sh flash (in update mode the recorder has another address, so tapping update again can\'t reach it)';
+      'If it fails midway and the recorder is gone, tapping update again can\'t reach it: connect it to a computer and recover it over USB, following the guide on our website';
 
   @override
   String get startUpdate => 'Start update';
@@ -492,7 +492,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get lrP1UsbOnly =>
-      'LR-P1 updates over USB only: lr.sh flash promicro (a Bluetooth update cut off midway can only be rescued over USB)';
+      'LR-P1 updates over USB only: connect it to a computer and follow the guide on our website (do the same to recover it if a Bluetooth update was cut off midway)';
 
   @override
   String get updateToLatest => 'Update to the latest version';
@@ -646,7 +646,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get pairConfirmV2 =>
-      'Check the recorder name. Once bound, this recorder belongs to your current account and other accounts cannot connect to it. If it is later bound to another account, you will be asked to confirm before old recordings on the device are erased.';
+      'Check the recorder name. This recorder will be bound to your current account, and other accounts cannot connect to it. If it is later bound to another account, you will be asked to confirm before old recordings on the device are erased.';
 
   @override
   String get pairConfirm =>
@@ -661,7 +661,15 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get ownershipDenied =>
-      'Cannot connect to this recorder. Make sure it belongs to your current account, or unbind it first and try again.';
+      'Cannot connect to this recorder. Make sure it belongs to your current account, or hold the recorder button for 10 seconds and try again.';
+
+  @override
+  String get accountUnverified =>
+      'Can\'t verify your account right now. Connect to the internet and try again, or sign in again.';
+
+  @override
+  String get recorderUnreachable =>
+      'Couldn\'t connect to this recorder. Make sure it is on and near your phone, then try again.';
 
   @override
   String get clearPending =>
@@ -899,7 +907,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get deviceNameHelp =>
-      'The phone\'s name from the system settings; a BLE recorder\'s audio uploads under its own name';
+      'The phone\'s name from the system settings. When a recorder is connected, the recorder\'s name is used instead';
 
   @override
   String get recordingSection => 'Recording';
@@ -983,11 +991,12 @@ class AppLocalizationsEn extends AppLocalizations {
       'Could not save audio. Free up space and restart recording. Pending uploads are safe.';
 
   @override
-  String get dfuUsbRequired => 'This bootloader requires a USB update.';
+  String get dfuUsbRequired =>
+      'This recorder version must be updated over USB from a computer.';
 
   @override
   String get dfuBootUnknown =>
-      'Unknown bootloader. Bluetooth updates on 0.6.0 may stall at 0% and require USB recovery. Cancel and use USB if unsure.';
+      'Can\'t read the recorder version. A Bluetooth update may get stuck. Cancel and update over USB from a computer instead.';
 
   @override
   String get localNetworkDenied =>
@@ -1006,7 +1015,7 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get pieceLength => 'Piece length (set by the server)';
+  String get pieceLength => 'Recording segment length';
 
   @override
   String piecesIos(Object foreground, Object background) {
@@ -1205,7 +1214,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get updateUnauthorized =>
-      'The server refused this sign-in (401): scan to sign in again, then retry';
+      'Your sign-in has expired. Scan the QR code to sign in again.';
 
   @override
   String get updateNoApk => 'The server has no Android app yet';
@@ -1307,7 +1316,7 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get linkMtu => 'Connected, negotiating the packet size';
+  String get linkMtu => 'Connecting…';
 
   @override
   String get linkPairing => 'Pairing';
@@ -1665,7 +1674,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String dfuFailed(Object why) {
-    return 'Update failed: $why (recorder still there: try again; gone: plug it into USB and flash it with lr.sh flash)';
+    return 'Update failed: $why (recorder still there: try again; gone: connect it to a computer and recover it over USB, following the guide on our website)';
   }
 
   @override
@@ -1747,7 +1756,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get errTransportMismatch =>
-      'This firmware package does not match the recorder\'s update transport. Refresh the firmware list and try again';
+      'This firmware package does not match this recorder. Refresh and try again.';
 
   @override
   String errZip(Object detail) {
@@ -1875,7 +1884,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get audioFailed => 'Couldn\'t export the audio, try again later';
 
   @override
-  String get findRecorders => 'Find nearby LR recorders';
+  String get findRecorders => 'Find other nearby recorders';
+
+  @override
+  String get findNearbyRecorders => 'Find nearby recorders';
 
   @override
   String get findRecordersSub =>
@@ -1913,7 +1925,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get findConnectedHere => 'Connected';
 
   @override
-  String get findRecorderAction => 'Find LR recorder';
+  String get findRecorderAction => 'Ring this recorder';
 
   @override
   String get findRecorderSub =>
@@ -1933,7 +1945,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get errFindUnsupported =>
-      'This recorder\'s firmware does not support Find yet; update firmware first';
+      'This recorder\'s firmware can\'t ring yet; update firmware first';
 
   @override
   String get errFindNotFound =>
@@ -1954,7 +1966,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get errFindBluetoothOff => 'Turn Bluetooth on first';
 
   @override
-  String get beanBleSlowTitle => 'Bluetooth limited (~0.67×)';
+  String get beanBleSlowTitle => 'Bluetooth transfer is slow';
 
   @override
   String get beanBleSlowBody =>
@@ -2050,14 +2062,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get clearVoiceprintsSub =>
-      'Delete all stored voiceprint embeddings and voice clips. Contacts, profiles, and transcripts stay intact.';
+      'Delete all learned speaker voiceprints and voice samples. Contacts, profiles, and transcripts stay intact.';
 
   @override
   String get clearVoiceprintsConfirmTitle => 'Clear all voiceprints?';
 
   @override
   String get clearVoiceprintsConfirmBody =>
-      'This permanently deletes all voiceprint embeddings and voice clips for this account. Contacts, profiles, transcripts, and summaries will be kept.';
+      'This permanently deletes all learned speaker voiceprints and voice samples for this account. Contacts, profiles, transcripts, and summaries will be kept.';
 
   @override
   String get clearVoiceprintsAction => 'Clear voiceprints';
@@ -2232,7 +2244,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get phoneRecording => 'Phone recording details';
 
   @override
-  String get phoneRecordingSub => 'Device name, piece length';
+  String get phoneRecordingSub => 'Device name, recording segment length';
 
   @override
   String get otherDevices => 'Other devices and logs';
@@ -2346,7 +2358,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get manageHelp =>
-      '\"Find LR recorder\" makes it beep and flash red and green; press its button to silence it. Aliases are kept on this phone only.';
+      '\"Ring this recorder\" makes it beep and flash red and green; press its button to silence it. Aliases are kept on this phone only.';
 
   @override
   String get beanWifiHelp =>

@@ -224,7 +224,7 @@ class _RecorderPageState extends State<RecorderPage> {
         context,
         MaterialPageRoute(
           builder: (_) => Scaffold(
-            appBar: AppBar(title: Text(AppLocalizations.of(context).findRecorders)),
+            appBar: AppBar(title: Text(AppLocalizations.of(context).findNearbyRecorders)),
             body: const FindRecordersPage(),
           ),
         ),
@@ -280,7 +280,7 @@ class _RecorderPageState extends State<RecorderPage> {
         OutlinedButton.icon(
           onPressed: _openFindPage,
           icon: const Icon(Icons.radar_rounded),
-          label: Text(l.findRecorders),
+          label: Text(l.findNearbyRecorders),
           style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
         ),
         if (widget.onDevices != null)
@@ -544,7 +544,7 @@ class _RecorderDetailPageState extends State<RecorderDetailPage> with FastProgre
         context,
         MaterialPageRoute(
           builder: (_) => Scaffold(
-            appBar: AppBar(title: Text(AppLocalizations.of(context).findRecorders)),
+            appBar: AppBar(title: Text(AppLocalizations.of(context).findNearbyRecorders)),
             body: const FindRecordersPage(),
           ),
         ),

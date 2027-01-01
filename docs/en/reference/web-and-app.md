@@ -61,7 +61,7 @@ Of the app's four bottom tabs, **时间线** (Timeline), **实时** (Live) and *
 | Entry | Content |
 |---|---|
 | Account card | The account or server you are signed in to. It opens the **账号** (Account) page: change the server address and token, scan a QR code, sign out; a build with managed sign-in also switches the connection and deletes the account here |
-| 录音设备 (Recorder) | Find nearby LR recorders (which ones are nearby, how strong their signal is) and Other devices and logs (every device's status on the web page, where the server supports it). The bound Bluetooth recorder: battery (the Anker Soundcore Work also shows the charging case battery level), card, custom alias, Find Nearby Recorders (LED flash / buzzer ring), pause, live listening, offline recording sync, firmware update (with 20% low-battery guard and live progress in iOS Live Activity / Dynamic Island), unbind (the Anker Soundcore Work has no pause, live listening or firmware update; on the phone (iPhone and Android alike) it has Wi‑Fi fast transfer instead: while it does not record, its hotspot fetches the audio not sent yet, fast) |
+| 录音设备 (Recorder) | Find other nearby recorders (which ones are nearby, how strong their signal is) and Other devices and logs (every device's status on the web page, where the server supports it). The bound Bluetooth recorder: battery (the Anker Soundcore Work also shows the charging case battery level), card, custom alias, Ring this recorder (LED flash / buzzer ring), pause, live listening, offline recording sync, firmware update (with 20% low-battery guard and live progress in iOS Live Activity / Dynamic Island), Remove this recorder (the Anker Soundcore Work has no pause, live listening or firmware update; on the phone (iPhone and Android alike) it has Wi‑Fi fast transfer instead: while it does not record, its hotspot fetches the audio not sent yet, fast) |
 | 上传与处理 (Upload and processing) | The phone's upload queue, and how far the server has processed this device's audio |
 | 待办 (To-dos) | The web page `/todos` |
 | 收藏与记忆 (Starred and memory) | Starred sentences, memory and reports from the web page `/me`; an older server opens all its records |
@@ -89,7 +89,7 @@ If you record offline on account A and switch to B, B can upload only its own re
 | 隐私政策, 版本与开源许可 (Privacy policy, Version and licenses) | The privacy policy opens in the browser |
 | 高级 › 处理进度 (Advanced › Progress) | The web page `/progress` |
 | 高级 › 手机录音参数 › 设备名 (Advanced › Phone recording details › Device name) | Read-only, taken from the phone name in the system settings; a Bluetooth recorder's audio is uploaded under the recorder's own name |
-| 高级 › 手机录音参数 › 切片长度（服务端下发） (Advanced › Phone recording details › Piece length, set by the server) | Read-only: seconds of audio per piece in the foreground and in the background (and with the screen off on Android), set by the server's `SLICE_*` variables |
+| 高级 › 手机录音参数 › 录音分段时长 (Advanced › Phone recording details › Recording segment length) | Read-only: seconds of audio per piece in the foreground and in the background (and with the screen off on Android), set by the server's `SLICE_*` variables |
 
 A switch takes effect at once; one that cannot be saved goes back and says so. When you build your own iOS store version, name its App Store page with `--dart-define=LR_IOS_STORE_URL=https://apps.apple.com/app/id<your app ID>`; without it there is no button.
 

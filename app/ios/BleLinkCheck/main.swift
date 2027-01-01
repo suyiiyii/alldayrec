@@ -572,10 +572,12 @@ if scenario == "legacy_offline" {
 let name = "LR-R2C-A1B2"
 let clock = UInt64(Date().timeIntervalSince1970), phone = testKey("phone", "t")
 let cert = issue(testKey("root", "t"), "t", phone.publicKey.rawRepresentation, at: clock - 60)
-TenantVault.read = { $0 == server + "\ni/t" ? phone.rawRepresentation + cert : nil }
+let uncached = scenario.hasSuffix("uncached")
+if uncached { Ownership.transport = { _, _, _, _ in throw URLError(.notConnectedToInternet) } }
+TenantVault.read = { !uncached && $0 == server + "\ni/t" ? phone.rawRepresentation + cert : nil }
 TenantVault.write = { _, _ in }
 
-let board = FakeBoard(1, anchor: scenario == "refused" ? Data(count: 64) : FakeBoard.anchor(cert))  // refused: another tenant's
+let board = FakeBoard(1, anchor: scenario.hasSuffix("refused") ? Data(count: 64) : FakeBoard.anchor(cert))  // refused: another tenant's
 let auth = CBCharacteristic(Ble.auth, [.indicate, .write]), secure = CBCharacteristic(Ble.secure, .write)
 let recorder = CBPeripheral(name, [CBAdvertisementDataLocalNameKey: name, CBAdvertisementDataManufacturerDataKey: Data([0xFF, 0xFF, 33])],
                             [CBService(Ble.store, [auth, secure])])
@@ -595,13 +597,27 @@ recorder.onWrite = { p, c, frame in
     if f[1] == 7 || (scenario == "lost" && f[1] == 2) { return p.drop() }
   }
 }
+prefs.set("i/t", forKey: "certTenant:" + server)
+// Adding a recorder says why it was refused, also when the certificate is only asked for once its services are read.
+if scenario.hasPrefix("bind_") {
+  let a = try Ownership(prefs, name, recorder.identifier.uuidString, uncached ? -1 : 33, explicit: true)
+  try a.open()
+  let link = BleLink(chunks: Recorder.queue.chunks, undated: Recorder.queue.support, mirrors: Recorder.queue.support, sliceS: { 5 }, report: { _, _ in })
+  var code: String?
+  do { try link.trial(a) } catch { code = deniedCode(error) }
+  precondition(code == (uncached ? "accountUnverified" : "otherOwner") && !secured && !a.committed, "\(code ?? "-")")
+  exit(0)
+}
 prefs.set("ble", forKey: "source")
 prefs.set(name, forKey: "bleName")
 prefs.set(recorder.identifier.uuidString, forKey: "bleId")
-prefs.set("i/t", forKey: "certTenant:" + server)
 
 let link = BleLink(chunks: Recorder.queue.chunks, undated: Recorder.queue.support, mirrors: Recorder.queue.support, sliceS: { 5 }, report: { _, _ in })
 link.start()
+if uncached {
+  precondition(wait(8) { link.state["detail"] as? String == "accountUnverified" } && recorder.connects == 0, "\(link.state)")
+  exit(0)
+}
 precondition(wait(8) { recorder.connects == 1 }, "never connected")
 // A reconnection without a pause looks for the recorder 2.5 s first.
 let again = wait(4) { recorder.connects > 1 }, kicked = prefs.bool(forKey: "bleKicked")

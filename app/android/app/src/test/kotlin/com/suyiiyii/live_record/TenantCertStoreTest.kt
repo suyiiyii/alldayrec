@@ -213,6 +213,33 @@ class TenantCertStoreTest {
         assertThrows(Exception::class.java) { phone.warm() }
     }
 
+    @Test fun invalidCachedCertificateIsRenewedOnlineAndUnavailableOffline() {
+        val phone = Phone(temp.newFolder())
+        phone.warm()
+        val file = phone.dir.listFiles()!!.single { it.name.startsWith("lr-") }
+        val seed = file.readBytes().copyOf(32)
+        val old = JSONObject().put("cert", issue("A", Ed25519Sign.KeyPair.newKeyPairFromSeed(seed).publicKey.encoded()).getString("cert"))
+        file.writeBytes(seed + notValidNow(old).getString("cert").binary(177))
+        online = false
+        val offline = Peripheral(1)
+        val refused = assertThrows(TenantCertStore.Unavailable::class.java) { offline.connect(phone.link()) }
+        assertEquals("accountUnverified", Ownership.deniedCode(refused))
+        assertEquals(0, offline.pairs + offline.audio)
+        online = true
+        assertEquals(0, Peripheral(1).connect(phone.link()))
+        online = false
+        assertEquals(0, Peripheral(1).connect(phone.link()))  // the renewed one is cached
+    }
+
+    /** The same certificate issued an hour ahead: one that lasts 100 years cannot have run out yet, and both are refused alike. */
+    private fun notValidNow(reply: JSONObject): JSONObject {
+        val cert = reply.getString("cert").binary(177)
+        val issued = System.currentTimeMillis() / 1000 + 3600
+        ByteBuffer.wrap(cert).order(ByteOrder.LITTLE_ENDIAN).putLong(97, issued).putLong(105, issued + TenantCertAuth.LIFETIME)
+        val body = cert.copyOf(113)
+        return reply.put("cert", (body + Ed25519Sign(root.privateKey).sign("LR2/CERT".toByteArray() + body)).encoded())
+    }
+
     @Test fun rejectedResponsesNeverCachedAndRetryUsesPersistentPhoneKey() {
         val phone = Phone(temp.newFolder())
         for (key in listOf("ok", "tenant_id", "tenant_id_hash", "tenant_root_pub", "phone_pub", "protocol_version",

@@ -8,6 +8,7 @@ import 'action_prompt.dart';
 import 'client_extensions.dart';
 import 'device_command.dart';
 import 'recorder.dart';
+import 'recorder_status.dart';
 import 'settings.dart';
 
 /// Channels also receive messages from subframes. Consume an exact pending
@@ -155,7 +156,7 @@ class NativeBridge {
         result = await commands.action(owner, args['command_id'], action, allowed, (commit) async {
           if (beanRequest) {
             final status = await snapshot();
-            if (status['link']?['detail'] == 'permission_denied') throw PlatformException(code: 'permission_denied');
+            if (deniedLinks.contains(status['link']?['detail'])) throw PlatformException(code: 'permission_denied');
             if (status['connected'] != true || status['hw']?['name'] == null) {
               throw PlatformException(code: 'device_not_connected');
             }

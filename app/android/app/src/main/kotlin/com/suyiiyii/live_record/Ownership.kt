@@ -91,6 +91,14 @@ internal class Ownership(
             old?.close()
         }
 
+        /** Why a bind or a link was refused, as the code recorder_status.dart words. Only a recorder that another account
+         *  holds needs its button held for 10 s; a missing certificate needs the network or a new sign-in. */
+        fun deniedCode(e: Throwable?) = when (e) {
+            is TenantCertStore.Unavailable -> "accountUnverified"
+            is TenantCertAuth.OtherOwner -> "otherOwner"
+            else -> "permission_denied"
+        }
+
         /** Only a bound recorder can switch recording to BLE. */
         fun maySwitch(ctx: Context): Boolean = BoundDeviceStore.list(RecordingAccount.prefs(ctx)).isNotEmpty()
 
