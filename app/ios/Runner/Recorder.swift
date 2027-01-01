@@ -69,6 +69,9 @@ enum Recorder {
       markedAt = 0
       applyNotice(.clear)
       queue = next
+      let signedIn = next.target != nil
+      next.prefs.set(signedIn, forKey: "glance")
+      next.prefs.set(signedIn && next.accountId == nil, forKey: "glancePollTalk")
       WidgetSharedStore.clear(freeze: true)
       WidgetCenter.shared.reloadAllTimelines()
       if #available(iOS 17.0, *) { Glance.clearLiveSummary() }
@@ -1385,32 +1388,55 @@ enum Glance {
     let parsedTalk: RecordingAttributes.Talk? = {
       guard glance, let t = talk else { return nil }
       let stateStr = t["state"] as? String
+      guard stateStr == "going" || stateStr == "done" else { return nil }
       let convId = (t["conversation_id"] as? String) ?? (t["conversationId"] as? String)
       let title = (t["title"] as? String).flatMap { let s = $0.trimmingCharacters(in: .whitespacesAndNewlines); return s.isEmpty ? nil : s }
       let summary = (t["summary"] as? String).flatMap { let s = $0.trimmingCharacters(in: .whitespacesAndNewlines); return s.isEmpty ? nil : s }
+      let displayTitle = (t["display_title"] as? String ?? t["displayTitle"] as? String)
+        .flatMap { GlanceModel.cleanSummaryText($0, maxChars: GlanceModel.maxDisplayTitleChars) }
+      let displayBody = (t["display_body"] as? String ?? t["displayBody"] as? String)
+        .flatMap { GlanceModel.cleanDisplayBody($0, maxChars: GlanceModel.maxDisplayBodyChars) }
+      let deepLink = (t["deep_link"] as? String ?? t["deepLink"] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
       let speakers = (t["speakers"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-      let updatedAt = (t["updated_at"] as? NSNumber)?.int64Value ?? (t["updatedAt"] as? NSNumber)?.int64Value
-      let staleAfter = (t["stale_after"] as? NSNumber)?.int64Value ?? (t["staleAfter"] as? NSNumber)?.int64Value
+      let rawUpdatedAt = (t["updated_at"] as? NSNumber)?.int64Value ?? (t["updatedAt"] as? NSNumber)?.int64Value
+      let rawStaleAfter = (t["stale_after"] as? NSNumber)?.int64Value ?? (t["staleAfter"] as? NSNumber)?.int64Value
       let summarized = t["summarized"] as? Bool == true
-      let hasExplicitTTL = (staleAfter ?? 0) > 0
-      if !hasExplicitTTL && now - talkAt > talkMs { return nil }
-      if hasExplicitTTL, let stale = staleAfter, now / 1000 >= stale { return nil }
+      let isGoing = stateStr == "going"
+      let nowSec = now / 1000
+      if isGoing {
+        if talkAt > 0 && now - talkAt > talkMs { return nil }
+        if let stale = rawStaleAfter, stale > 0, nowSec >= stale { return nil }
+      } else {
+        if let stale = rawStaleAfter, stale > 0 {
+          if nowSec >= stale { return nil }
+        } else if talkAt > 0 && now - talkAt > talkMs {
+          return nil
+        }
+      }
+      let effectiveUpdatedAt: Int64? = (rawUpdatedAt ?? 0) > 0 ? rawUpdatedAt : (talkAt > 0 ? talkAt / 1000 : nil)
+      let effectiveStaleAfter: Int64? = {
+        if let stale = rawStaleAfter, stale > 0 { return stale }
+        if talkAt > 0 { return (talkAt / 1000) + (talkMs / 1000) }
+        return nil
+      }()
       let candidate = RecordingAttributes.Talk(
-        going: stateStr == "going",
+        going: isGoing,
         people: (t["speaker_count"] as? NSNumber)?.intValue ?? (t["people"] as? NSNumber)?.intValue ?? (speakers?.count ?? 0),
         minutes: ((t["speech_s"] as? NSNumber)?.intValue ?? 0) / 60,
         topic: (t["topic"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-        summarized: summarized || summary != nil,
+        summarized: summarized || (!isGoing && summary != nil),
         todos: (t["todos"] as? NSNumber)?.intValue ?? 0,
         conversationId: convId,
         title: title,
         summary: summary,
         speakers: speakers,
-        updatedAt: updatedAt,
-        staleAfter: staleAfter)
-      if candidate.hasLiveSummary { return candidate }
-      if stateStr == "going" || stateStr == "done" { return candidate }
-      return nil
+        updatedAt: effectiveUpdatedAt,
+        staleAfter: effectiveStaleAfter,
+        displayTitle: displayTitle,
+        displayBody: displayBody,
+        deepLink: deepLink)
+      return candidate.hasLiveSummary ? candidate : nil
     }()
     guard let mode = GlanceModel.mode(running: s["running"] as? Bool == true, source: source, connected: connected,
                                       hwRecording: hw["recording"] as? Bool, pausedUntil: pausedUntil, now: now) else {
@@ -1538,13 +1564,13 @@ enum Glance {
     if let dfuStage = GlanceModel.dfuStage(busy: raw["dfuBusy"] as? Bool == true, code: dfu?["code"] as? String,
                                            endedAtMs: Dfu.endedAt, connected: connected, nowMs: nowMs) {
       syncWatch.reset()
-      return state(raw, talk: nil, talkAt: 0, glance: Recorder.defaults.bool(forKey: "glance"),
+      return state(raw, talk: nil, talkAt: 0, glance: Recorder.hasCredentials,
                    markedAt: 0, todayS: 0, now: nowMs, syncStalled: false, dfuStage: dfuStage)
     }
     let source = raw["source"] as? String ?? "mic"
     let hw = raw["hw"] as? [String: Any] ?? [:]
     let pausedUntil = raw["pausedUntil"] as? Int64 ?? 0
-    let glanceEnabled = Recorder.defaults.bool(forKey: "glance")
+    let glanceEnabled = Recorder.hasCredentials
     guard GlanceModel.mode(running: raw["running"] as? Bool == true, source: source, connected: connected,
                            hwRecording: hw["recording"] as? Bool, pausedUntil: pausedUntil, now: nowMs) != nil else {
       syncWatch.reset()
@@ -1563,7 +1589,7 @@ enum Glance {
       connected: connected, phase: sync?["phase"] as? String, held: sync?["held"] as? String,
       behindS: behind, stuckS: stuck, leftKb: leftKb, doneKb: done,
       now: Date(timeIntervalSince1970: Double(nowMs) / 1000))
-    return state(raw, talk: Recorder.talk, talkAt: Recorder.talkAt, glance: Recorder.defaults.bool(forKey: "glance"),
+    return state(raw, talk: Recorder.talk, talkAt: Recorder.talkAt, glance: glanceEnabled,
                  markedAt: Recorder.markedAt,
                  todayS: RecordingToday.seconds(now: nowMs, queue: Recorder.dir, archive: Recorder.archiveURL(), prefs: Recorder.defaults),
                  now: nowMs, syncStalled: stalled)
@@ -1622,7 +1648,7 @@ enum Glance {
     let primaryEntry = activeSorted.first
     let existingRemoteState = primaryEntry?.0.content.state
     let existingRemoteStale = primaryEntry?.1 == .stale
-    let glanceEnabled = Recorder.defaults.bool(forKey: "glance")
+    let glanceEnabled = Recorder.hasCredentials
     let rawState = currentState(nowMs: nowMs)
     let st = GlanceModel.resolveLiveSummaryState(
       localState: rawState,
@@ -1673,7 +1699,7 @@ enum Glance {
         localState: currentState(nowMs: againMs),
         existingRemoteState: nil,
         existingRemoteStale: false,
-        glanceEnabled: Recorder.defaults.bool(forKey: "glance"),
+        glanceEnabled: Recorder.hasCredentials,
         nowSec: againMs / 1000)
       if let fresh, UIApplication.shared.applicationState == .active {
         _ = startNow(fresh, now: Date())

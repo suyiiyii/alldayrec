@@ -948,12 +948,43 @@ do {
   check(GlanceLink.host(URL(string: "alldayrec://conversation/..")!), nil, "traversal conversation link rejected")
   check(GlanceLink.host(URL(string: "alldayrec://conversation/")!), nil, "empty conversation link rejected")
 
-  // 2. Legacy GlanceTalk JSON still decodes without crashing; title-only without summary is NOT active (P1-7)
-  let legacyTalkJson = #"{"going":true,"people":2,"minutes":5,"topic":"周会","summarized":false,"todos":0}"#
+  // 2. Ongoing conversations (including old servers with topic only) and generating-summary states are displayable,
+  //    while finalized title-only or placeholder shells remain strictly silent (P1-7).
+  let legacyTalkJson = #"{"going":true,"people":2,"minutes":5,"topic":"周会","summarized":false,"todos":0,"stale_after":1767035000}"#
   let legacyTalk = try! JSONDecoder().decode(GlanceTalk.self, from: Data(legacyTalkJson.utf8))
   check(legacyTalk.going, true, "legacy talk going")
   check(legacyTalk.topic, "周会", "legacy talk topic")
-  check(legacyTalk.hasLiveSummary, false, "unfinalized legacy going talk is not a live summary")
+  check(legacyTalk.hasLiveSummary, true, "ongoing conversation displays on lock screen and Dynamic Island")
+  check(legacyTalk.effectiveTitle, "周会", "old server falls back to topic title")
+  let legacyGoingState = GlanceState(mode: .recording, source: "mic", talk: legacyTalk)
+  check(GlanceModel.shouldShowLiveActivity(state: legacyGoingState, glanceEnabled: true, nowSec: nowSec), true,
+        "ongoing conversation shows Live Activity")
+  check(GlanceLink.url(for: legacyGoingState, stale: false, nowSec: nowSec)?.absoluteString, "alldayrec://live",
+        "ongoing conversation opens live page")
+  check(GlanceModel.shouldShowLiveActivity(state: legacyGoingState, glanceEnabled: true, nowSec: 1_767_035_000), false,
+        "expired ongoing conversation past staleAfter is dismissed")
+
+  // Server-rendered display_title + display_body on ongoing conversation (with length cap).
+  let serverOngoingJson = #"{"going":true,"people":3,"minutes":11,"display_title":"发版节奏","display_body":"确认今晚合入\n决定：明天内测\n3 人 · 已说 11 分钟 · 更新 10:11","updated_at":1767034800,"stale_after":1767034980,"deep_link":"alldayrec://live"}"#
+  let serverOngoing = try! JSONDecoder().decode(GlanceTalk.self, from: Data(serverOngoingJson.utf8))
+  check(serverOngoing.effectiveDisplayTitle, "发版节奏", "server display_title decoded")
+  check(serverOngoing.effectiveDisplayBody, "确认今晚合入\n决定：明天内测\n3 人 · 已说 11 分钟 · 更新 10:11", "server display_body keeps newlines")
+  check(serverOngoing.effectiveTitle, "发版节奏", "effectiveTitle prefers display_title")
+
+  let hugeDisplay = GlanceTalk(going: true, displayTitle: String(repeating: "标", count: 100), displayBody: String(repeating: "正", count: 400))
+  check((hugeDisplay.effectiveDisplayTitle?.count ?? 0) <= GlanceModel.maxDisplayTitleChars, true, "displayTitle capped")
+  check((hugeDisplay.effectiveDisplayBody?.count ?? 0) <= GlanceModel.maxDisplayBodyChars, true, "displayBody capped")
+
+  // Just ended (summarized=false) shows generating summary and opens conversation detail.
+  let pendingDone = GlanceTalk(going: false, summarized: false, conversationId: "c_pending",
+                               updatedAt: nowSec, staleAfter: nowSec + 1800, displayTitle: "纪要生成中")
+  check(pendingDone.isPendingSummary, true, "pending summary detected")
+  check(pendingDone.hasLiveSummary, true, "pending summary displays")
+  let pendingState = GlanceState(mode: .recording, source: "mic", talk: pendingDone)
+  check(GlanceModel.shouldShowLiveActivity(state: pendingState, glanceEnabled: true, nowSec: nowSec), true,
+        "pending summary shows Live Activity")
+  check(GlanceLink.url(for: pendingState, stale: false, nowSec: nowSec)?.absoluteString, "alldayrec://conversation/c_pending",
+        "pending summary tap opens conversation detail")
 
   let titleOnlyTalk = GlanceTalk(going: false, people: 2, minutes: 0, topic: nil, summarized: true, todos: 0,
                                  conversationId: "c_title_only", title: "仅有标题没有正文", summary: "   ",

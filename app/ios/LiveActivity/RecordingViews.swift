@@ -153,6 +153,38 @@ enum Words {
     }
   }
 
+  static func talkBadge(_ talk: RecordingAttributes.Talk) -> String {
+    if talk.going { return t("对话中", "In a conversation") }
+    if talk.isPendingSummary { return t("对话已结束", "Conversation ended") }
+    return t("最新对话总结", "Latest summary")
+  }
+
+  static func resolvedTitle(_ talk: RecordingAttributes.Talk) -> String {
+    if let dt = talk.effectiveDisplayTitle { return dt }
+    if talk.going {
+      if let title = GlanceModel.cleanSummaryText(talk.title, maxChars: GlanceModel.maxDisplayTitleChars)
+        ?? GlanceModel.cleanSummaryText(talk.topic, maxChars: GlanceModel.maxDisplayTitleChars) {
+        return title
+      }
+      return Words.talk(talk)
+    }
+    if talk.isPendingSummary { return t("纪要生成中", "Generating summary") }
+    return talk.effectiveTitle ?? t("最新对话总结", "Latest summary")
+  }
+
+  static func resolvedBody(_ talk: RecordingAttributes.Talk) -> String? {
+    if let db = talk.effectiveDisplayBody { return db }
+    if talk.going {
+      if let sum = talk.effectiveSummary { return sum }
+      if GlanceModel.cleanSummaryText(talk.title) != nil || GlanceModel.cleanSummaryText(talk.topic) != nil {
+        return Words.talk(talk)
+      }
+      return nil
+    }
+    if talk.isPendingSummary { return nil }
+    return talk.effectiveSummary
+  }
+
   static func summaryClock(_ unixSec: Int64?) -> String? {
     guard let unixSec, unixSec > 0 else { return nil }
     let f = DateFormatter()
@@ -425,13 +457,16 @@ struct LiveSummaryLockScreenView: View {
     let tone = palette.normal
     let speakers = talk.effectiveSpeakers
     let speakerCount = talk.effectiveSpeakerCount
-    VStack(alignment: .leading, spacing: 6) {
+    let title = Words.resolvedTitle(talk)
+    let summaryBody = Words.resolvedBody(talk)
+    let showSpeakerRow = talk.effectiveDisplayBody == nil && (!speakers.isEmpty || speakerCount > 0)
+    VStack(alignment: .leading, spacing: 5) {
       HStack(spacing: 6) {
         HStack(spacing: 4) {
           Image(systemName: "text.bubble.fill")
             .font(.system(.caption2, design: .rounded, weight: .bold))
             .foregroundStyle(tone)
-          Text(Words.t("最新对话总结", "Latest summary"))
+          Text(Words.talkBadge(talk))
             .font(.system(.caption2, design: .rounded, weight: .semibold))
             .foregroundStyle(palette.primary.opacity(0.85))
             .lineLimit(1)
@@ -455,22 +490,20 @@ struct LiveSummaryLockScreenView: View {
         }
       }
 
-      if let title = talk.effectiveTitle {
-        Text(title)
-          .font(.system(.subheadline, design: .rounded, weight: .semibold))
-          .foregroundStyle(palette.primary)
-          .lineLimit(1)
-      }
+      Text(title)
+        .font(.system(.subheadline, design: .rounded, weight: .semibold))
+        .foregroundStyle(palette.primary)
+        .lineLimit(1)
 
-      if let summary = talk.effectiveSummary {
-        Text(summary)
+      if let summaryBody {
+        Text(summaryBody)
           .font(.system(.caption, design: .rounded, weight: .regular))
-          .foregroundStyle(palette.primary.opacity(0.82))
-          .lineLimit(2)
+          .foregroundStyle(palette.primary.opacity(0.84))
+          .lineLimit(4)
           .fixedSize(horizontal: false, vertical: true)
       }
 
-      if !speakers.isEmpty || speakerCount > 0 {
+      if showSpeakerRow {
         SpeakerBadgeRow(speakers: speakers, count: speakerCount, palette: palette)
       }
     }
@@ -698,7 +731,7 @@ struct ExpandedLeading: View {
         Image(systemName: "text.bubble.fill")
           .font(.system(.subheadline, design: .rounded, weight: .semibold))
           .foregroundStyle(p.normal)
-        Text(talk.effectiveTitle ?? Words.t("最新对话总结", "Latest summary"))
+        Text(Words.resolvedTitle(talk))
           .font(.system(.subheadline, design: .rounded, weight: .semibold))
           .foregroundStyle(.white)
           .lineLimit(1)
@@ -774,15 +807,16 @@ struct ExpandedBottom: View {
     if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec) {
       let speakers = talk.effectiveSpeakers
       let count = talk.effectiveSpeakerCount
-      VStack(alignment: .leading, spacing: 6) {
-        if !speakers.isEmpty || count > 0 {
+      let summaryBody = Words.resolvedBody(talk)
+      VStack(alignment: .leading, spacing: 5) {
+        if talk.effectiveDisplayBody == nil && (!speakers.isEmpty || count > 0) {
           SpeakerBadgeRow(speakers: speakers, count: count, palette: p)
         }
-        if let summary = talk.effectiveSummary {
-          Text(summary)
+        if let summaryBody {
+          Text(summaryBody)
             .font(.system(.caption, design: .rounded, weight: .regular))
             .foregroundStyle(.white.opacity(0.88))
-            .lineLimit(2)
+            .lineLimit(4)
             .fixedSize(horizontal: false, vertical: true)
         }
       }

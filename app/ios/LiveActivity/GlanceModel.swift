@@ -26,11 +26,15 @@ struct GlanceTalk: Codable, Hashable {
   var speakers: [String]?
   var updatedAt: Int64?
   var staleAfter: Int64?
+  var displayTitle: String?
+  var displayBody: String?
+  var deepLink: String?
 
   init(going: Bool = false, people: Int = 0, minutes: Int = 0, topic: String? = nil,
        summarized: Bool = false, todos: Int = 0, conversationId: String? = nil,
        title: String? = nil, summary: String? = nil, speakers: [String]? = nil,
-       updatedAt: Int64? = nil, staleAfter: Int64? = nil) {
+       updatedAt: Int64? = nil, staleAfter: Int64? = nil,
+       displayTitle: String? = nil, displayBody: String? = nil, deepLink: String? = nil) {
     self.going = going
     self.people = people
     self.minutes = minutes
@@ -43,12 +47,17 @@ struct GlanceTalk: Codable, Hashable {
     self.speakers = speakers
     self.updatedAt = updatedAt
     self.staleAfter = staleAfter
+    self.displayTitle = displayTitle
+    self.displayBody = displayBody
+    self.deepLink = deepLink
   }
 
   enum CodingKeys: String, CodingKey {
     case going, people, minutes, topic, summarized, todos
     case conversationId, title, summary, speakers, updatedAt, staleAfter
+    case displayTitle, displayBody, deepLink
     case conversation_id, speaker_count, updated_at, stale_after
+    case display_title, display_body, deep_link
   }
 
   /// Accepts both camelCase APNs/local keys and snake_case server JSON keys without failing on omitted optional fields.
@@ -71,6 +80,12 @@ struct GlanceTalk: Codable, Hashable {
       ?? c.decodeIfPresent(Int64.self, forKey: .updated_at)
     staleAfter = try c.decodeIfPresent(Int64.self, forKey: .staleAfter)
       ?? c.decodeIfPresent(Int64.self, forKey: .stale_after)
+    displayTitle = try c.decodeIfPresent(String.self, forKey: .displayTitle)
+      ?? c.decodeIfPresent(String.self, forKey: .display_title)
+    displayBody = try c.decodeIfPresent(String.self, forKey: .displayBody)
+      ?? c.decodeIfPresent(String.self, forKey: .display_body)
+    deepLink = try c.decodeIfPresent(String.self, forKey: .deepLink)
+      ?? c.decodeIfPresent(String.self, forKey: .deep_link)
   }
 
   func encode(to encoder: Encoder) throws {
@@ -87,16 +102,32 @@ struct GlanceTalk: Codable, Hashable {
     try c.encodeIfPresent(speakers, forKey: .speakers)
     try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
     try c.encodeIfPresent(staleAfter, forKey: .staleAfter)
+    try c.encodeIfPresent(displayTitle, forKey: .displayTitle)
+    try c.encodeIfPresent(displayBody, forKey: .displayBody)
+    try c.encodeIfPresent(deepLink, forKey: .deepLink)
+  }
+
+  var effectiveDisplayTitle: String? {
+    GlanceModel.cleanSummaryText(displayTitle, maxChars: GlanceModel.maxDisplayTitleChars)
+  }
+
+  var effectiveDisplayBody: String? {
+    GlanceModel.cleanDisplayBody(displayBody, maxChars: GlanceModel.maxDisplayBodyChars)
+  }
+
+  var isPendingSummary: Bool {
+    !going && !summarized
   }
 
   var effectiveTitle: String? {
-    if let t = GlanceModel.cleanSummaryText(title) { return t }
-    if let t = GlanceModel.cleanSummaryText(topic) { return t }
+    if let t = effectiveDisplayTitle { return t }
+    if let t = GlanceModel.cleanSummaryText(title, maxChars: GlanceModel.maxDisplayTitleChars) { return t }
+    if let t = GlanceModel.cleanSummaryText(topic, maxChars: GlanceModel.maxDisplayTitleChars) { return t }
     return nil
   }
 
   var effectiveSummary: String? {
-    GlanceModel.cleanSummaryText(summary)
+    GlanceModel.cleanDisplayBody(summary, maxChars: GlanceModel.maxDisplayBodyChars)
   }
 
   var effectiveSpeakers: [String] {
@@ -115,10 +146,11 @@ struct GlanceTalk: Codable, Hashable {
     max(people, effectiveSpeakers.count)
   }
 
-  /// True only when a finalized conversation analysis produced a non-empty summary body
-  /// (strictly aligned with Server and Android: title-only without summary never activates).
+  /// True for ongoing conversations, just-ended conversations generating a summary, or finalized
+  /// conversations with a non-empty summary body (title-only or placeholder finalized shells stay silent).
   var hasLiveSummary: Bool {
-    effectiveSummary != nil
+    if going || isPendingSummary { return true }
+    return effectiveSummary != nil
   }
 
   func isExpired(at nowSec: Int64) -> Bool {
@@ -433,11 +465,12 @@ enum GlanceLink {
   }
 
   /// Best destination for a Live Activity tap: OTA opens device, active non-stale live summary opens that
-  /// conversation, stale/expired live summary exposes no deep link (`nil`), else legacy route.
+  /// conversation (or live page for ongoing), stale/expired live summary exposes no deep link (`nil`), else legacy route.
   static func url(for state: GlanceState, stale: Bool = false,
                   nowSec: Int64 = Int64(Date().timeIntervalSince1970)) -> URL? {
     if state.mode == .updating { return URL(string: "\(scheme)://device") }
     if let talk = GlanceModel.activeDisplayTalk(state, stale: stale, nowSec: nowSec) {
+      if let raw = talk.deepLink, let u = URL(string: raw), host(u) != nil { return u }
       if let cid = talk.conversationId, let u = conversationURL(id: cid) { return u }
       return URL(string: "\(scheme)://live")
     }
@@ -502,12 +535,15 @@ enum GlanceModel {
   static let dfuProgressMinStep = 5                         // minimum % step for throttled OTA refreshes
   static let dfuProgressMinGapS: TimeInterval = 2
 
+  static let maxDisplayTitleChars = 60
+  static let maxDisplayBodyChars = 280
+
   private static let shellTexts: Set<String> = [
     "无", "暂无", "无内容", "无摘要", "none", "n/a", "null", "empty",
   ]
 
-  /// Normalizes whitespace and rejects placeholder/punctuation-only shells (aligned with Server & Android).
-  static func cleanSummaryText(_ raw: String?) -> String? {
+  /// Normalizes single-line whitespace, rejects placeholder/punctuation-only shells, and enforces optional length caps.
+  static func cleanSummaryText(_ raw: String?, maxChars: Int = Int.max) -> String? {
     guard let raw else { return nil }
     let collapsed = raw
       .components(separatedBy: .whitespacesAndNewlines)
@@ -516,7 +552,31 @@ enum GlanceModel {
     guard !collapsed.isEmpty else { return nil }
     if shellTexts.contains(collapsed.lowercased()) { return nil }
     let hasContentScalar = collapsed.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
-    return hasContentScalar ? collapsed : nil
+    guard hasContentScalar else { return nil }
+    if collapsed.count <= maxChars { return collapsed }
+    let cut = String(collapsed.prefix(max(1, maxChars - 1))).trimmingCharacters(in: .whitespaces)
+    return cut + "…"
+  }
+
+  /// Preserves explicit newlines in server-rendered display bodies while enforcing strict length caps.
+  static func cleanDisplayBody(_ raw: String?, maxChars: Int = maxDisplayBodyChars) -> String? {
+    guard let raw else { return nil }
+    let lines = raw
+      .split(separator: "\n", omittingEmptySubsequences: false)
+      .map { line in
+        line.components(separatedBy: CharacterSet.whitespaces.union(.controlCharacters))
+          .filter { !$0.isEmpty }
+          .joined(separator: " ")
+      }
+      .filter { !$0.isEmpty }
+    guard !lines.isEmpty else { return nil }
+    let joined = lines.joined(separator: "\n")
+    if shellTexts.contains(joined.lowercased()) { return nil }
+    let hasContentScalar = joined.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+    guard hasContentScalar else { return nil }
+    if joined.count <= maxChars { return joined }
+    let cut = String(joined.prefix(max(1, maxChars - 1))).trimmingCharacters(in: .whitespacesAndNewlines)
+    return cut + "…"
   }
 
   /// Lowercase hex encoding for ActivityKit APNs push tokens.
