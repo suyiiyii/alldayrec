@@ -16,6 +16,8 @@ export 'client_extensions.dart' show sameOrigin;
 import 'account_auth.dart';
 import 'account_page.dart';
 import 'app_link.dart';
+import 'action_prompt.dart';
+import 'firmware.dart';
 import 'audio_progress.dart';
 import 'client_extensions.dart';
 import 'consent.dart';
@@ -44,6 +46,8 @@ import 'update.dart';
 import 'upload_page.dart';
 import 'web_perf.dart';
 import 'web_skeleton.dart';
+
+part 'bridge_controls.dart';
 
 /// Debug builds: `--dart-define=FAKE_STATUS=recording` (or syncing, fetching, beanHeld, beanWaiting, beanFilling, beanWifi, paused, disconnected, pausedAway, low,
 /// charging, mic, warning) shows that canned status instead of the recorder's, for screenshots of the chip and its panel.
@@ -570,6 +574,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   @override
   void dispose() {
+    _cancelPause();
     _installedAdapter.removeSessionExpiredListener(_onAdapterSessionExpired);
     _installedAdapter.removeSessionRefreshedListener(_onAdapterSessionRefreshed);
     _sessions.bind(null);
@@ -636,6 +641,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   /// Drop the previous account's cached recorder details and any outstanding fast-transfer timer.
   void resetRecorderView() {
+    _cancelPause();
+    _pauseSeconds = 300;
     fast?.cancel();
     fast = null;
     if (!mounted) return;
@@ -651,6 +658,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// server shows (the whole page where even that is unknown).
   (int, Set<String>) _webViews = (-1, const {});
   final _commands = DeviceCommands();
+  final _bridges = Expando<NativeBridge>();
+  Timer? _micPause;
+  int _micPauseUntil = 0, _pauseSeconds = 300;
+
+  void _cancelPause() {
+    _micPause?.cancel();
+    _micPause = null;
+  }
+
+  Widget _webSurface(WebViewController controller) => Listener(
+    onPointerUp: (_) => _bridges[controller]?.tap(_boundRecorderName),
+    child: WebViewWidget(controller: controller),
+  );
   String get _owner => settings == null ? '' : _ownerKeyFor(settings!, _activeMode, _currentSession()) ?? '';
   int _extensionsGeneration = -1;
   ClientExtensions _config = const ClientExtensions();
@@ -674,6 +694,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       final got = await Slices.fetch(s, stillCurrent: current, onUnreachable: () => offline = true,
           onClientPerf: (on) => webPerf.setEnabled(on),
           onExtensions: (body) {
+            final capture = body['capture_upload'];
+            final pause = capture is Map ? capture['pause_s'] : null;
+            if (generation == _sessionGen) _pauseSeconds = pause is int ? pause.clamp(1, 86400) : 300;
             setState(() {
               _extensionsGeneration = generation;
               _config = ClientExtensions.parse(body);
@@ -734,6 +757,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     ValueChanged<String>? onModalTitle,
     VoidCallback? onModalReload,
     bool Function()? modalActive,
+    bool Function()? modalVisible,
   }) {
     // the web pages play audio from script (the conversation player's next window, a seek): no tap needed for that
     // the microphone for a page's getUserMedia (问 AI's hold-to-talk, /record) once the app has it: Android's WebView
@@ -749,7 +773,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             ? WebKitWebViewControllerCreationParams(allowsInlineMediaPlayback: true, mediaTypesRequiringUserAction: const {})
             : const PlatformWebViewControllerCreationParams(),
         onPermissionRequest: (r) async {
-          final own = sameOrigin(await c.currentUrl(), settings?.server ?? '');
+          final own = strictOrigin(await c.currentUrl(), settings?.server ?? '');
           final ok = own && active() && r.types.difference({WebViewPermissionResourceType.microphone}).isEmpty && mounted && await micPermission(context);
           ok ? r.grant() : r.deny();
         });
@@ -763,8 +787,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (p is WebKitWebViewController) p.setInspectable(true);  // Safari's Develop menu on a Mac the phone trusts
     if (p is WebKitWebViewController) p.setAllowsBackForwardNavigationGestures(true);  // iOS: swipe from the left edge = back
     if (ua != null) c.setUserAgent(ua);
+    final owner = _owner;
+    bool visible() => active() && owner == _owner && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+        (tab == null ? modalVisible?.call() == true : page == tab && ModalRoute.of(context)?.isCurrent == true);
     final native = NativeBridge(
-      server: _activeServer, owner: _owner, active: active, currentUrl: c.currentUrl,
+      visible: visible, state: _bridgeState, control: _control,
+      server: _activeServer, owner: owner, active: () => active() && owner == _owner, currentUrl: c.currentUrl,
       evaluate: c.runJavaScriptReturningResult, reply: c.runJavaScript, commands: _commands,
       confirm: (device, op, args) => confirmCommand(context, device, op, args),
       offline: () => _showSnack(AppLocalizations.of(context).commandOffline),
@@ -778,6 +806,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         return result;
       },
     );
+    _bridges[c] = native;
     WebSessionBridge? bridge;
     if (adapter.mode == AuthMode.managed && _signedIn && (tab != null || modalLoad != null)) {
       if (modalLoad != null) _managedModals.add(c);
@@ -802,7 +831,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       // the app's own pages from a page's button (web lib/app.ts openNative)
       ..addJavaScriptChannel('AllDayRecBridge', onMessageReceived: (m) => native.receive(m.message).ignore())
       ..addJavaScriptChannel('AllDayRec', onMessageReceived: (m) async {
-        if (!sameOrigin(await c.currentUrl(), settings?.server ?? '') || !active()) return;
+        if (!strictOrigin(await c.currentUrl(), settings?.server ?? '') || !active()) return;
         if (m.message.startsWith('title:')) {
           if (onModalTitle != null) {
             onModalTitle(m.message.substring(6));
@@ -810,10 +839,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           }
           return;
         }
-        _native(m.message);
+        if (visible()) _native(m.message);
       })
       ..addJavaScriptChannel('AllDayRecPerf', onMessageReceived: (m) async {
-        if (tab != null && sameOrigin(await c.currentUrl(), settings?.server ?? '') && active()) {
+        if (tab != null && strictOrigin(await c.currentUrl(), settings?.server ?? '') && active()) {
           webPerf.onWebMessage(tab, _tabPaths[tab], m.message);
         }
       })
@@ -928,6 +957,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
                 },
           onPageFinished: (u) {
             if (!active()) return;
+            if (strictOrigin(u, _activeServer)) c.runJavaScript(native.installClick()).ignore();
             c.runJavaScript("document.documentElement.classList.add('in-app')").ignore();
             if (serverOnly && strictOrigin(u, _activeServer)) {
               c.runJavaScript('''
@@ -1301,18 +1331,20 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (serverOnly && (!localPath(path) || !strictOrigin(modalUri.toString(), _activeServer))) return;
     var open = true;
     final label = ValueNotifier(title);
-    await Navigator.push<void>(context, MaterialPageRoute(builder: (_) => Scaffold(
+    await Navigator.push<void>(context, MaterialPageRoute(builder: (routeContext) => Scaffold(
       appBar: AppBar(title: ValueListenableBuilder<String>(
         valueListenable: label,
         builder: (_, value, _) => Text(value),
       )),
       body: _ModalWebPage(
+        surface: _webSurface,
         createController: (load, onChanged, onReload) => _web(
           onModalTitle: (value) => label.value = value.isEmpty ? title : value,
           modalLoad: load,
           modalUrl: modalUri,
           serverOnly: serverOnly,
           modalActive: () => open,
+          modalVisible: () => open && routeContext.mounted && ModalRoute.of(routeContext)?.isCurrent == true,
           onModalChanged: onChanged,
           onModalReload: onReload,
         ),
@@ -1585,10 +1617,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// The recorder page binds (ble) or unbinds (mic): the source follows, a running recorder of the other source stops;
   /// with the BLE recorder the ticker starts the link.
   Future<void> _setSource(String source) async {
-    settings!.source = source;
+    _cancelPause();
+    final account = settings!, generation = _sessionGen;
+    account.source = source;
     await Recorder.setSource(source);
-    await settings!.save();
-    if ((running && status['source'] != source) || (source == 'ble' && status['micRecovery'] != null)) await _stop();
+    if (!mounted || generation != _sessionGen) return;
+    await account.save();
+    final actual = await Recorder.status();
+    if (!mounted || generation != _sessionGen) return;
+    if ((actual['running'] == true && actual['source'] != source) || (source == 'ble' && actual['micRecovery'] != null)) await _stop();
     autoStarted = DateTime(2000);
     await _refreshBoundRecorderName();
     if (mounted) setState(() {});
@@ -1896,7 +1933,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   }
 
-  Future<String?> _start({bool checkPermission = true, bool shortcut = false}) async {
+  Future<String?> _start({bool checkPermission = true, bool shortcut = false, Future<bool> Function()? trusted}) async {
+    _cancelPause();
     final l = AppLocalizations.of(context);
     if (!_signedIn || !settings!.hasUploadCredentials) {
       _showSnack(l.connectionRequired);
@@ -1922,6 +1960,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       final s = settings!;
       final slices = shortcut ? await Slices.cached() : await Slices.fetch(s, stillCurrent: current) ?? await Slices.cached();
       if (blocked() case final String reason) return reason;
+      if (trusted != null && !await trusted()) return l.shortcutUnavailable;
       await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, accountId: _sessions.accountId, device: s.device, source: s.source,
           slices: slices);
       return null;
@@ -1978,6 +2017,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// Stops the recorder and waits for it. A host that hangs or stays running is given up on after 10 s: the button can
   /// be tried again, and an account being left goes on to _clearAccount, which detaches its recorder.
   Future<void> _stop() async {
+    _cancelPause();
     setState(() => stopping = true);
     var waiting = true;
     Future<void> stopped() async {
@@ -2094,7 +2134,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
                   w == null
                         ? WebTabSkeleton(tab: i, active: page == i && _tabRequested[i])
                         : Stack(children: [
-                            WebViewWidget(controller: w),
+                            _webSurface(w),
                             Positioned.fill(
                               child: IgnorePointer(
                                 ignoring: !loads[i].showSkeleton,
@@ -2173,7 +2213,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final l = AppLocalizations.of(context);
     _open(l.recorder, ListenableBuilder(  // the server's views may come while the page is open
         listenable: rev,
-        builder: (_, _) => RecorderPage(onSource: _setSource,
+        builder: (_, _) => RecorderPage(onSource: _setSource, account: settings,
             onDevices: _knowsView('devices') ? () => _openWeb(l.otherDevices, '/me?view=devices') : null)));
   }
 
@@ -2497,7 +2537,9 @@ class _ModalWebPage extends StatefulWidget {
   final Future<bool> Function(WebViewController c) closeDialog;
   final void Function(WebViewController c) onDisposeController;
 
+  final Widget Function(WebViewController) surface;
   const _ModalWebPage({
+    required this.surface,
     required this.createController,
     required this.url,
     required this.headers,
@@ -2560,7 +2602,7 @@ class _ModalWebPageState extends State<_ModalWebPage> {
           if (context.mounted) Navigator.pop(context);
         },
         child: Stack(children: [
-          WebViewWidget(controller: _controller),
+          widget.surface(_controller),
           Positioned.fill(
             child: IgnorePointer(
               ignoring: !_load.showSkeleton,

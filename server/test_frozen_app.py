@@ -145,8 +145,31 @@ def test_reserved_command_offers(phone):
                dict(base, kind="silent", timeout_ms=50), dict(base, kind=None, timeout_ms=100000)]
     (account.data / "client-config.json").write_text(json.dumps({"device_commands": offers}))
     got = client.get("/api/client-config").json()["device_commands"]
-    assert [c["op"] for c in got] == [*range(64, 96), 64, 64, 64]
+    assert [c["op"] for c in got] == [*range(48, 128), 64, 64, 64]
     assert all(c["kind"] == "confirm" and c["timeout_ms"] == 10000 for c in got[:-3])
     assert [c["kind"] for c in got[-3:]] == ["confirm", "silent", "confirm"]
     assert [c["timeout_ms"] for c in got[-3:]] == [10000, 1000, 30000]
     assert "device_commands" not in client.get("/api/client-config", headers={"Authorization": "Bearer tb"}).json()
+
+
+def test_action_prompts_are_live_and_tenant_local(phone):
+    client, account = phone
+    path = account.data / "client-config.json"
+    for title in ("First", "Second"):
+        path.write_text(json.dumps({"action_prompts": {
+            "delete": {"confirm": False, "with_pending": {"title": title},
+                       "without_pending": {"cancel_label": "Back"}},
+            "gain": {"confirm": False}, "unbind": False}}))
+        prompts = client.get("/api/client-config").json()["action_prompts"]
+        assert all(prompts[k]["confirm"] is True for k in ("delete", "unbind", "format"))
+        pending = prompts["delete"]["with_pending"]
+        assert pending["title"] == title and pending["cancel_label"] == "取消"
+        assert "{pending_count}" in pending["body"] and "{pending_bytes}" in pending["body"]
+        clean = prompts["delete"]["without_pending"]
+        assert clean["cancel_label"] == "Back" and "{device_name}" in clean["title"]
+        assert all(p["confirm_label"] == "删除录音" and "永久丢失" in p["body"] for p in (pending, clean))
+        assert prompts["gain"]["confirm"] is False
+    other = client.get("/api/client-config", headers={"Authorization": "Bearer tb"}).json()["action_prompts"]
+    assert "gain" not in other and other["delete"]["with_pending"]["title"] != title
+    path.write_text("{")
+    assert client.get("/api/client-config").json()["action_prompts"] == other

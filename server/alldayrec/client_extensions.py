@@ -53,7 +53,7 @@ def command(item):
     if not isinstance(item, dict):
         return None
     op, cid, device = item.get("op"), item.get("command_id"), item.get("device")
-    if type(op) is not int or not 0x40 <= op <= 0x5F:
+    if type(op) is not int or not 0x30 <= op <= 0x7F:
         return None
     if not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{8,64}", cid):
         return None
@@ -72,14 +72,40 @@ def command(item):
             **{k: item[k] for k in ("device", "title", "body", "confirm_label", "cancel_label") if isinstance(item.get(k), str)}}
 
 
+def action_prompts(raw):
+    # Tenant-local copy on every fetch. Even a malformed file cannot turn off
+    # confirmation for destructive actions on this server.
+    items = raw.get("action_prompts")
+    result = dict(items) if isinstance(items, dict) else {}
+    for action, label, consequence in (
+        ("delete", "删除录音", "所选录音将永久丢失。"),
+        ("format", "格式化", "卡上的全部录音将永久丢失。"),
+        ("unbind", "解绑", "录音仍留在设备上，不会清空存储卡。"),
+    ):
+        item = result.get(action)
+        default = {"title": label + " · {device_name}", "confirm_label": label, "cancel_label": "取消"}
+        prompt = dict(item) if isinstance(item, dict) else {}
+        prompt["confirm"] = True
+        for branch, body in (
+            ("without_pending", "设备{connected}。"),
+            ("with_pending", "还有 {pending_count} 段（{pending_bytes}）未上传。"),
+        ):
+            overrides = prompt.get(branch, {})
+            # Leave malformed branches visible so the app uses its local fallback.
+            if isinstance(overrides, dict):
+                prompt[branch] = {**default, "body": body + consequence, **overrides}
+        result[action] = prompt
+    return result
+
+
 def config():
     try:
         raw = json.loads((T().data / "client-config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
-        return {}
+        raw = {}
     if not isinstance(raw, dict):
-        return {}
-    out = {}
+        raw = {}
+    out = {"action_prompts": action_prompts(raw)}
     for key in ("me_entries", "settings_entries"):
         if items := list(entries(raw.get(key))):
             out[key] = items

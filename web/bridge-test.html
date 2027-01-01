@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AllDayRec · 录音控制测试</title>
+<style>
+  body{font:16px/1.6 system-ui;margin:48px auto;padding:0 24px;max-width:480px;color:#182b32;background:#f4f6f6}
+  main{padding:24px;background:white;border-radius:20px} h1{font-size:24px;margin:0}
+  section{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:20px 0}
+  button{font:inherit;padding:12px;border:0;border-radius:12px;color:#15463f;background:#e4f3ef;cursor:pointer}
+  button:first-child{background:#126552;color:white}output{white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+<main>
+  <h1>录音控制测试</h1>
+  <p id="source">请在已连接本服务器的 App 内打开。</p>
+  <section></section>
+  <output aria-live="polite"></output>
+</main>
+<script type="module">
+  import { nativeBridge as bridge } from "./src/lib/nativeBridge.ts";
+  const actions = document.querySelector("section"), out = document.querySelector("output");
+  const commandId = () => crypto.getRandomValues(new Uint32Array(4)).join("-");
+  function button(label, run) {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.onclick = async () => {
+      const response = await run();
+      if (response.ok && response.result.pending_count != null) {
+        out.textContent = "待上传 " + response.result.pending_count + " 块 · " + (response.result.last_error ?? "无错误");
+      } else if (!response.ok) out.textContent = response.error.message;
+      else out.textContent = response.result.recording ? "正在录音" : "当前未录音";
+      await refresh();
+    };
+    actions.append(b);
+  }
+  async function refresh() {
+    const methods = await bridge?.capabilities(true);
+    if (!methods?.includes("recorder_status")) return;
+    const state = await bridge.call("recorder_status");
+    if (!state.ok) return;
+    const source = state.result.source;
+    document.querySelector("#source").textContent = "当前来源 · " + ({phone:"手机",ble:"录音设备",bean:"录音豆"}[source] ?? "未选择");
+    actions.replaceChildren();
+    if (methods.includes("recording_control")) {
+      for (const [action, label] of Object.entries({start:"开始",pause:"暂停",resume:"继续",stop:"停止"})) {
+        if (bridge.details.recording_actions?.includes(action)) {
+          button(label, () => bridge.call("recording_control", { action, source, command_id:commandId() }));
+        }
+      }
+    }
+    if (methods.includes("upload_status")) button("查看待上传", () => bridge.call("upload_status"));
+  }
+  await refresh();
+</script>
+</html>

@@ -1,29 +1,34 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/recorder_page.dart';
 
 // A recorder whose card has no file system: the page offers to format it, asks first with its size, waits for the
-// board, then says the new size; a card that reads fine gets no such button.
+// board, then says the new size; a mounted card requires explicit force.
 void main() {
   Map hw = {};
   final asked = <int>[];
   var answer = 0;  // the board's
   setUp(() {
+    SharedPreferences.setMockInitialValues({});
     asked.clear();
     answer = 0;
     hw = {'store': -19, 'free_kb': 0, 'total_kb': 0, 'card': 'blank', 'card_kb': 31166976, 'battery': 80};
   });
   Future<void> open(WidgetTester tester) async {
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'), (call) async {
+      if (call.method == 'deviceName') return 'phone';
       if (call.method == 'recorder') return {'name': 'LR-P3-TEST', 'model': 'LR-P3'};
-      if (call.method == 'status') return {'running': true, 'connected': true, 'hw': hw};
-      if (call.method == 'formatCard') {
-        asked.add(call.arguments['code']);
+      if (call.method == 'status') return {'running': true, 'connected': true, 'hw': {...hw, 'name': 'LR-P3-TEST'}};
+      if (call.method == 'boardAction') {
+        if (call.arguments['action'] == 'inspect') return {'kb': hw['card_kb'], 'card': hw['card']};
+        expect(call.arguments['force'], hw['card'] == 'ok');
+        asked.add(call.arguments['kb']);
         await Future.delayed(const Duration(seconds: 20));
         if (answer == 0) hw = {'store': 0, 'free_kb': 31160000, 'total_kb': 31162368, 'card': 'ok', 'card_kb': 31166976, 'battery': 80};
-        return answer;
+        return {'status': answer};
       }
       return null;
     });
@@ -58,7 +63,7 @@ void main() {
     expect(find.text('Formatted: 29.72 GB. The recorder now records to the card.'), findsOneWidget);
     await tester.tap(find.text('OK'));
     await tester.pump();
-    expect(find.text('Format card'), findsNothing);
+    expect(find.text('Format card'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 3));
   });
@@ -77,8 +82,25 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
   });
 
-  testWidgets('a card that reads, or a failing one, has no format button', (tester) async {
-    for (final card in ['ok', 'failing', 'none', null]) {
+  testWidgets('confirmed mounted card reports old firmware and never retries', (tester) async {
+    hw = {...hw, 'card': 'ok', 'store': 0};
+    answer = -17;
+    await open(tester);
+    await tester.scrollUntilVisible(find.text('Format card'), 200);
+    await tester.tap(find.text('Format card'));
+    await tester.pump();
+    expect(find.textContaining('may not have finished uploading'), findsOneWidget);
+    await tester.tap(find.text('Erase and format'));
+    await tester.pump(const Duration(seconds: 21));
+    await tester.pump();
+    expect(find.textContaining('Update the recorder firmware first'), findsOneWidget);
+    expect(asked, [31166976]);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('a failing or absent card has no format button', (tester) async {
+    for (final card in ['failing', 'none', null]) {
       hw = {'store': card == 'ok' ? 0 : -5, 'free_kb': 1, 'total_kb': card == 'ok' ? 2 : 0, 'card': card, 'card_kb': 31166976};
       await open(tester);
       expect(find.text('Format card'), findsNothing);

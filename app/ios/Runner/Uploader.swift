@@ -29,6 +29,9 @@ final class Uploader: Thread {
     self.dir = owner.chunks
   }
 
+  private let wake = DispatchSemaphore(value: 0)
+  func wakeRetry() { wake.signal() }
+
   func retry() {
     haltedAt = 0
     if let c = note?["code"] as? String, ["uploadUnauthorized", "uploadRefused"].contains(c) { note = nil }
@@ -65,7 +68,7 @@ final class Uploader: Thread {
     }
     if note?["code"] as? String == "connectionRequired" { note = nil }
     owner.maintainCopies()
-    if UploadAnswer.waits(haltedAt: haltedAt, now: Recorder.now(), beanWifi: UploadPath.device != nil) { Thread.sleep(forTimeInterval: 2); return }
+    if UploadAnswer.waits(haltedAt: haltedAt, now: Recorder.now(), beanWifi: UploadPath.device != nil) { _ = wake.wait(timeout: .now() + 2); return }
     // a recorder's pieces from its hold (a bean's: its live transfer) on go first: what is said now, ahead of a
     // backlog read off its card or left by an outage (11-20: after a Wi-Fi fast transfer the live page waited 4 min)
     let all = Uploader.files(dir), ahead = { [owner] (f: URL) in
@@ -143,7 +146,7 @@ final class Uploader: Thread {
       }
       note = ["code": "uploadFailed", "detail": error.localizedDescription]
       if #available(iOS 17.0, *) { Glance.requestTick() }
-      Thread.sleep(forTimeInterval: 5 * Double(min(fails, 6)))
+      _ = wake.wait(timeout: .now() + 5 * Double(min(fails, 6)))
     }
   }
 

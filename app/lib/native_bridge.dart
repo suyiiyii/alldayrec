@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
 
+import 'action_prompt.dart';
 import 'client_extensions.dart';
 import 'device_command.dart';
 import 'recorder.dart';
@@ -18,20 +20,72 @@ class NativeBridge {
   final Future<void> Function(String) reply;
   final Future<String?> Function(String?) scan;
   final DeviceCommands commands;
+  final Future<Map> Function()? state;
+  final Future<Map> Function(String, Map, Future<bool> Function(), Future<void> Function())? control;
+  final bool Function()? visible;
+
+  // Platform pointer events are not available to page scripts. Pair a single
+  // tap with the exact call made synchronously by the top document's button.
+  Stopwatch? _tap;
+  String? _tappedDevice;
+  void tap(String? device) {
+    _tap = Stopwatch()..start();
+    _tappedDevice = device;
+  }
+
+  // Use a new verifier for every document. A page-defined legacy hook
+  // must never stand in for our capture listener.
+  String _verifier = '';
+  String installClick() {
+    final random = Random.secure();
+    if (_verifier.isEmpty) {
+      _verifier = '_adr_${List.generate(4, (_) => random.nextInt(1 << 32)).join('_')}';
+    }
+    return captureClick.replaceAll('__alldayrecConsume', _verifier);
+  }
+
+  static const captureClick = r'''
+    (() => {
+      if (window !== window.top || window.__alldayrecGesture) return;
+      let click, request;
+      window.addEventListener('click', e => {
+        click = e.isTrusted && e.target.closest?.('button') ? e : null;
+        request = null;
+      }, true);
+      Object.defineProperty(window, '__alldayrecGesture', {value: raw => {
+        if (!click || window.event !== click || !click.eventPhase ||
+            !document.hasFocus() || document.visibilityState !== 'visible') return;
+        click = null;
+        request = raw;
+      }});
+      Object.defineProperty(window, '__alldayrecConsume', {value: raw => {
+        const ok = raw === request && document.hasFocus() && document.visibilityState === 'visible';
+        request = null;
+        return ok;
+      }});
+    })()
+  ''';
+
   final Future<bool> Function(String, int, Map) confirm;
   final void Function() offline;
   NativeBridge({required this.server, required this.owner, required this.active, required this.currentUrl,
     required this.evaluate, required this.reply, required this.scan, required this.commands,
-    required this.confirm, required this.offline});
+    required this.confirm, required this.offline, this.control, this.visible, this.state});
 
   bool _queried = false;
   int _document = 0;
   void started() {
     _document++;
+    _tap = null;
+    _verifier = '';
     _queried = false;
   }
 
-  static const methods = ['capabilities', 'scan_qr', 'share', 'notify', 'recorder_status', 'device_command'];
+  static const methods = ['capabilities', 'scan_qr', 'share', 'notify', 'recorder_status', 'device_command',
+    'recording_control', 'set_recording_source', 'retry_upload', 'upload_status',
+    'open_permissions', 'open_connection', 'open_device', 'device_action'];
+
+  Future<Map> snapshot() => state?.call() ?? Recorder.status();
 
   Future<void> receive(String raw) async {
     final generation = _document;
@@ -44,6 +98,12 @@ class NativeBridge {
       return;
     }
     if (msg is! Map || msg['id'] is! String || !RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(msg['id'])) return;
+    final method = msg['method'], args = msg['params'] ?? const {};
+    final beanRequest = method == 'recording_control' && args is Map && args['source'] == 'bean';
+    final tap = _tap, tappedDevice = _tappedDevice;
+    final clicked = beanRequest && tap != null && tap.elapsedMilliseconds < 900 && visible?.call() == true;
+    if (beanRequest) _tap = null;
+    if (method != 'capabilities' && visible?.call() == false) return;
     final url = await currentUrl();
     if (!current() || !strictOrigin(url, server)) return;
     final pageOrigin = Uri.parse(url!).origin;
@@ -52,6 +112,7 @@ class NativeBridge {
       final page = await currentUrl();
       return current() && strictOrigin(page, server) && Uri.parse(page!).origin == pageOrigin;
     }
+    Future<bool> allowed() async => await trusted() && visible?.call() != false;
     final origin = jsonEncode(pageOrigin);
     final guard = 'window === window.top && location.origin === $origin';
     final id = jsonEncode(msg['id']);
@@ -59,20 +120,54 @@ class NativeBridge {
         !await trusted()) {
       return;
     }
-    final method = msg['method'], args = msg['params'] ?? const {};
     Map? result;
     String? error, message;
     try {
       if (args is! Map) throw PlatformException(code: 'invalid_params');
       if (method == 'capabilities') {
+        final summary = recorderSummary(await snapshot());
+        final board = summary['device_type'] == 'lr' && summary['connected'] == true;
+        final bean = summary['device_type'] == 'bean' && summary['connected'] == true;
         result = {'bridge_version': 1, 'platform': Platform.operatingSystem, 'app_version': (await Recorder.version()).split('+').first,
-          'methods': methods};
+          'methods': methods, 'device_actions': board ? boardActions : [],
+          'recording_actions': board ? ['pause','resume'] : bean || summary['source'] == 'phone'
+              ? ['start','pause','resume','stop'] : [],
+          'raw_op_ranges': board ? [[48,127]] : []};
         if (!await trusted()) return;
         _queried = true;
       } else if (!_queried || !methods.contains(method)) {
         error = 'unsupported_method';
+      } else if (!await allowed()) {
+        return;
       } else if (method == 'device_command') {
-        result = await commands.execute(args, owner, trusted, confirm);
+        result = await commands.execute(args, owner, allowed, confirm);
+      } else if (method == 'upload_status') {
+        final s = await snapshot(), note = s['note'];
+        final code = note is Map ? note['code'] : null;
+        result = {'pending_count': s['pending'] ?? 0,
+          'last_error': code is String && RegExp(r'^[a-zA-Z0-9_]{1,64}$').hasMatch(code) ? code : null};
+      } else if (method is String && method.startsWith('open_')) {
+        if (control == null) throw PlatformException(code: 'unsupported_method');
+        result = await control!(method, args, allowed, () async {});
+      } else if (const {'recording_control','set_recording_source','device_action','retry_upload'}.contains(method)) {
+        final name = args['action'];
+        final action = boardActions.contains(name) || const ['start','stop','resume'].contains(name) ? name : method;
+        result = await commands.action(owner, args['command_id'], action, allowed, (commit) async {
+          if (beanRequest) {
+            final status = await snapshot();
+            if (status['connected'] != true || status['hw']?['name'] == null) {
+              throw PlatformException(code: 'device_not_connected');
+            }
+            if (_verifier.isEmpty || !clicked || tappedDevice == null || !(tappedDevice.startsWith('D3200-')) ||
+                await evaluate('$guard && window.$_verifier?.(${jsonEncode(raw)}) === true') != true ||
+                status['hw']['name'] != tappedDevice) {
+              throw PlatformException(code: 'user_gesture_required');
+            }
+          }
+          if (control == null) throw PlatformException(code: 'unsupported_method');
+          if (!await allowed()) throw PlatformException(code: 'untrusted_origin');
+          return control!(method, {...args, if (beanRequest) '_clicked': tappedDevice}, allowed, commit);
+        });
       } else if (method == 'scan_qr') {
         final hint = nonempty(args['hint']);
         final text = await scan(hint != null && hint.length <= 120 ? hint : null);
@@ -96,7 +191,7 @@ class NativeBridge {
         await Recorder.notifyLocal(title, body, link, tag != null && tag.length <= 64 ? tag : null);
         result = {'delivered': true};
       } else {
-        result = recorderSummary(await Recorder.status());
+        result = recorderSummary(await snapshot());
       }
     } on PlatformException catch (e) {
       error = e.code;

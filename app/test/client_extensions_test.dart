@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:live_record/client_extensions.dart';
+import 'package:live_record/action_prompt.dart';
 import 'package:live_record/device_command.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/native_bridge.dart';
@@ -20,12 +21,15 @@ void main() {
   final calls = <String>[];
   var device = board;
   var connected = true;
+  var model = 'LR-P2', battery = 88;
   String? nativeFailure;
   var replySize = 2;
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     device = board;
     connected = true;
+    model = 'LR-P2';
+    battery = 88;
     nativeFailure = null;
     replySize = 2;
     calls.clear();
@@ -35,7 +39,13 @@ void main() {
       calls.add(call.method);
       switch (call.method) {
         case 'status':
-          return {'connected': connected, 'source': 'ble', 'hw': {'name': device, 'battery': 88, 'private': 'hidden'}};
+          return {'connected': connected, 'source': 'ble', 'hw': {'name': device, 'battery': battery, 'model': model, 'private': 'hidden'}};
+        case 'recorder':
+          return {'name': device};
+        case 'boardAction':
+          return {};
+        case 'deviceName':
+          return 'phone';
         case 'deviceCommand':
           final args = call.arguments as Map;
           if (nativeFailure != null) throw PlatformException(code: nativeFailure!);
@@ -124,7 +134,7 @@ void main() {
   test('only the reserved opcodes can reach the native layer', () async {
     for (var op = 0; op <= 255; op++) {
       final result = run({...base, 'op': op, 'command_id':'command-$op', 'kind':'silent'});
-      if (op >= 64 && op <= 95) {
+      if (op >= 48 && op <= 127) {
         expect((await result)['op'], op);
       } else {
         await expectLater(result, fails('opcode_forbidden'));
@@ -133,7 +143,7 @@ void main() {
     for (final op in [64.0, '64', -1, 320, true]) {
       await expectLater(run({...base, 'op': op}), fails('opcode_forbidden'));
     }
-    expect(writes.length, 32);
+    expect(writes.length, 80);
     expect(logs.length, 261);
     expect(logs.first['outcome'], 'rejected_opcode');
   });
@@ -215,6 +225,126 @@ void main() {
     final no = await run({...base, 'command_id':'command-3','kind':'silent','timeout_ms':40000,'expect_reply':false});
     expect(no['reply_b64'], isNull);
     expect(writes.last['timeout'], 30000);
+  });
+
+  test('online confirmation uses real facts once, offline and partial policies fail safe', () {
+    const copy = {'title':'{device_name}', 'body':'{pending_count} / {pending_bytes} · {connected}',
+      'confirm_label':'Proceed','cancel_label':'Back'};
+    final config = {'with_pending':copy,'without_pending':{...copy,'title':'Empty'}};
+    for (final action in dangerous) {
+      Prompt? prompt(Object? policy, {int? n = 3, bool force = false}) =>
+          actionPrompt(action, '{connected}', {'count':n,'bytes':512}, policy, zh:true, connected:true, force:force);
+      final filled = prompt(config)!;
+      expect(filled.title, '{connected}');
+      expect(filled.body, contains('3 / 512 B · 已连接'));
+      expect(filled.body, contains('未上传'));
+      expect(filled.confirm, 'Proceed');
+      expect(filled.cancel, 'Back');
+      expect(filled.body, contains(action == 'unbind' ? '不会清空' : '永久丢失'));
+      expect(prompt(config, n:0)!.title, 'Empty');
+      expect(prompt(null, n:null)!.body, contains('可能还有没传完的录音'));
+      expect(prompt({'confirm':false}, n:null), isNotNull);
+      expect(prompt({'confirm':false}), isNull);
+      for (final broken in [{'with_pending':copy}, {...config,'confirm':0},
+          for (final body in ['<div>', '', '{unknown}', '{}']) {...config,'without_pending':{...copy,'body':body}}]) {
+        expect(prompt(broken)!.confirm, isNot('Proceed'));
+      }
+      if (action == 'format') expect(prompt({'confirm':false}, force:true), isNotNull);
+    }
+  });
+
+  testWidgets('web DFU blocks USB-only and low power before prompting and checks again after consent', (tester) async {
+    await tester.pumpWidget(const MaterialApp(localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales, home: Scaffold(body: Text('device'))));
+    final context = tester.element(find.text('device'));
+    Future<Map> prepare() => prepareBoardAction(context, board, 'firmware_update', () async => true, firmwareModel: model);
+    model = 'LR-P1';
+    await expectLater(prepare(), fails('device_not_supported'));
+    model = 'LR-P2';
+    battery = 19;
+    await expectLater(prepare(), fails('busy'));
+    expect(find.byType(AlertDialog), findsNothing);
+    battery = 90;
+    final check = expectLater(prepare(), fails('busy'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsOneWidget);
+    battery = 15;
+    await tester.tap(find.byType(FilledButton));
+    await tester.pumpAndSettle();
+    await check;
+    expect(calls, isNot(contains('dfu')));
+  });
+
+  test('bean requires a visible native tap and matching click once, bound to this device and document', () async {
+    device = 'D3200-ABCD';
+    var visible = true, click = false, executed = 0;
+    final replies = <String>[];
+    final bridge = NativeBridge(server: server, owner:'account', active: () => true, visible: () => visible,
+      currentUrl: () async => '$server/rec', evaluate: (js) async => !js.contains('_adr_') || click,
+      reply: (r) async => replies.add(r), scan: (_) async => null,
+      commands: runner, confirm: (_, _, _) async => false, offline: () {},
+      control: (method, args, trusted, commit) async {
+        await commit();
+        executed++;
+        return {'recording':true};
+      });
+    Future<void> send(String id, [String action = 'start']) => bridge.receive(jsonEncode({
+      'method':'recording_control','params':{'source':'bean','action':action,'command_id':id},'id':'req'}));
+    await bridge.receive(jsonEncode({'method':'capabilities','id':'init'}));
+    bridge.installClick();
+    expect(replies.last, contains('"device_actions":[]'));
+    connected = false;
+    await send('offline-01');
+    expect(replies.last, contains('device_not_connected'));
+    expect(executed, 0);
+    connected = true;
+    for (final action in ['start','pause','resume','stop']) {
+      await send('auto-$action', action);
+      expect(replies.last, contains('user_gesture_required'));
+    }
+    bridge.tap(device);
+    await send('test-001');
+    expect(replies.last, contains('user_gesture_required'));
+    click = true;
+    bridge.tap('D3200-DCBA');
+    await send('test-002');
+    expect(executed, 0);
+    bridge.tap(device);
+    bridge.started();
+    await bridge.receive(jsonEncode({'method':'capabilities','id':'next'}));
+    bridge.installClick();
+    await send('test-003');
+    expect(executed, 0);
+    visible = false;
+    bridge.tap(device);
+    await send('test-004');
+    visible = true;
+    await send('test-005');
+    expect(executed, 0);
+    bridge.tap(device);
+    await send('test-006');
+    expect(executed, 1);
+    await send('test-007');
+    expect(replies.last, contains('user_gesture_required'));
+    expect(executed, 1);
+    await bridge.receive(jsonEncode({'id':'raw','method':'device_command','params':{...base,'command_id':'test-006'}}));
+    expect(replies.last, contains('duplicate_command'));
+    expect(logs.any((e) => e['action'] == 'start' && e['outcome'] == 'ok'), isTrue);
+  });
+
+  test('upload status only exports a short code and count and LR advertises the full range', () async {
+    final replies = <String>[];
+    final bridge = NativeBridge(server: server, owner:'account', active: () => true,
+      currentUrl: () async => server, evaluate: (_) async => true, reply: (r) async => replies.add(r),
+      scan: (_) async => null, commands: runner, confirm: (_, _, _) async => false, offline: () {},
+      state: () async => {'source':'ble','hw':{'name':board}, 'connected':true,
+        'pending':7,'note':{'code':'uploadFailed', 'detail':'private'}});
+    await bridge.receive(jsonEncode({'id':'init','method':'capabilities'}));
+    expect(replies.last, contains('"raw_op_ranges":[[48,127]]'));
+    expect(replies.last, contains(jsonEncode(boardActions)));
+    await bridge.receive(jsonEncode({'id':'upload','method':'upload_status'}));
+    expect(replies.last, contains('"pending_count":7,"last_error":"uploadFailed"'));
+    expect(replies.last, isNot(contains('private')));
   });
 
   test('upgraded page can change its query while awaiting a reply but cannot leave its prefix', () async {

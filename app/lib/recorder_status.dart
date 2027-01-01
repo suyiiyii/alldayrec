@@ -107,7 +107,7 @@ String advText(AppLocalizations l, Map d) {
   ].join(' · ');
 }
 
-/// FORMAT's answer (Recorder.formatCard) in plain words: why the card was not formatted.
+/// FORMAT's answer (Recorder.boardAction) in plain words: why the card was not formatted.
 String formatFailText(AppLocalizations l, int err) => switch (err) {
       -17 => l.formatFailHasFs,
       -22 => l.formatFailChanged,

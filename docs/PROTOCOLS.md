@@ -507,6 +507,8 @@
 }
 ```
 
+开发联调可在同一服务器的 Web 开发入口下打开 `web/bridge-test.html`（Vite 路径 `/bridge-test.html`）。先调用 `capabilities()`，换设备或来源后用 `capabilities(true)` 刷新。录音豆须在顶层可见按钮的真实点击处理器内同步调用 `nativeBridge.call`，不得先异步查询能力。未装桥时页面不操作设备。
+
 #### 2) `scan_qr` — 扫二维码
 
 - `params`: `{ "hint"?: string }`（可选扫码页提示文案，≤ 120 字符）
@@ -785,7 +787,7 @@
 
 ### 5.3 FORMAT 的兼容扩展
 
-`firmware/devkit/src/lr_store.c` 的 `time_read` 在 TIME 偏移 49–52 给出 `card_kb = lr_sd_sectors / 2`。`ctrl_write` 只要长度 ≥5 就把偏移 1–4 作为小端 `c.file`，`format_card(c.file)` 用它校验容量。`Ble.kt`、`Ble.swift` 现发 5 字节，`recorder_page.dart` 仅在 `card == "blank"` 且容量为正时提供入口。新 App 对已挂载介质也提供显式强制格式化入口。
+`firmware/devkit/src/lr_store.c` 的 `time_read` 在 TIME 偏移 49–52 给出 `card_kb = lr_sd_sectors / 2`。App 用当前值生成请求。设备页对空白卡发普通帧，对已挂载卡在确认后发强制帧。固件在存储独占期间复核容量，SD 还要核对重新探测的 CID。内置 NAND / NOR 通过介质日志的删除记录清空目录，不保证物理覆写。
 
 | CTRL 帧（多字节整数均小端） | 长度 | 语义 |
 |---|---|---|

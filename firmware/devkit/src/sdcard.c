@@ -298,10 +298,8 @@ int mount_sd_card_reset(void)
     return err;
 }
 
-/* FORMAT (lr_store.c): the card tried again from scratch first, and formatted only if it still answers and still holds
- * no file system and still has the size the user confirmed (kb, its KB; else -EINVAL: a card swapped in since); one that
- * mounts now, or shows a volume all the same (foreign), is never formatted (-EEXIST), one that does not answer neither
- * (-ENODEV).
+/* FORMAT (lr_store.c): probe again, match the confirmed capacity and CID. Only explicit force can
+ * replace a mounted file system. A foreign volume or an unreadable card stays protected.
  * As the owner agreed (11-08): FAT32 up to 32 GB (SDHC, as the SD spec has it), exFAT above (SDXC). FAT32 because an
  * exFAT file's directory entry set spans two sectors for ~1 in 8 of our files and every f_sync rewrites it whole: cut
  * between the two writes, it is torn and the whole /LR takes no new file (#247, not fixed in main); FAT32's sync
@@ -317,14 +315,25 @@ int mount_sd_card_reset(void)
  * a FAT32 volume that mounted with half of its FAT the card's old data. So FAT32 goes in an MBR partition (from sector
  * 63; its FAT off the allocation units, the data area on them), whose table FatFs writes last, on a sector 0 zeroed
  * before. work: f_mkfs's buffer, a multiple of 512 B: the FAT is written that much at a time (4 KB: ~1000 writes). */
-int format_sd_card(uint32_t kb, void *work, uint32_t len)
+int format_sd_card(uint32_t kb, void *work, uint32_t len, bool force)
 {
-    unmount_sd_card();
+    uint8_t cid[sizeof(lr_sd_cid)];
+    memcpy(cid, lr_sd_cid, sizeof(cid));
+    if (sd_enabled && fs_unmount(&mount_point)) {
+        return -EIO;
+    }
+    sd_enabled = false;
     int err = mount_sd_card_reset();
-    if (!lr_sd_blank) {
+    if (!lr_sd_blank && (!force || err)) {
         return !err || lr_sd_foreign ? -EEXIST : -ENODEV;
     }
-    if (lr_sd_sectors / 2 != kb) {
+    if (!err) {
+        if (fs_unmount(&mount_point)) {
+            return -EIO;
+        }
+        sd_enabled = false;
+    }
+    if (!kb || lr_sd_sectors / 2 != kb || memcmp(cid, lr_sd_cid, sizeof(cid))) {
         return -EINVAL;
     }
     // the first 32 sectors zeroed first: sector 0 stays blank until f_mkfs's last write (above), and nothing of an old

@@ -19,6 +19,7 @@ bool strictOrigin(String? url, String server) {
       (u.scheme != 'https' && u.scheme != 'http') || !sameOrigin(url, server)) {
     return false;
   }
+  if (s.userInfo.isNotEmpty || url!.contains('\\') || RegExp(r'%(?:2f|5c|25)', caseSensitive: false).hasMatch(u.path)) return false;
   final base = s.path.replaceFirst(RegExp(r'/+$'), '');
   return base.isEmpty || u.path == base || u.path.startsWith('$base/');
 }

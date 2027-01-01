@@ -196,7 +196,7 @@ static void to_card(uint8_t why);
 
 /* The open file closed (SD mutex held). A close that fails, as a sync that does (append), may leave the file's length
  * on the card short of what went into it, and a READ ends there: taken as a failed write while the card was working. */
-static void close_segment(void)
+static int close_segment(void)
 {
     if (seg_open) {
         int err = fs_close(&seg_file);
@@ -205,7 +205,9 @@ static void close_segment(void)
             lr_log(LR_APPEND_ERR, 3, err, card_at);
             store_err = err;
         }
+        return err;
     }
+    return 0;
 }
 
 static bool append_failed;  // only the first failure of a run goes to the event log
@@ -611,6 +613,7 @@ static void put_sync(uint32_t frame, uint64_t epoch)
 enum { LIST = 1, READ = 2, STOP = 3, DELETE = 4, FORGET = 5, USB_DISK = 6, LOG = 7, ACK = 8, FORMAT = 9, SYNC = 0x10, FOLLOW = 0x13, PAUSE = 0x20, GAIN = 0x21, FIND = 0x22, DEBUG = 0x30 };
 struct cmd {
     uint8_t op;
+    bool force;
     uint32_t file, offset;
     uint64_t epoch;
     uint32_t frame;
@@ -656,6 +659,7 @@ void k_sys_fatal_error_handler(unsigned int reason, const z_arch_esf_t *esf)
     NVIC_SystemReset();
 }
 
+static bool formatted;  // keep the file boundary pending across a failed remount
 static bool formatting;  // FORMAT going on (the store thread): TIME's card state 5
 
 /* The card as TIME's features bits 1-3 say it (0: firmware older than this field): 1 it takes the stream, or is full
@@ -703,6 +707,15 @@ static ssize_t ctrl_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 {
     const uint8_t *b = buf;
     struct cmd c = {.op = len ? b[0] : 0};
+    if (c.op == FORMAT) {
+        if (offset) {
+            return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+        }
+        if (len != 5 && (len != 6 || b[5] != 1)) {
+            return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+        }
+        c.force = len == 6;
+    }
     if (len >= 5) {
         c.file = sys_get_le32(b + 1);
     }
@@ -1140,8 +1153,10 @@ static void link_slow(struct k_work *work)
 
 /* Send one file from offset; a newer command (STOP, another READ) ends it early. Where the time went: READ and
  * READ_TIME events (lr_log.h). */
+static int read_close_error;
 static void send_file(struct bt_conn *conn, uint32_t file, uint32_t off)
 {
+    read_close_error = 0;
     char p[32];
     struct fs_file_t f;
     fs_file_t_init(&f);
@@ -1202,7 +1217,7 @@ static void send_file(struct bt_conn *conn, uint32_t file, uint32_t off)
     }
     if (opened) {
         k_mutex_lock(&write_sdcard_mutex, K_FOREVER);
-        fs_close(&f);
+        read_close_error = fs_close(&f);
         k_mutex_unlock(&write_sdcard_mutex);
     }
     if (ok) {
@@ -1290,9 +1305,16 @@ static void retry_card(void)
             boot = was;
             seg = seg_size = 0;
             lr_log(LR_SEGMENT, 0, cur_file(), 0);
+        } else if (formatted && !seg_size) {
+            // Even an empty segment may already be known to a phone by its file number.
+            seg++;
+            card_behind = false;
+            lr_log(LR_SEGMENT, 0, cur_file(), 0);
         } else {
             restart_segment();
         }
+        formatted = false;
+        read_close_error = 0;
         store_err = 0;
         k_mutex_unlock(&stream_mtx);
         count_free();
@@ -1501,33 +1523,57 @@ static void debug(struct bt_conn *conn, uint8_t sub, uint16_t a, uint16_t b, uin
 }
 #endif
 
-/* FORMAT code: a card that answers and holds no FAT or exFAT volume formatted (sdcard.c format_sd_card), then taken
- * as a card put in now (retry_card): its DIR, the boot's count if there was no card at boot, a new segment. Never a card
- * that mounts or shows a volume (foreign): format_sd_card tries it again from scratch first. The code is the card's KB as TIME read it, the size the
- * app asked the user about: a FORMAT that was not asked for, or for another card, is turned down. Meanwhile the card
- * takes nothing (store_err), the stream goes on to LIVE; the main loop feeds the watchdog as ever (prio 0, above this
- * thread). 0, or -EEXIST it has a file system, -EINVAL a wrong code, -ENODEV it does not answer, -EIO the format or
- * the mount after it failed. FORMAT event: x 0 done or the error (positive), a sectors, b ms. */
-static int format_card(uint32_t code)
+/* The store thread has returned from send_file (including fs_close).
+ * Stop the card writer under its mutex. LIVE can continue while storage is
+ * unavailable, just as on a failed card. Never reuse a pre-format offset. */
+static int format_card(uint32_t code, bool force)
 {
-    if (!lr_sd_blank) {
-        return lr_sd_sectors ? -EEXIST : -ENODEV;
-    }
-    if (code != lr_sd_sectors / 2) {
-        return -EINVAL;
-    }
     k_mutex_lock(&write_sdcard_mutex, K_FOREVER);
+    int err = !lr_sd_sectors ? -ENODEV : !force && !lr_sd_blank ? -EEXIST :
+              !code || code != lr_sd_sectors / 2 ? -EINVAL : store_err == -EBUSY ? -EBUSY : 0;
+    if (err) {
+        k_mutex_unlock(&write_sdcard_mutex);
+        return err;
+    }
+    if (read_close_error) {
+        k_mutex_unlock(&write_sdcard_mutex);
+        return -EIO;
+    }
+    if (phone_mode) {
+        to_card(4);
+    }
+    if (card_up() && !lr_sd_blank) {
+        k_mutex_unlock(&write_sdcard_mutex);
+        return -EIO;
+    }
+    k_mutex_lock(&stream_mtx, K_FOREVER);
+    write_out();
+    k_mutex_unlock(&stream_mtx);
+    card_drain();
+    if (close_segment() || (!lr_sd_blank && store_err && store_err != -ENOSPC)) {
+        k_mutex_unlock(&write_sdcard_mutex);
+        return -EIO;
+    }
     int64_t t0 = k_uptime_get();
     formatting = true;
-    int err = format_sd_card(code, chunk, sizeof(chunk));  // the code checked again on the card probed afresh
-    formatting = false;
+    k_mutex_lock(&stream_mtx, K_FOREVER);
+    store_err = -EIO;  // suspend new batches until retry_card has mounted the volume
+    k_mutex_unlock(&stream_mtx);
+    err = format_sd_card(code, chunk, sizeof(chunk), force);
+    if (!err) {
+        formatted = true;
+        ring_drop(ring_used());
+        card_file = UINT32_MAX;
+        card_at = 0;
+    }
     uint32_t ms = k_uptime_get() - t0;
     k_mutex_unlock(&write_sdcard_mutex);
     LOG_INF("format: %d in %u ms", err, ms);
     lr_log(LR_FORMAT, -err, lr_sd_sectors, ms);
     retries = 0;
     retry_card();  // a card that mounts after all is taken as it is too
-    return err ?: store_err ? -EIO : 0;
+    formatting = false;
+    return err ? err : (store_err ? -EIO : 0);
 }
 
 static void store_thread(void)
@@ -1588,7 +1634,7 @@ static void store_thread(void)
             uint16_t max = MIN(bt_gatt_get_mtu(conn) - 3 - 4, sizeof(pkt) - 4) / 16;
             reply(conn, 0x87, lr_log_read(c.file, pkt + 4, max, send_log, conn), 0, 0);
         } else if (c.op == FORMAT) {
-            int err = format_card(c.file);
+            int err = format_card(c.file, c.force);
             reply(conn, 0x89, total_kb, (uint8_t) err, 1);
 #ifdef CONFIG_LR_POWER_DEBUG
         } else if (c.op == DEBUG) {
