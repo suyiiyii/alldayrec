@@ -17,6 +17,7 @@ type: reference
 - `tenants.json` 里只有一个租户、且它的 token 为空时，不做认证。
 - 写固件的接口（`POST /api/firmware`、`PATCH /api/firmware/{model}/{version}`）另外要 `X-Firmware-Token: <FIRMWARE_TOKEN>`。
 
+- `GET /api/client-config` 的 `recorder_ownership` 提供 `protocol_versions: [2]`、`certificate_endpoint`、`instance_id`、`tenant_uid`、配置格式 `ownership_version: 1` 和 `permissions: ["use"]`。
 - `POST /api/recorder-ownership/certificate` 要求有 `use` 权限的 Bearer 凭据，不能只用 cookie。JSON 仅含 `phone_pub`（32 字节原始 Ed25519 公钥，无填充 Base64url），响应的 `cert` 为同编码的 177 字节离线证书。
 
 ## 时刻和本地日期
@@ -767,63 +768,3 @@ type: reference
 | 方法 | 说明 | 参数 |
 |---|---|---|
 | `POST` | Issue a 100-year offline LR certificate for the authenticated tenant's phone. | — |
-
-### `/api/recorder-ownership/query`
-
-| 方法 | 说明 | 参数 |
-|---|---|---|
-| `POST` | Query recorder ownership state on this instance without mutating state or issuing a lease. | — |
-
-### `/api/recorder-ownership/claim`
-
-| 方法 | 说明 | 参数 |
-|---|---|---|
-| `POST` | Reserve a claim lease for an unowned recorder with matching trusted claim authorization. | — |
-
-### `/api/recorder-ownership/share`
-
-| 方法 | 说明 | 参数 |
-|---|---|---|
-| `POST` | Atomically replace a recorder's same-tenant sharing scope when owned and idle. | — |
-
-### `/api/recorder-ownership/lease`
-
-| 方法 | 说明 | 参数 |
-|---|---|---|
-| `POST` | Reserve a 300-second exclusive connect, repair, or board_clear lease. | — |
-
-### `/api/recorder-ownership/renew`
-
-| 方法 | 说明 | 参数 |
-|---|---|---|
-| `POST` | Issue a replacement 300-second renew lease for an active committed usage session. | — |
-
-### `/api/recorder-ownership/release`
-
-| 方法 | 说明 | 参数 |
-|---|---|---|
-| `POST` | Reserve a release lease after trusted media cleanup verification and idle checks. | — |
-
-### `/api/recorder-ownership/grant`
-
-| 方法 | 说明 | 参数 |
-|---|---|---|
-| `POST` | Verify managed LR HELLO + CHALLENGE and sign a single-use §9 GRANT with board_key. | — |
-
-### `/api/recorder-ownership/commit`
-
-| 方法 | 说明 | 参数 |
-|---|---|---|
-| `POST` | Commit, cancel, or freeze as uncertain a previously permitted ownership lease. | — |
-
-### `/api/recorder-ownership/result`
-
-| 方法 | 说明 | 参数 |
-|---|---|---|
-| `POST` | Inspect the current status and view of a prior lease request without transferring the lease. | — |
-
-### `/api/recorder-ownership/close`
-
-| 方法 | 说明 | 参数 |
-|---|---|---|
-| `POST` | Release an active usage lease cleanly while preserving pairing and ownership. | — |

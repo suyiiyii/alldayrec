@@ -17,6 +17,7 @@ the server's OpenAPI. Each description is the first sentence of the endpoint fun
 - When `tenants.json` has a single tenant whose token is empty, there is no authentication.
 - The firmware writes (`POST /api/firmware`, `PATCH /api/firmware/{model}/{version}`) also need `X-Firmware-Token: <FIRMWARE_TOKEN>`.
 
+- In `GET /api/client-config`, `recorder_ownership` provides `protocol_versions: [2]`, `certificate_endpoint`, `instance_id`, `tenant_uid`, the config schema `ownership_version: 1`, and `permissions: ["use"]`.
 - `POST /api/recorder-ownership/certificate` requires a Bearer credential with `use` permission. Cookies alone are insufficient. Send only `phone_pub` (32 raw Ed25519 bytes) in JSON. Both the public key and the returned 177-byte offline `cert` use unpadded Base64url.
 
 ## Instants and calendar days
@@ -767,63 +768,3 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | Method | Description | Parameters |
 |---|---|---|
 | `POST` | Issue a 100-year offline LR certificate for the authenticated tenant's phone. | — |
-
-### `/api/recorder-ownership/query`
-
-| Method | Description | Parameters |
-|---|---|---|
-| `POST` | Query recorder ownership state on this instance without mutating state or issuing a lease. | — |
-
-### `/api/recorder-ownership/claim`
-
-| Method | Description | Parameters |
-|---|---|---|
-| `POST` | Reserve a claim lease for an unowned recorder with matching trusted claim authorization. | — |
-
-### `/api/recorder-ownership/share`
-
-| Method | Description | Parameters |
-|---|---|---|
-| `POST` | Atomically replace a recorder's same-tenant sharing scope when owned and idle. | — |
-
-### `/api/recorder-ownership/lease`
-
-| Method | Description | Parameters |
-|---|---|---|
-| `POST` | Reserve a 300-second exclusive connect, repair, or board_clear lease. | — |
-
-### `/api/recorder-ownership/renew`
-
-| Method | Description | Parameters |
-|---|---|---|
-| `POST` | Issue a replacement 300-second renew lease for an active committed usage session. | — |
-
-### `/api/recorder-ownership/release`
-
-| Method | Description | Parameters |
-|---|---|---|
-| `POST` | Reserve a release lease after trusted media cleanup verification and idle checks. | — |
-
-### `/api/recorder-ownership/grant`
-
-| Method | Description | Parameters |
-|---|---|---|
-| `POST` | Verify managed LR HELLO + CHALLENGE and sign a single-use §9 GRANT with board_key. | — |
-
-### `/api/recorder-ownership/commit`
-
-| Method | Description | Parameters |
-|---|---|---|
-| `POST` | Commit, cancel, or freeze as uncertain a previously permitted ownership lease. | — |
-
-### `/api/recorder-ownership/result`
-
-| Method | Description | Parameters |
-|---|---|---|
-| `POST` | Inspect the current status and view of a prior lease request without transferring the lease. | — |
-
-### `/api/recorder-ownership/close`
-
-| Method | Description | Parameters |
-|---|---|---|
-| `POST` | Release an active usage lease cleanly while preserving pairing and ownership. | — |

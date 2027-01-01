@@ -199,7 +199,7 @@ def _is_ownership_path(scope: Mapping[str, Any]) -> bool:
     return scope.get("type") == "http" and scope.get("path", "").startswith("/api/recorder-ownership/")
 
 
-def _ownership_deny(status_code: int, reason: str) -> JSONResponse:
+def certificate_denied(status_code: int, reason: str) -> JSONResponse:
     return JSONResponse(
         {"decision": "deny", "reason": reason, "request_id": None},
         status_code=status_code,
@@ -288,7 +288,7 @@ class Tenants:
                     if scope["type"] == "websocket":
                         return await send({"type": "websocket.close", "code": 4403})
                     if _is_ownership_path(scope):
-                        return await _ownership_deny(403, "forbidden")(scope, receive, send)
+                        return await certificate_denied(403, "forbidden")(scope, receive, send)
                     return await Response("forbidden", 403, headers={"Cache-Control": "no-store"})(scope, receive, send)
                 tenant.enter(outcome.tenant)
                 scope = {**scope, "auth": outcome, "auth_public": False}
@@ -312,7 +312,7 @@ class Tenants:
                 if scope["type"] == "websocket":
                     return await send({"type": "websocket.close", "code": 4401})
                 if _is_ownership_path(scope):
-                    return await _ownership_deny(401, "unauthenticated")(scope, receive, send)
+                    return await certificate_denied(401, "unauthenticated")(scope, receive, send)
                 return await Response("authentication required", 401, headers={"Cache-Control": "no-store"})(scope, receive, send)
 
         ownership_req = _is_ownership_path(scope)
@@ -342,10 +342,10 @@ class Tenants:
             if scope["type"] == "websocket":
                 return await send({"type": "websocket.close", "code": 4401})
             if ownership_req:
-                return await _ownership_deny(401, "unauthenticated")(scope, receive, send)
+                return await certificate_denied(401, "unauthenticated")(scope, receive, send)
             return await Response("token required: open /?token=<your token> once", 401)(scope, receive, send)
         if ownership_req and auth_via == "cookie":
-            return await _ownership_deny(401, "unauthenticated")(scope, receive, send)
+            return await certificate_denied(401, "unauthenticated")(scope, receive, send)
         tenant.enter(t)  # this request's task and what it starts
         scope = {**scope, "auth_via": auth_via}
         # Keep the non-HttpOnly scope cookie aligned for browser/WebView page and API sessions (including existing

@@ -87,6 +87,7 @@ type: reference
 - `tenants.json` 里只有一个租户、且它的 token 为空时，不做认证。
 - 写固件的接口（`POST /api/firmware`、`PATCH /api/firmware/{{model}}/{{version}}`）另外要 `X-Firmware-Token: <FIRMWARE_TOKEN>`。
 
+- `GET /api/client-config` 的 `recorder_ownership` 提供 `protocol_versions: [2]`、`certificate_endpoint`、`instance_id`、`tenant_uid`、配置格式 `ownership_version: 1` 和 `permissions: ["use"]`。
 - `POST /api/recorder-ownership/certificate` 要求有 `use` 权限的 Bearer 凭据，不能只用 cookie。JSON 仅含 `phone_pub`（32 字节原始 Ed25519 公钥，无填充 Base64url），响应的 `cert` 为同编码的 177 字节离线证书。
 
 ## 时刻和本地日期
@@ -130,6 +131,7 @@ the server's OpenAPI. Each description is the first sentence of the endpoint fun
 - When `tenants.json` has a single tenant whose token is empty, there is no authentication.
 - The firmware writes (`POST /api/firmware`, `PATCH /api/firmware/{{model}}/{{version}}`) also need `X-Firmware-Token: <FIRMWARE_TOKEN>`.
 
+- In `GET /api/client-config`, `recorder_ownership` provides `protocol_versions: [2]`, `certificate_endpoint`, `instance_id`, `tenant_uid`, the config schema `ownership_version: 1`, and `permissions: ["use"]`.
 - `POST /api/recorder-ownership/certificate` requires a Bearer credential with `use` permission. Cookies alone are insufficient. Send only `phone_pub` (32 raw Ed25519 bytes) in JSON. Both the public key and the returned 177-byte offline `cert` use unpadded Base64url.
 
 ## Instants and calendar days

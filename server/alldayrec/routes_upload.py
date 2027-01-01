@@ -474,7 +474,7 @@ async def client_config(request: Request):
     result.pop("recorder_ownership", None)
     try:
         ownership = await anyio.to_thread.run_sync(recorder_ownership.client_config_block, request, limiter=threads.DB)
-    except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError):
+    except (sqlite3.DatabaseError, OSError, ValueError):
         log.warning("recorder_ownership storage unavailable during GET /api/client-config")
         return JSONResponse(
             {"detail": "recorder ownership unavailable"},

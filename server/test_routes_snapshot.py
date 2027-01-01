@@ -166,16 +166,6 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("POST", "/api/pair/requests/{request_id}/reject", "reject"),
     ("POST", "/api/pair/verify", "verify"),
     ("POST", "/api/recorder-ownership/certificate", "ownership_certificate"),
-    ("POST", "/api/recorder-ownership/query", "ownership_query"),
-    ("POST", "/api/recorder-ownership/claim", "ownership_claim"),
-    ("POST", "/api/recorder-ownership/share", "ownership_share"),
-    ("POST", "/api/recorder-ownership/lease", "ownership_lease"),
-    ("POST", "/api/recorder-ownership/renew", "ownership_renew"),
-    ("POST", "/api/recorder-ownership/release", "ownership_release"),
-    ("POST", "/api/recorder-ownership/grant", "ownership_grant"),
-    ("POST", "/api/recorder-ownership/commit", "ownership_commit"),
-    ("POST", "/api/recorder-ownership/result", "ownership_result"),
-    ("POST", "/api/recorder-ownership/close", "ownership_close"),
 ]
 
 

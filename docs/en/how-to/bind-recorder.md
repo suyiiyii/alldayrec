@@ -1,32 +1,40 @@
 ---
 type: how-to
-description: "Bind a BLE recorder like LR-P3, or the Anker Soundcore Work, to a phone: it uploads while the phone is near and catches up when it is back. Also force-bind, unbind."
+description: "Pair an LR recorder or Anker Soundcore Work, identify a nearby recorder and keep recordings safe when switching phones."
 ---
 
 # How to bind a recorder
 
-A BLE recorder (such as [LR-P3](../reference/hardware.md)) has to be bound to a phone first. Once bound, it starts recording: when the phone is nearby, it uploads in real time; when the phone is away, it stores the audio on its card and catches up in the background once the phone is back. While unbound, it doesn't record, and the app records with the phone's mic. For the [Anker Soundcore Work](#anker-soundcore-work), follow the separate instructions below.
+An LR recorder such as [LR-P3](../reference/hardware.md) can upload while your phone is nearby and store audio for later when the phone is away. For the [Anker Soundcore Work](#anker-soundcore-work), follow the separate instructions below.
 
 ## Bind
 
 1. In the app, open **我的 › 录音设备** (Me › Recorder) and tap **添加录音设备** (Add recorder).
 2. The page lists the permissions you haven't granted yet (Bluetooth or "附近的设备" (Nearby devices), notifications, running in the background). Allow each one.
 3. Turn the recorder on (plugging in the charging cable is enough). Nearby recorders show up in the list. The name is printed on the recorder; when several are nearby, the one with the strongest signal is marked "最近" (Nearest).
-4. Tap **绑定** (Bind) next to it.
+4. If several unbound LR recorders appear, tap **响一下** (Ring) to make one sound for 5 seconds without pairing. Tap **绑定** (Bind) next to the right one.
 
-When the list marks a recorder "已绑定其他手机" (Bound to another phone), you can tap **强制绑定** (Force bind): the recorder binds to this phone, and the previous phone can no longer connect to it. When it is marked "正连着其他手机" (Connected to another phone), first unbind it on that phone, or turn off that phone's Bluetooth.
+**New LR firmware** binds the recorder to your account. Sign in online over HTTPS once on each phone to get its certificate. With a valid certificate the phone can reconnect offline. Another account cannot connect while the recorder is bound.
+
+**Older LR firmware** uses ordinary Bluetooth pairing, even offline. If another phone is connected, disconnect it first. The Anker D3200 also connects directly and keeps its original manufacturer binding.
+
+## Change phones or accounts
+
+For a new phone, sign in to the same account first. If a new LR recorder needs to be paired again, hold its button for 10 seconds. This clears Bluetooth pairings and keeps the recordings until you bind again. Using the same account and server key preserves them.
+
+**A different account or a changed server signing key will erase all recordings on the recorder once you confirm and authentication succeeds.** Sync anything you need first. If you expected to keep the recordings, cancel and check the account and server before continuing.
 
 ## Find nearby LR recorders, aliases, and OTA updates
 
-- **Find nearby LR recorders**: from the **录音设备** (Recorder) page, open **Find nearby LR recorders** to locate nearby open-source recorders by signal strength, trigger LED flash or buzzer ring (on models with a buzzer), and set custom aliases.
+- **Find nearby LR recorders**: from the **录音设备** (Recorder) page, open **Find nearby LR recorders** to locate nearby open-source recorders by signal strength, ring an unbound recorder or one connected to this phone, and set custom aliases.
 - **BLE firmware updates (OTA) and low-battery guard**: firmware updates run over BLE from **录音设备 › 固件更新** (Recorder › Firmware update), with live progress on the iPhone lock screen and Dynamic Island. Below 20% battery, the app blocks OTA by default to prevent mid-update power loss (with an explicit override if needed). Open-source recorders sync audio and receive firmware updates over BLE; USB is used for charging and CDC serial logs.
 
 ## Unbind
 
-On the **录音设备** page, tap **解除绑定** (Unbind).
+On the **录音设备** page, tap **解除绑定** (Unbind). Removing a new LR recorder from this phone does not transfer it to another account. For older LR firmware, the following rules apply.
 
 - With the recorder nearby: it forgets all phones and stops recording; the app first fetches the recordings on its card. This phone switches to its own mic.
-- With the recorder away: only this phone drops the binding. The recorder still remembers it and keeps recording. You can force-bind it later when you add it.
+- With the recorder away: only this phone drops the binding. The recorder still remembers it and keeps recording.
 - iPhone: the app can't delete the system's own pairing record. After unbinding, go to **Settings › Bluetooth › device name › Forget This Device**. To bind the recorder to this iPhone again later, you must forget it there first.
 
 ## Anker Soundcore Work
@@ -54,7 +62,7 @@ Unbinding only makes this phone forget the bean and switch to its own mic. Nothi
 
 ## Old recordings on the card after a phone change
 
-When the recorder is bound to another phone (or bound again after an unbind), that phone reads all the recordings still on the card and uploads what the server does not have yet: a recorder's audio belongs to the account from the first time it was bound to it. What the server has already (the old phone sent it) is not uploaded again; files read and sent are deleted from the card.
+With older LR firmware, when the recorder is bound to another phone (or bound again after an unbind), that phone reads all the recordings still on the card and uploads what the server does not have yet: a recorder's audio belongs to the account from the first time it was bound to it. What the server has already (the old phone sent it) is not uploaded again; files read and sent are deleted from the card.
 
 Audio recorded before that first binding (the recorder was someone else's, say) is not uploaded, and those files stay on the card.
 

@@ -113,7 +113,6 @@ class Tenant:
     todo_gate: str = "off"  # tenants.json's "todo_gate": off | shadow | on (todo_gate.py)
     ownership_mode: str = "single"  # single | shared | disabled (recorder_ownership.py)
     ownership_tenant_uid: str | None = None
-    ownership_subject_id: str | None = None
     ownership_permissions: tuple[str, ...] | None = None
     # its state in memory: what its pages see and what its pipelines run on
     clients: set = field(default_factory=set)       # its WebSockets
@@ -354,9 +353,8 @@ def load(path: Path = FILE) -> list[Tenant]:
             invalid(f"entry {i}: todo_gate must be one of {', '.join(TODO_GATES)}")
         if "ownership_mode" in x and (not isinstance(x["ownership_mode"], str) or x["ownership_mode"] not in OWNERSHIP_MODES):
             invalid(f"entry {i}: ownership_mode must be one of {', '.join(OWNERSHIP_MODES)}")
-        for key in ("ownership_tenant_uid", "ownership_subject_id"):
-            if x.get(key) is not None and not isinstance(x[key], str):
-                invalid(f"entry {i}: {key} must be a string or null")
+        if x.get("ownership_tenant_uid") is not None and not isinstance(x["ownership_tenant_uid"], str):
+            invalid(f"entry {i}: ownership_tenant_uid must be a string or null")
         if x.get("ownership_permissions") is not None:
             perms = x["ownership_permissions"]
             if not isinstance(perms, list) or not all(isinstance(p, str) and p in OWNERSHIP_PERMS for p in perms):
@@ -366,7 +364,6 @@ def load(path: Path = FILE) -> list[Tenant]:
                  todo_gate=x.get("todo_gate", "off"),
                  ownership_mode=x.get("ownership_mode", "single"),
                  ownership_tenant_uid=x.get("ownership_tenant_uid"),
-                 ownership_subject_id=x.get("ownership_subject_id"),
                  ownership_permissions=tuple(x["ownership_permissions"]) if x.get("ownership_permissions") is not None else None)
           for x in config]
     each = [[getattr(t, k) for t in ts] for k in ("id", "token", "data", "recordings")]  # two sharing a store would see each other's
@@ -510,9 +507,6 @@ def from_config(cfg: dict | Tenant, *, default_lang: str | None = None) -> Tenan
     ownership_tenant_uid = cfg.get("ownership_tenant_uid")
     if ownership_tenant_uid is not None and not isinstance(ownership_tenant_uid, str):
         raise ValueError("tenant ownership_tenant_uid must be a string or null")
-    ownership_subject_id = cfg.get("ownership_subject_id")
-    if ownership_subject_id is not None and not isinstance(ownership_subject_id, str):
-        raise ValueError("tenant ownership_subject_id must be a string or null")
     raw_perms = cfg.get("ownership_permissions")
     if raw_perms is not None:
         if not isinstance(raw_perms, (list, tuple)) or not all(isinstance(p, str) and p in OWNERSHIP_PERMS for p in raw_perms):
@@ -538,7 +532,6 @@ def from_config(cfg: dict | Tenant, *, default_lang: str | None = None) -> Tenan
         todo_gate=todo_gate,
         ownership_mode=ownership_mode,
         ownership_tenant_uid=ownership_tenant_uid,
-        ownership_subject_id=ownership_subject_id,
         ownership_permissions=ownership_permissions,
         chat_options=cfg.get("chat_options") if isinstance(cfg.get("chat_options"), ChatOptions) else None,
         **flags,
