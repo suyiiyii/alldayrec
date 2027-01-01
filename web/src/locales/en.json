@@ -179,7 +179,7 @@
     "apk": "Download the Android app",
     "reinstall": "Using the GitHub app from 1.9.0 or earlier? Finish uploading, save any local copies you need, then uninstall the old app. Download the new APK from GitHub, install it and scan again. Keep one version so only one app connects to the recorder.",
     "apkGithub": "Get the Android app on GitHub",
-    "ios": "iPhone: the app isn't on the App Store, so build it from source with Xcode. See the {link}.",
+    "ios": "iPhone: install it from the {store}. It isn't available in mainland China or the EU yet; there, build it from source with Xcode. See the {link}.",
     "iosLink": "instructions",
     "scan": "Scan to sign in",
     "scanHow": "In the app, tap Scan QR code (once signed in: Me › Account) and scan this one. The server address and token fill in by themselves. Scan it with the phone camera to open this web app signed in",

@@ -317,7 +317,7 @@ enum Recorder {
         }
       case "commandLog":
         let fields = a["fields"] as? [String: Any] ?? [:]
-        DeviceLog.app(DeviceLog.mine(), "device_command", "设备命令 \(fields["op"] ?? "-") · \(fields["outcome"] ?? "-")", fields: fields)
+        DeviceLog.app(DeviceLog.mine(), "device_command", "设备命令 \(a["label"] ?? "-") · \(fields["outcome"] ?? "-")", fields: fields)
         result(nil)
       case "deviceCommand":
         guard let op = a["op"] as? Int, (0x30...0x7F).contains(op) else {

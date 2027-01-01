@@ -211,7 +211,7 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
   });
 
-  Future<RecordingWebViews> open(WidgetTester tester, List<String> calls, {bool full = true, String? warning}) async {
+  Future<RecordingWebViews> open(WidgetTester tester, List<String> calls, {bool full = true, bool running = true, String? warning}) async {
     final views = RecordingWebViews();
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     WebViewPlatform.instance = views;
@@ -228,7 +228,7 @@ void main() {
       return switch (call.method) {
         'version' => '1.0.0+1',
         'deviceName' => 'Phone',
-        'status' => {'source': 'mic', 'running': true, ?warning: 'notice'},
+        'status' => {'source': 'mic', 'running': running, ?warning: 'notice'},
         'permissions' || 'recorder' => <String, Object>{},
         'nearby' => <Object>[],
         _ => null,
@@ -337,6 +337,35 @@ void main() {
     expect(calls, contains('stop'));
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 12));
+  });
+
+  testWidgets('no stop button while nothing records, the way back stays', (tester) async {
+    await open(tester, [], running: false);
+    expect(find.byIcon(Icons.stop_circle_outlined), findsNothing);
+    expect(find.byType(StatusChip), findsOneWidget);
+    await tester.tap(find.text('Back to app'));
+    await tester.pump();
+    expect(find.byType(NavigationBar), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('on an iPhone SE the failure message covers neither the tabs nor the scrolled Settings row', (tester) async {
+    final views = await open(tester, []);
+    tester.view.physicalSize = const Size(375, 667);
+    final c = views.controllers.single;
+    c.delegate!.onHttpError!(HttpResponseError(response: WebResourceResponse(uri: c.lastUri, statusCode: 500)));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('Me'));
+    await tester.pump();
+    await tester.drag(find.byType(ListView), const Offset(0, -1000));
+    await tester.pump(const Duration(milliseconds: 500));
+    final message = tester.getRect(find.descendant(of: find.byType(SnackBar), matching: find.byType(Material)).first);
+    expect(message.bottom, lessThanOrEqualTo(tester.getRect(find.byType(NavigationBar)).top));
+    expect(tester.getRect(find.widgetWithText(ListTile, 'Settings')).bottom, lessThanOrEqualTo(message.top));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 6));
   });
 
   for (final failure in ['500', 'redirect', 'offline', 'terminated', 'outside', 'blank', 'back']) {

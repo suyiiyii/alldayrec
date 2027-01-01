@@ -879,7 +879,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
               warn: _recordingWarning),
           if (board && connected)
             PauseButton(paused: pauseLeftMin(status) > 0, onDone: _pauseNote)
-          else
+          else if (canStop || stopping)  // idle, a stop button reads as "recording"
             IconButton(tooltip: l.stop, icon: const Icon(Icons.stop_circle_outlined),
               color: Theme.of(context).colorScheme.error, onPressed: canStop ? () => _shortcut('stop') : null),
         ])),
@@ -2569,7 +2569,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       final label = override?.label(context, title) ?? title;
       return entry(icon, label, override?.path == null ? onTap : () => _openWeb(label, override!.path!, serverOnly: true));
     }
-    return ListView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 24), children: [
+    // The bottom leaves room to scroll the last row clear of a floating SnackBar.
+    return ListView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 88), children: [
       accountCard(context, _adapter, _currentSession(), onTap: _openAccount),
       for (final extra in _adapter.buildMeEntries(context, _uiHost())) if (!reservedTitle(extra.title)) entry(extra.icon, extra.title, extra.onTap, extra.subtitle),
       groupCard(context, l.recordingSection, [

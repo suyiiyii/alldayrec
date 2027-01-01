@@ -492,7 +492,7 @@ class MainActivity : FlutterActivity() {
                 }
                 "commandLog" -> {
                     val fields = call.argument<Map<String, Any?>>("fields").orEmpty()
-                    DeviceLog.app(DeviceLog.mine(), "device_command", "设备命令 ${fields["op"]} · ${fields["outcome"]}", fields = fields)
+                    DeviceLog.app(DeviceLog.mine(), "device_command", "设备命令 ${call.argument<String>("label")} · ${fields["outcome"]}", fields = fields)
                     result.success(null)
                 }
                 "deviceCommand" -> {

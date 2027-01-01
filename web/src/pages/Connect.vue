@@ -21,6 +21,7 @@ const DOCS = { zh: "https://alldayrec.suyiiyii.top", en: "https://suyiiyii.githu
 // in the AllDayRec app (/me › AI 助手 opens /connect#ai) it is installed: no install step, no other platform's app
 // (App Store 2.3.10). Its own mark only: lib/app.ts's inApp also takes any Android WebView (WeChat's browser)
 const ourApp = /AllDayRecApp\//.test(navigator.userAgent);
+const APP_STORE = "https://apps.apple.com/app/id6838781769";
 // building the iOS app, on the docs site
 const IOS_DOCS = {
   zh: `${DOCS.zh}/how-to/install-app.html#ios`,
@@ -383,6 +384,9 @@ async function copy(c: (typeof CLIENTS)[number]) {
             >
           </p>
           <I18nT keypath="connect.ios" tag="p" class="muted" scope="global">
+            <template #store
+              ><a :href="APP_STORE" target="_blank" rel="noopener">App Store</a></template
+            >
             <template #link
               ><a :href="IOS_DOCS[lang()]" target="_blank" rel="noopener">{{
                 t("connect.iosLink")
