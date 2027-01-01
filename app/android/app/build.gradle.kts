@@ -19,10 +19,14 @@ if (ciSigningMode != null) {
 // base64 in -Pdart-defines). None given: the GitHub APK as before.
 // - LR_STORE=true: an app-store build: no self-update, no REQUEST_INSTALL_PACKAGES or REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
 //   (src/store/AndroidManifest.xml), leftovers uploaded only from 上传's button.
+// - LR_FDROID=true: the F-Droid build: no self-update and no REQUEST_INSTALL_PACKAGES (src/fdroid/AndroidManifest.xml),
+//   everything else as the GitHub APK.
 // - LR_APPLICATION_ID=com.example.app: the package name in place of com.suyiiyii.alldayrec.
 val dartDefines = (findProperty("dart-defines") as String?).orEmpty().split(",").filter { it.isNotEmpty() }
     .map { String(Base64.getDecoder().decode(it)) }.associate { it.substringBefore("=") to it.substringAfter("=") }
 val store = dartDefines["LR_STORE"] == "true"
+val fdroid = dartDefines["LR_FDROID"] == "true"
+require(!(store && fdroid)) { "LR_STORE and LR_FDROID are different builds: give one" }
 val repoRootPath = rootProject.projectDir.parentFile.parentFile.absolutePath
 val appRootPath = rootProject.projectDir.parentFile.absolutePath
 
@@ -50,6 +54,7 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         buildConfigField("boolean", "STORE", "$store")
+        buildConfigField("boolean", "SELF_UPDATE", "${!store && !fdroid}")
         // Strip build-machine paths from any NDK C/C++ debug info (DIF) built locally or in CI.
         externalNativeBuild {
             cmake {
@@ -64,11 +69,15 @@ android {
     }
 
     buildFeatures {
-        buildConfig = true  // BuildConfig.STORE
+        buildConfig = true  // BuildConfig.STORE, SELF_UPDATE
     }
 
-    // the store build's manifest takes the two permissions out: a build type's manifest outranks main's and the plugins'
-    if (store) sourceSets.configureEach { if (name in setOf("debug", "profile", "release")) manifest.srcFile("src/store/AndroidManifest.xml") }
+    // these builds' manifests take permissions out: a build type's manifest outranks main's and the plugins'
+    val channel = if (store) "store" else if (fdroid) "fdroid" else null
+    if (channel != null) sourceSets.configureEach { if (name in setOf("debug", "profile", "release")) manifest.srcFile("src/$channel/AndroidManifest.xml") }
+
+    // no dependency list encrypted to Google in the APK's signature: F-Droid refuses an APK with one
+    dependenciesInfo { includeInApk = false }
 
     signingConfigs {
         // The installed app was first signed with another Mac's debug key; an update must carry the same key or it

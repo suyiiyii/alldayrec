@@ -1,0 +1,1 @@
+First version on F-Droid. F-Droid delivers the updates; the app does not download or install them itself. Everything else works as in the APK from GitHub.

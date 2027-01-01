@@ -3,10 +3,9 @@
 // "download": it carries on with the app closed and resumes after a drop) and handed to the system installer. Checked at
 // start and, back in front, once a day, and at once from 设置 › 检查更新; iPhone builds come through the App Store (TestFlight
 // builds too: the TestFlight app tells its testers itself, and an App Store build may not name it, guideline 2.2), and
-// so does an Android app-store build (settings.dart store): stores allow no other updates.
+// so do an Android app-store build and an F-Droid one (settings.dart selfUpdate): stores allow no other updates.
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -50,31 +49,34 @@ String? appStoreUrl(String raw) {
   return u != null && u.scheme == 'https' && u.host == 'apps.apple.com' && u.path.length > 1 ? u.toString() : null;
 }
 
-/// This app's page in its store. Android: the store app by the running package's name, else Google Play in the browser.
-Future<bool> openStorePage(String? iosUrl) async {
+/// This app's page in its store. Android: the store app (Google Play, or F-Droid for [viaFdroid]) by the running
+/// package's name, else that store's page in the browser.
+Future<bool> openStorePage(String? iosUrl, {bool viaFdroid = fdroid}) async {
   if (iosUrl != null) return Recorder.open(iosUrl);
   final id = await Recorder.packageName();
-  return await Recorder.open('market://details?id=$id', androidPackage: 'com.android.vending') ||
-      await Recorder.open('https://play.google.com/store/apps/details?id=$id');
+  final (app, page) = viaFdroid
+      ? ('org.fdroid.fdroid', 'https://f-droid.org/packages/$id/')
+      : ('com.android.vending', 'https://play.google.com/store/apps/details?id=$id');
+  return await Recorder.open('market://details?id=$id', androidPackage: app) || await Recorder.open(page);
 }
 
 /// 检查更新 in a build that its app store updates: the version, and a button to the app's page there.
-Future<void> showStoreUpdate(BuildContext context, String version, {String iosUrl = iosStoreUrl}) {
+Future<void> showStoreUpdate(BuildContext context, String version, {String iosUrl = iosStoreUrl, bool viaFdroid = fdroid}) {
   final l = AppLocalizations.of(context), messenger = ScaffoldMessenger.of(context);
   final ios = defaultTargetPlatform == TargetPlatform.iOS, url = ios ? appStoreUrl(iosUrl) : null;
   Future<void> open(BuildContext c) async {
     Navigator.pop(c);
-    final opened = await openStorePage(url).catchError((Object _) => false);
+    final opened = await openStorePage(url, viaFdroid: viaFdroid).catchError((Object _) => false);
     if (!opened) messenger.showSnackBar(SnackBar(content: Text(l.storeOpenFailed), behavior: SnackBarBehavior.floating));
   }
 
   return showDialog(context: context, builder: (c) => AlertDialog(
         title: Text(l.checkUpdate),
-        content: Text(ios ? l.iosUpdateHow(version) : l.storeUpdateHow(version)),
+        content: Text(ios ? l.iosUpdateHow(version) : viaFdroid ? l.fdroidUpdateHow(version) : l.storeUpdateHow(version)),
         actions: [
           TextButton(onPressed: () => Navigator.pop(c), child: Text(l.close)),
           if (!ios || url != null)
-            FilledButton(key: const Key('open_store_button'), onPressed: () => open(c), child: Text(ios ? l.openAppStore : l.openPlayStore)),
+            FilledButton(key: const Key('open_store_button'), onPressed: () => open(c), child: Text(ios ? l.openAppStore : viaFdroid ? l.openFdroid : l.openPlayStore)),
         ],
       ));
 }
@@ -97,7 +99,7 @@ class UpdateBannerState extends State<UpdateBanner> with WidgetsBindingObserver 
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (Platform.isAndroid && !store) _check();
+    if (defaultTargetPlatform == TargetPlatform.android && selfUpdate) _check();
   }
 
   @override
@@ -111,7 +113,7 @@ class UpdateBannerState extends State<UpdateBanner> with WidgetsBindingObserver 
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) return watch?.cancel();
     if (offer != null) _watch();
-    if (Platform.isAndroid && !store && DateTime.now().difference(checked).inHours >= 24) _check();
+    if (defaultTargetPlatform == TargetPlatform.android && selfUpdate && DateTime.now().difference(checked).inHours >= 24) _check();
   }
 
   /// The offer from the server's answer, its closing ignored when asked for [now]. What it found is for 设置 › 检查更新
@@ -149,7 +151,7 @@ class UpdateBannerState extends State<UpdateBanner> with WidgetsBindingObserver 
   /// banner too and downloads from here as from there.
   Future<void> checkNow(String version) async {
     final l = AppLocalizations.of(context);
-    if (!Platform.isAndroid || store) return showStoreUpdate(context, version);
+    if (defaultTargetPlatform != TargetPlatform.android || !selfUpdate) return showStoreUpdate(context, version);
     final found = _check(now: true);
     return showDialog(context: context, builder: (c) => FutureBuilder(future: found, builder: (c, snap) {
           final (r, e) = snap.data ?? (null, null);

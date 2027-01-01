@@ -46,6 +46,9 @@ jobs:
         run: bash ../.github/scripts/apk-toolchain.sh
       - run: flutter analyze
       - run: flutter test -j 4  # test/: the add-recorder list's order (mergeNearby)
+      # the same file ran above as the GitHub APK
+      - run: flutter test --dart-define=LR_STORE=true test/channel_test.dart
+      - run: flutter test --dart-define=LR_FDROID=true test/channel_test.dart
       # the iPhone's BLE record stream (Store.swift: mirror, 'T' dating, Ogg), event log (DeviceLog.swift), firmware update
       # checks (Dfu.swift) and listening (Listen.swift): Foundation only
       - run: swiftc -o "$RUNNER_TEMP/storecheck" ios/Runner/Store.swift ios/Runner/DeviceLog.swift ios/Runner/Dfu.swift ios/Runner/Listen.swift ios/Runner/SmpDfu.swift "$PWD/ios/StoreCheck/main.swift" && "$RUNNER_TEMP/storecheck"  # absolute main.swift lets #filePath locate the shared fixture; RUNNER_TEMP avoids shared /tmp
@@ -62,6 +65,19 @@ jobs:
           ./gradlew :app:testDebugUnitTest --no-daemon --max-workers=2 --no-parallel \
             '-Dorg.gradle.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m -XX:ReservedCodeCacheSize=128m' \
             -Dorg.gradle.vfs.watch=false -Pkotlin.compiler.execution.strategy=in-process
+      - name: Each Android build's switches and permissions
+        working-directory: app/android
+        run: |
+          check() {  # channel, its dart define, the permissions of the two below that its APK may have
+            LR_TEST_CHANNEL=$1 ./gradlew :app:testDebugUnitTest --tests '*ChannelTest' :app:processDebugMainManifest "-Pdart-defines=$(printf %s "$2" | base64)" \
+              --no-daemon --max-workers=2 --no-parallel '-Dorg.gradle.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m -XX:ReservedCodeCacheSize=128m' \
+              -Dorg.gradle.vfs.watch=false -Pkotlin.compiler.execution.strategy=in-process
+            got=$(grep -ohE 'REQUEST_(INSTALL_PACKAGES|IGNORE_BATTERY_OPTIMIZATIONS)' ../build/app/intermediates/merged_manifest/debug/processDebugMainManifest/AndroidManifest.xml | sort -u | xargs)
+            [[ $got == "$3" ]] || { echo "$1: '$got', expected '$3'"; return 1; }
+          }
+          check github LR_FDROID=false 'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS REQUEST_INSTALL_PACKAGES'
+          check store LR_STORE=true ''
+          check fdroid LR_FDROID=true REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
 
   # the iPhone's D3200 recorder bean (Bean.swift: frames, crypto vectors, BeanSync against a fake bean): CryptoKit and
   # CommonCrypto exist on macOS only

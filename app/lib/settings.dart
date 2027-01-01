@@ -16,6 +16,13 @@ String _shortSha256Hex(String input) => sha256.convert(utf8.encode(input)).toStr
 /// /app.apk offer), and pieces left over go up from 上传's button, not by themselves.
 const store = bool.fromEnvironment('LR_STORE');
 
+/// An F-Droid build (`--dart-define=LR_FDROID=true`, read by build.gradle.kts too): F-Droid updates it. Everything else
+/// (uploads by itself, the battery exemption) is as in the GitHub APK, unlike [store].
+const fdroid = bool.fromEnvironment('LR_FDROID');
+
+/// Whether this build offers and installs the server's /app.apk: the GitHub APK only.
+const selfUpdate = !store && !fdroid;
+
 /// This build's App Store page (`--dart-define=LR_IOS_STORE_URL=https://apps.apple.com/app/id...`): 检查更新 links to it
 /// only when it is set.
 const iosStoreUrl = String.fromEnvironment('LR_IOS_STORE_URL');

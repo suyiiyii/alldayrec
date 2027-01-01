@@ -1,0 +1,1 @@
+Record your day and keep it on your own server. Needs a server you run.

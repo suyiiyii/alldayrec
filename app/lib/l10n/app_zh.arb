@@ -649,6 +649,12 @@
       "version": {}
     }
   },
+  "fdroidUpdateHow": "当前版本 {version}。这一版从 F-Droid 安装，更新也在 F-Droid 里进行。",
+  "@fdroidUpdateHow": {
+    "placeholders": {
+      "version": {}
+    }
+  },
   "storeUpdateHow": "当前版本 {version}。这是应用商店版本，更新由应用商店提供。",
   "@storeUpdateHow": {
     "placeholders": {
@@ -1160,6 +1166,7 @@
   "termsOfService": "服务条款",
   "openAppStore": "前往 App Store",
   "openPlayStore": "前往 Google Play",
+  "openFdroid": "前往 F-Droid",
   "storeOpenFailed": "打不开应用商店，请在商店里搜索 AllDayRec",
   "versionAndLicenses": "版本与开源许可",
   "close": "关闭",

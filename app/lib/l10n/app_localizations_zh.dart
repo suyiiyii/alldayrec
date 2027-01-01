@@ -1169,6 +1169,11 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String fdroidUpdateHow(Object version) {
+    return '当前版本 $version。这一版从 F-Droid 安装，更新也在 F-Droid 里进行。';
+  }
+
+  @override
   String storeUpdateHow(Object version) {
     return '当前版本 $version。这是应用商店版本，更新由应用商店提供。';
   }
@@ -2098,6 +2103,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get openPlayStore => '前往 Google Play';
+
+  @override
+  String get openFdroid => '前往 F-Droid';
 
   @override
   String get storeOpenFailed => '打不开应用商店，请在商店里搜索 AllDayRec';
