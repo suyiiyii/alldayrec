@@ -71,7 +71,20 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(find.text(c['page_chip'] as String), findsOneWidget, reason: 'the device page');
-      expect(find.text(c['page'] as String), findsOneWidget, reason: 'the device page');
+      // The shared fixture uses iOS's Join label. Android's system dialog calls the action Connect.
+      final androidPrompt = switch ((status['wifiStep'] as Map?)?['step']) {
+        'asked' || 'join' => '正在连接录音豆的 Wi‑Fi，请留在 App 里，系统弹窗一出现就点「连接」。',
+        'reopen' => '正在重开热点（第 1/8 次），系统弹窗一出现就点「连接」。',
+        _ => null,
+      };
+      expect(find.text(androidPrompt ?? c['page'] as String), findsOneWidget, reason: 'the Android device page');
+      if (androidPrompt != null) {
+        await tester.pumpWidget(zh(Theme(data: ThemeData(platform: TargetPlatform.iOS),
+            child: const Scaffold(body: RecorderPage(onSource: _noop)))));
+        await tester.pump();
+        await tester.pump();
+        expect(find.text(c['page'] as String), findsOneWidget, reason: 'the iOS device page');
+      }
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 3));  // timers gone with their pages
     });
