@@ -19,6 +19,30 @@ class AppLocalizationsEn extends AppLocalizations {
   String get tabPeople => 'People';
 
   @override
+  String get interfaceTitle => 'Interface';
+
+  @override
+  String get appInterface => 'App interface';
+
+  @override
+  String get webInterface => 'Web interface';
+
+  @override
+  String get webUnavailable => 'Unavailable with this app or server';
+
+  @override
+  String get backToApp => 'Back to app';
+
+  @override
+  String get webLoadFailed => 'Page failed to load. Returned to the app.';
+
+  @override
+  String get webTimeout => 'Page blank or unresponsive. Returned to the app.';
+
+  @override
+  String get webOutOfScope => 'Page outside your server. Returned to the app.';
+
+  @override
   String get tabMe => 'Me';
 
   @override

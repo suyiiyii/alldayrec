@@ -19,6 +19,30 @@ class AppLocalizationsZh extends AppLocalizations {
   String get tabPeople => '人物';
 
   @override
+  String get interfaceTitle => '界面';
+
+  @override
+  String get appInterface => 'App 界面';
+
+  @override
+  String get webInterface => '网页界面';
+
+  @override
+  String get webUnavailable => '此版本或服务器暂不支持网页界面';
+
+  @override
+  String get backToApp => '返回 App 界面';
+
+  @override
+  String get webLoadFailed => '网页加载失败，已返回 App 界面';
+
+  @override
+  String get webTimeout => '网页超时或没有内容，已返回 App 界面';
+
+  @override
+  String get webOutOfScope => '网页超出服务器范围，已返回 App 界面';
+
+  @override
   String get tabMe => '我的';
 
   @override

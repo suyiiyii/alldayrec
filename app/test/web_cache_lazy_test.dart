@@ -132,6 +132,7 @@ class RecordingController extends PlatformWebViewController {
 
 class RecordingDelegate extends PlatformNavigationDelegate {
   RecordingDelegate(super.params) : super.implementation();
+  NavigationRequestCallback? onNavigationRequest;
   PageEventCallback? onPageStarted;
   PageEventCallback? onPageFinished;
   WebResourceErrorCallback? onWebResourceError;
@@ -139,7 +140,7 @@ class RecordingDelegate extends PlatformNavigationDelegate {
   UrlChangeCallback? onUrlChange;
 
   @override
-  Future<void> setOnNavigationRequest(NavigationRequestCallback onNavigationRequest) async {}
+  Future<void> setOnNavigationRequest(NavigationRequestCallback cb) async => onNavigationRequest = cb;
   @override
   Future<void> setOnPageStarted(PageEventCallback cb) async => onPageStarted = cb;
   @override

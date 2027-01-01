@@ -81,7 +81,8 @@ Future<int?> chooseCopies(
 }
 
 class RecordingCopiesTile extends StatefulWidget {
-  const RecordingCopiesTile({super.key});
+  final String? title;
+  const RecordingCopiesTile({super.key, this.title});
   @override
   State<RecordingCopiesTile> createState() => _RecordingCopiesTileState();
 }
@@ -167,7 +168,7 @@ class _RecordingCopiesTileState extends State<RecordingCopiesTile> {
       children: [
         ListTile(
           key: const Key('settings_keep_recordings'),
-          title: Text(l.keepRecordings),
+          title: Text(widget.title ?? l.keepRecordings),
           subtitle: Text(copyLabel(l, days)),
           trailing: const Icon(Icons.chevron_right_rounded),
           onTap: busy ? null : _change,

@@ -101,31 +101,33 @@ async def lang_put(body: dict):
     return {"lang": T().lang}
 
 
-def _retention_view(days: int | None) -> dict:
+def _retention_view(body=None) -> dict:
+    from alldayrec import client_extensions
+    allowed = client_extensions.retention_options(client_extensions.read_config()) or list(db.AUDIO_RETENTION_DAYS_ALLOWED)
+    days = (db.audio_retention_days() if body is None
+            else db.set_audio_retention_days(body["audio_retention_days"], allowed=allowed))
     return {
         "audio_retention_days": days,
         "mode": "forever" if days is None else f"{days}d",
-        "allowed": list(db.AUDIO_RETENTION_DAYS_ALLOWED),
+        "allowed": allowed,
     }
 
 
 @router.get("/api/audio-retention")
 async def audio_retention_get():
-    """Tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days."""
-    days = await anyio.to_thread.run_sync(db.audio_retention_days, limiter=threads.DB)
-    return _retention_view(days)
+    """Tenant's original audio retention policy: null/'forever' (default) or an allowed day count."""
+    return await anyio.to_thread.run_sync(_retention_view, limiter=threads.DB)
 
 
 @router.put("/api/audio-retention")
 async def audio_retention_put(body: dict):
-    """Update tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days."""
+    """Update tenant's original audio retention policy: null/'forever' (default) or an allowed day count."""
     if not isinstance(body, dict) or "audio_retention_days" not in body:
-        raise HTTPException(400, "audio_retention_days is required (null/'forever', 0, 30, or 90)")
+        raise HTTPException(400, "audio_retention_days is required")
     try:
-        days = await anyio.to_thread.run_sync(db.set_audio_retention_days, body["audio_retention_days"], limiter=threads.DB)
+        return await anyio.to_thread.run_sync(_retention_view, body, limiter=threads.DB)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
-    return _retention_view(days)
 
 
 @router.get("/api/timezone")
