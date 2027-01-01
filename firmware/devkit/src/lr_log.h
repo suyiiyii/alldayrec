@@ -108,6 +108,10 @@
  *                   it, a the error, b the code in force not kept (the next boot takes NVS's); x 2 at boot NVS's
  *                   record failed its check, the default in force: a its length, b its first 4 bytes (one each boot
  *                   until a GAIN writes it again)
+ *    39 AUTH        R2C's handshake (lr_auth.h), b the owner's state after (0 unbound, 1 bound, 2 rebind pending,
+ *                   3 erasing): x 0 let in, a the outcome (0 as before, 1 claimed, 2 back, recordings kept, 3 another
+ *                   tenant's, erased); else x the ERROR's status and a the message it answered. At boot: x 11 a 0 the
+ *                   owner's record did not read (b the error); a 5 an erase taken up again
  *
  * Each record has a sequence number, one more than the last, across boots: a reader asks for those from the last
  * it has. Records gather in RAM (__noinit: a crash or watchdog reset keeps them for the next boot) and go to flash
@@ -121,7 +125,7 @@ enum {
     LR_DISCONNECT, LR_PARAM, LR_MTU, LR_PHY, LR_TIME, LR_SECURITY, LR_PAIRED, LR_PAIR_FAIL, LR_FORGET, LR_DROPPED,
     LR_SEGMENT, LR_DFU, LR_HEARTBEAT, LR_STACKS, LR_SD_RESET, LR_SD_WRITES, LR_READ, LR_READ_TIME, LR_SWITCH,
     LR_POWER, LR_LIVE_LOST, LR_HEALTH, LR_CARD_ID, LR_CARD_SIZE, LR_SD_ERRORS, LR_PHONE, LR_FORMAT, LR_NVS_FAIL,
-    LR_GAIN,
+    LR_GAIN, LR_AUTH,
     LR_UPTIME = 0x80,
 };
 

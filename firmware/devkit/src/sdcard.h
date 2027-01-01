@@ -27,6 +27,11 @@ extern uint32_t lr_sd_sectors;
  * work a buffer for f_mkfs: 0, -EEXIST it mounts without force or is foreign, -ENODEV it no longer answers,
  * -EINVAL another size, -EIO the format failed. Unmounted after; SD mutex held. */
 int format_sd_card(uint32_t kb, void *work, uint32_t len, bool force);
+/* CONFIG_LR_TENANT_AUTH (nor_card.c): the whole recording flash erased and read back, file system and all, unmounted
+ * after (0, or why not); whether the mounted one has nothing on it at all (0: blank, 1: not, < 0: not read). work a
+ * buffer of len bytes; SD mutex held. */
+int sd_wipe(uint8_t *work, uint32_t len);
+int sd_blank(uint8_t *work, uint32_t len);
 /* The card's four SPI lines let go (high impedance), on a board that switches the card's supply: before its supply goes
  * off for good (System OFF, lr_power.c) */
 void sd_lines_release(void);

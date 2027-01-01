@@ -24,6 +24,7 @@
 #define NOR_DATA        (NOR_SECTOR - NOR_HDR)  /* 4072 B payload per 4 KB sector */
 #define NOR_MAX_SECTORS 4096u                   /* up to 16 MB (W25Q128); 8 MB GD25Q64 = 2048 */
 #define NOR_MAX_FILES   256
+#define NOR_BLOCK       65536u                  /* nor_wipe()'s erase unit */
 
 struct nor_ops {
     /* Read n bytes starting at byte address addr; return 0 or negative errno. */
@@ -32,6 +33,8 @@ struct nor_ops {
     int (*program)(uint32_t addr, const void *buf, uint32_t n);
     /* Erase one 4 KB sector (sector index 0..nsectors-1). */
     int (*erase)(uint32_t sector);
+    /* Erase the NOR_BLOCK at byte address addr: nor_wipe() only. */
+    int (*erase_block)(uint32_t addr);
 };
 
 enum { NOR_CRC, NOR_FAILS, NOR_TIMEOUTS, NOR_LOST, NOR_REWRITES, NOR_ERR_N };
@@ -54,5 +57,12 @@ void nor_file(int i, uint32_t *file, uint32_t *size);
 /* Total usable payload bytes and currently used bytes of non-deleted files. */
 uint64_t nor_total(void);
 uint64_t nor_used(void);
+
+/* Not the log's: the whole chip, whatever is on it, unmounted; work a buffer of len bytes.
+ * nor_wipe erases all of it and reads it back, each block up to NOR_WIPE_TRIES times: 0, or the error it ended at.
+ * nor_blank: 0 if n bytes from addr are all erased, 1 if not, < 0 not read. */
+#define NOR_WIPE_TRIES 3
+int nor_wipe(const struct nor_ops *o, uint32_t nsec, uint8_t *work, uint32_t len);
+int nor_blank(const struct nor_ops *o, uint32_t addr, uint32_t n, uint8_t *work, uint32_t len);
 
 #endif

@@ -17,6 +17,7 @@
 #if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
 #include "offline_vad.h"
 #endif
+#include "lr_auth.h"
 #include "lr_find.h"
 #include "lr_log.h"
 #include "lr_power.h"
@@ -610,7 +611,8 @@ static void put_sync(uint32_t frame, uint64_t epoch)
 //
 // Commands, handled on the store's own thread: SD access and notifications may block, the BT RX thread must not
 //
-enum { LIST = 1, READ = 2, STOP = 3, DELETE = 4, FORGET = 5, USB_DISK = 6, LOG = 7, ACK = 8, FORMAT = 9, SYNC = 0x10, FOLLOW = 0x13, PAUSE = 0x20, GAIN = 0x21, FIND = 0x22, DEBUG = 0x30 };
+enum { LIST = 1, READ = 2, STOP = 3, DELETE = 4, FORGET = 5, USB_DISK = 6, LOG = 7, ACK = 8, FORMAT = 9, SYNC = 0x10, FOLLOW = 0x13, PAUSE = 0x20, GAIN = 0x21, FIND = 0x22, DEBUG = 0x30,
+       AUTH = 0xFF /* ours only (lr_store_auth), never a phone's: ctrl_write */ };
 struct cmd {
     uint8_t op;
     bool force;
@@ -628,7 +630,7 @@ K_MSGQ_DEFINE(cmds, sizeof(struct cmd), 8, 4);
  * While the card does not take the stream, nothing before this could be READ anyway. */
 static void live_ccc(const struct bt_gatt_attr *attr, uint16_t value)
 {
-    if (value == BT_GATT_CCC_NOTIFY) {
+    if (value == BT_GATT_CCC_NOTIFY && lr_auth_open()) {
         unsigned int key = irq_lock();
         followed_at = k_uptime_get();
         irq_unlock(key);
@@ -710,6 +712,9 @@ static ssize_t ctrl_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 {
     const uint8_t *b = buf;
     struct cmd c = {.op = len ? b[0] : 0};
+    if (c.op == AUTH) {
+        return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+    }
     if (c.op == FORGET) {
         if (offset) {
             return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
@@ -790,7 +795,7 @@ static ssize_t find_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
     if (offset != 0) {
         return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
     }
-    bool encrypted = bt_conn_get_security(conn) >= BT_SECURITY_L2;
+    bool encrypted = bt_conn_get_security(conn) >= BT_SECURITY_L2 && lr_auth_open();
     if (!encrypted) {
         lr_cancel_sec_req();
     }
@@ -807,6 +812,17 @@ static ssize_t find_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 }
 
 #define LR_UUID(n) BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x7c3e0000 + (n), 0x1a2b, 0x4c5d, 0x8e9f, 0x6c6976657265))
+
+#ifdef CONFIG_LR_TENANT_AUTH
+#define AUTH_ATTRS \
+    BT_GATT_CHARACTERISTIC(LR_UUID(6), BT_GATT_CHRC_WRITE | BT_GATT_CHRC_INDICATE, BT_GATT_PERM_WRITE, NULL, \
+                           lr_auth_write, NULL), \
+    BT_GATT_CCC(NULL, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE), \
+    BT_GATT_CHARACTERISTIC(LR_UUID(7), BT_GATT_CHRC_WRITE, BT_GATT_PERM_WRITE_ENCRYPT | BT_GATT_PERM_WRITE_LESC, NULL, \
+                           lr_auth_write, (void *) "secure")
+#else
+#define AUTH_ATTRS
+#endif
 
 BT_GATT_SERVICE_DEFINE(lr_svc,
                        BT_GATT_PRIMARY_SERVICE(LR_UUID(0)),
@@ -832,14 +848,15 @@ BT_GATT_SERVICE_DEFINE(lr_svc,
                                               BT_GATT_PERM_WRITE,
                                               NULL,
                                               find_write,
-                                              NULL), );
+                                              NULL),
+                       AUTH_ATTRS);
 #define CTRL_ATTR (&lr_svc.attrs[4])
 #define DATA_ATTR (&lr_svc.attrs[7])
 #define LIVE_ATTR (&lr_svc.attrs[10])
 
 bool lr_store_live_following(void)
 {
-    struct bt_conn *conn = get_current_connection();
+    struct bt_conn *conn = lr_auth_conn();
     return conn && bt_gatt_is_subscribed(conn, LIVE_ATTR, BT_GATT_CCC_NOTIFY);
 }
 
@@ -873,7 +890,7 @@ static void rb_claim(struct ring_buf *rb, const void *d, uint32_t n)
 
 static void live(const uint8_t *b, uint32_t len, uint32_t offset)
 {
-    struct bt_conn *conn = get_current_connection();
+    struct bt_conn *conn = lr_auth_conn();
     if (!conn || !bt_gatt_is_subscribed(conn, LIVE_ATTR, BT_GATT_CCC_NOTIFY)) {
         return;
     }
@@ -897,7 +914,7 @@ static void live(const uint8_t *b, uint32_t len, uint32_t offset)
 static bool notify(struct bt_conn *conn, const struct bt_gatt_attr *attr, const void *data, uint16_t len)
 {
     for (;;) {
-        int err = bt_gatt_notify(conn, attr, data, len);
+        int err = lr_auth_open() ? bt_gatt_notify(conn, attr, data, len) : -EACCES;
         if (err != -ENOMEM) {
             return !err;
         }
@@ -920,7 +937,7 @@ static void live_send(void)
             h = next_h;
             have_next = false;
         }
-        struct bt_conn *conn = get_current_connection();
+        struct bt_conn *conn = lr_auth_conn();
         bool ok = conn && bt_gatt_is_subscribed(conn, LIVE_ATTR, BT_GATT_CCC_NOTIFY);
         uint32_t lost_recs = 1, lost_bytes = h.len;
         if (ok) {
@@ -1020,7 +1037,7 @@ static void list(struct bt_conn *conn)
     notify(conn, CTRL_ATTR, end, sizeof(end));
 }
 
-static uint8_t chunk[CHUNK];  // FORMAT's f_mkfs buffer too: the same thread
+static uint8_t chunk[CHUNK];  // FORMAT's f_mkfs buffer and the handshake's (lr_auth.h) too: the same thread
 static uint8_t pkt[4 + 512];
 
 /* Bytes of file at off still in the ring (SD mutex held: the tail stays), up to n; 0: none there */
@@ -1422,7 +1439,7 @@ static void phone_step(void)
     if (!IS_ENABLED(CONFIG_LR_STORE_PHONE)) {
         return;
     }
-    struct bt_conn *conn = get_current_connection();
+    struct bt_conn *conn = lr_auth_conn();
     bool following = conn && bt_gatt_is_subscribed(conn, LIVE_ATTR, BT_GATT_CCC_NOTIFY);
     unsigned int key = irq_lock();
     uint32_t af = ack_file, ao = ack_off;
@@ -1634,10 +1651,82 @@ static int format_card(uint32_t code, bool force)
     return err ? err : (store_err ? -EIO : 0);
 }
 
+#ifdef CONFIG_LR_TENANT_AUTH
+struct lr_auth_msgs *lr_store_msgs(void)
+{
+    return (struct lr_auth_msgs *) chunk;
+}
+
+const struct bt_gatt_attr *lr_store_auth_attr(void)
+{
+    return &lr_svc.attrs[15];
+}
+
+int lr_store_auth(uint32_t round, uint32_t what)
+{
+    struct cmd c = {.op = AUTH, .file = round, .offset = what};
+    return k_msgq_put(&cmds, &c, K_NO_WAIT);
+}
+
+/* A bonded phone's LIVE subscription came back with its bond, before it might have it */
+void lr_store_opened(void)
+{
+    if (lr_store_live_following()) {
+        live_ccc(NULL, BT_GATT_CCC_NOTIFY);
+    }
+}
+
+int lr_store_blank(void)
+{
+    k_mutex_lock(&write_sdcard_mutex, K_FOREVER);
+    int err = sd_blank(chunk, sizeof(chunk));
+    k_mutex_unlock(&write_sdcard_mutex);
+    return err;
+}
+
+/* The last owner's recordings, off the flash and out of RAM, the stream on in a new file. Like format_card, but the
+ * card writer waits all the while (~25 s for 8 MB); a restart does not (lr_store_shutdown), the mark in NVS stays. */
+int lr_owner_wipe(void)
+{
+    int64_t t0 = k_uptime_get();
+    k_mutex_lock(&write_sdcard_mutex, K_FOREVER);
+    formatting = true;
+    k_mutex_lock(&stream_mtx, K_FOREVER);
+    store_err = -EIO;  // no batches until retry_card has mounted it
+    phone_mode = false;
+    done = rec_len = rec_count = 0;
+    memset(pend, 0, sizeof(pend));
+    ring_drop(ring_used());
+    memset(q.b, 0, sizeof(q.b));
+    k_mutex_unlock(&stream_mtx);
+    close_segment();
+    int err = sd_wipe(chunk, sizeof(chunk));
+    if (!err) {
+        formatted = true;
+        card_file = UINT32_MAX;
+        card_at = 0;
+    }
+    k_mutex_unlock(&write_sdcard_mutex);
+    lr_log(LR_FORMAT, -err, lr_sd_sectors, k_uptime_get() - t0);
+    if (!err) {
+        retries = 0;
+        retry_card();
+        err = store_err;
+    }
+    formatting = false;
+    return err;
+}
+#endif
+
 static void store_thread(void)
 {
     struct cmd c;
     int64_t tried = k_uptime_get();
+#ifdef CONFIG_LR_TENANT_AUTH
+    while (lr_owner_settle()) {  // nothing else to do meanwhile: no phone can connect and nothing is recorded
+        k_sleep(K_MINUTES(1));
+    }
+#endif
     for (;;) {
         int got = k_msgq_get(&cmds, &c, K_MSEC(retry_every()));
         if (k_uptime_get() - tried >= retry_every()) {
@@ -1647,12 +1736,21 @@ static void store_thread(void)
         if (got) {
             continue;
         }
+#ifdef CONFIG_LR_TENANT_AUTH
+        if (c.op == AUTH) {
+            lr_auth_run(c.file, c.offset);
+            while (lr_owner_settle()) {  // the erase it began did not end
+                k_sleep(K_MINUTES(1));
+            }
+            continue;
+        }
+#endif
         if (c.op == FORGET) {
             forget_phones(c.requester, c.file);
             bt_conn_unref(c.requester);
             continue;
         }
-        struct bt_conn *conn = get_current_connection();
+        struct bt_conn *conn = lr_auth_conn();
         if (c.op == FOLLOW) {
             k_mutex_lock(&stream_mtx, K_FOREVER);
             next_segment();  // nothing new if the segment is empty
@@ -1803,6 +1901,11 @@ int lr_store_init(void)
     if (err) {
         seg = sys_rand32_get();  // boot 0 has no count: a random first segment keeps this boot's files apart from another's
     }
+#ifdef CONFIG_LR_TENANT_AUTH
+    if (lr_owner_load()) {  // what it holds is the last owner's: the flash is about to be erased of it
+        q.magic = 0;
+    }
+#endif
     ring_recover();
     k_thread_create(&card_thread_data, card_stack, K_THREAD_STACK_SIZEOF(card_stack), (k_thread_entry_t) card_thread,
                     NULL, NULL, NULL, K_PRIO_PREEMPT(8), 0, K_NO_WAIT);  // above READs (the store, 9)

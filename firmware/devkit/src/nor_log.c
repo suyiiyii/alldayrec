@@ -783,3 +783,36 @@ uint64_t nor_used(void)
     }
     return u;
 }
+
+int nor_blank(const struct nor_ops *o, uint32_t addr, uint32_t n, uint8_t *work, uint32_t len)
+{
+    while (n) {
+        uint32_t k = MIN(n, len);
+        int err = o->read(addr, work, k);
+        if (err) {
+            return err;
+        }
+        if (work[0] != 0xFF || memcmp(work, work + 1, k - 1)) {
+            return 1;
+        }
+        addr += k;
+        n -= k;
+    }
+    return 0;
+}
+
+/* Every block erased, also one that reads blank: an erase cut short may leave bits that only read so for now. */
+int nor_wipe(const struct nor_ops *o, uint32_t nsec, uint8_t *work, uint32_t len)
+{
+    int err = 0;
+    for (uint32_t addr = 0; !err && addr < nsec * NOR_SECTOR; addr += NOR_BLOCK) {
+        for (int i = 0; i < NOR_WIPE_TRIES; i++) {
+            err = o->erase_block(addr);
+            err = err ? err : nor_blank(o, addr, NOR_BLOCK, work, len) ? -EIO : 0;
+            if (!err) {
+                break;
+            }
+        }
+    }
+    return err;
+}

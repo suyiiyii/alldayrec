@@ -90,6 +90,8 @@
  *                                           0: stop now, clamped to 10 s on unencrypted links with 3 s cooldown,
  *                                           up to 60 s on encrypted links). Cancels deferred security request on
  *                                           unencrypted writes so a scan-list identify never pops a pairing dialog
+ *   ...06 AUTH, ...07 AUTH_SECURE  CONFIG_LR_TENANT_AUTH (R2C) only: the phone's tenant, proved on every connection before
+ *                                           any of the above but FIND answers (lr_auth.h)
  * All but battery and device info need an encrypted (bonded) link; see pairing in transport.c. Nothing is recorded
  * while no phone is bonded or while paused (transport.c): no records, the frame numbers skip that time. The scan
  * response's manufacturer data (0xFFFF) carries the state byte.

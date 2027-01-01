@@ -120,7 +120,24 @@ static int sim_erase(uint32_t sec)
     return 0;
 }
 
-static const struct nor_ops sim_ops = {sim_read, sim_program, sim_erase};
+static int stuck_block = -1, block_erases;  /* a block that keeps a bit at 0 for stuck_times erases */
+static int stuck_times;
+
+static int sim_erase_block(uint32_t addr)
+{
+    assert(addr % NOR_BLOCK == 0 && addr + NOR_BLOCK <= sim_nsecs * NOR_SECTOR);
+    if (dead) return -EIO;
+    bool torn = hit_cut();
+    block_erases++;
+    memset(mem + addr, 0xFF, torn ? NOR_BLOCK / 2 : NOR_BLOCK);
+    if ((int)(addr / NOR_BLOCK) == stuck_block && stuck_times > 0) {
+        stuck_times--;
+        mem[addr + NOR_BLOCK - 1] = 0xFE;
+    }
+    return torn ? -EIO : 0;
+}
+
+static const struct nor_ops sim_ops = {sim_read, sim_program, sim_erase, sim_erase_block};
 
 static void fill_pattern(uint8_t *buf, uint32_t file, uint32_t off, uint32_t n)
 {
@@ -558,8 +575,36 @@ static void test_realistic_lr_store_workload(void)
            nor_files(), saved_up, nor_err[NOR_LOST]);
 }
 
+/* nor_wipe: every byte of the chip, blocks outside the log too, the last byte looked at; cut short at every block and
+ * begun again; a block that comes clean late, and one that never does */
+static void test_wipe(void)
+{
+    static uint8_t work[4096];
+    for (int cut = 1; cut <= 5; cut++) {
+        sim_reset(64);  /* 4 blocks */
+        memset(mem, 0x5A, 64 * NOR_SECTOR);
+        cut_at = cut;
+        int err = nor_wipe(&sim_ops, 64, work, sizeof(work));
+        assert(!err == (cut == 5));
+        dead = false, cut_at = -1;
+        assert(cut == 5 || nor_blank(&sim_ops, 0, 64 * NOR_SECTOR, work, sizeof(work)) == 1);
+        assert(!nor_wipe(&sim_ops, 64, work, sizeof(work)));
+        assert(!nor_blank(&sim_ops, 0, 64 * NOR_SECTOR, work, sizeof(work)));
+    }
+    stuck_block = 3, stuck_times = NOR_WIPE_TRIES - 1, block_erases = 0;
+    assert(!nor_wipe(&sim_ops, 64, work, sizeof(work)) && block_erases == 4 + NOR_WIPE_TRIES - 1);
+    stuck_times = NOR_WIPE_TRIES;
+    assert(nor_wipe(&sim_ops, 64, work, sizeof(work)) == -EIO);
+    stuck_block = -1;
+    /* the log on the wiped chip: empty, and it takes a file */
+    assert(!nor_wipe(&sim_ops, 64, work, sizeof(work)) && !nor_mount(&sim_ops, 64, 0) && nor_files() == 0);
+    assert(nor_append(0x10001, "abc", 3) == 3 && !nor_flush() && nor_files() == 1);
+    assert(nor_blank(&sim_ops, 0, 64 * NOR_SECTOR, work, sizeof(work)) == 1);
+}
+
 int main(void)
 {
+    test_wipe();
     test_basic_rw_and_remount();
     test_partial_mid_file_flushes();
     test_wrap_around_and_eviction();

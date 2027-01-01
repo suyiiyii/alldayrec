@@ -40,6 +40,9 @@
 #ifndef CONFIG_LR_NOR
 #define CONFIG_LR_NOR 0   // SPI NOR: -DCONFIG_LR_NOR=1, nor_files_check only (its log: test/nor_check.c)
 #endif
+#if CONFIG_LR_NOR
+#define CONFIG_LR_TENANT_AUTH 1  // R2C: the store's side of it, tenant_check (the handshake: test/auth_check.c)
+#endif
 #define IS_ENABLED(x) (x)
 #define __DMB()
 static unsigned int irq_lock(void) { return 0; }
@@ -56,12 +59,13 @@ static void irq_unlock(unsigned int k) {}
 #define K_NO_WAIT 0
 #define K_MSEC(x) (x)
 #define K_SECONDS(x) (x)
+#define K_MINUTES(x) (x)
 #define K_PRIO_PREEMPT(x) (x)
 #define K_MSGQ_DEFINE(name, ...) static int name
 #define K_WORK_DELAYABLE_DEFINE(name, fn) int name  // after "static"
 #define K_THREAD_STACK_DEFINE(name, n) static char name[n]
 #define K_THREAD_STACK_SIZEOF(s) sizeof(s)
-#define BT_GATT_SERVICE_DEFINE(name, ...) static struct bt_gatt_attr name##_attrs[12]; static struct { struct bt_gatt_attr *attrs; } name = {name##_attrs}
+#define BT_GATT_SERVICE_DEFINE(name, ...) static struct bt_gatt_attr name##_attrs[19]; static struct { struct bt_gatt_attr *attrs; } name = {name##_attrs}
 #define BT_GATT_ERR(x) (-(x))
 #define BT_ATT_ERR_INVALID_OFFSET 7
 #define BT_ATT_ERR_INVALID_ATTRIBUTE_LEN 13
@@ -240,6 +244,15 @@ uint32_t lr_sd_sectors;
 static int formats, format_err;  // format_sd_card's calls; what the next returns
 static uint32_t format_kb;       // the code the last one was given
 int format_sd_card(uint32_t kb, void *work, uint32_t len, bool force) { formats++, format_kb = kb; return format_err; }
+static bool let_in = true;  // the handshake's RESULT (lr_auth.c)
+bool lr_auth_open(void) { return let_in; }
+static int wipes, wipe_err;
+int sd_wipe(uint8_t *work, uint32_t len);  // after lr_store.c: what it leaves in RAM is looked at there
+int sd_blank(uint8_t *work, uint32_t len) { return 1; }
+static bool owner_wiping;
+bool lr_owner_load(void) { return owner_wiping; }
+int lr_owner_settle(void) { return 0; }
+void lr_auth_run(uint32_t round, uint32_t what) {}
 
 // a phone following the stream: file -> bytes by offset
 #define FILES 48
@@ -619,6 +632,66 @@ static void identity_check(void)
 }
 #endif
 
+#if CONFIG_LR_NOR
+int sd_wipe(uint8_t *work, uint32_t len)
+{
+    // nothing of the last owner's is left to be written after it, the file closed, the card writer held off
+    assert(sd_depth == 1 && work == chunk && len == sizeof(chunk) && !ring_used() && !done && !rec_len && !seg_open);
+    assert(store_err == -EIO && !phone_mode);
+    for (uint32_t i = 0; i < sizeof(q.b); i++) assert(!q.b[i]);
+    for (uint32_t i = 0; i < sizeof(pend); i++) assert(!pend[i]);
+    wipes++;
+    return wipe_err;
+}
+
+/* CONFIG_LR_TENANT_AUTH: nothing out before RESULT, LIVE's subscription taken up at it, and another tenant's erase */
+static void tenant_check(void)
+{
+    uint16_t s = seg;
+    bool was = linked, sub = subscribed;
+    linked = subscribed = true;
+    let_in = false;
+    int sent = live_notifies, cmds_were = cmd_queued;
+    frames(rec_next, 50);
+    assert(live_notifies == sent && !lr_store_live_following() && !notify(&the_conn, ctrl_attr, "x", 1));
+    live_ccc(NULL, BT_GATT_CCC_NOTIFY);  // a bond's subscription back at connect
+    lr_store_opened();
+    assert(cmd_queued == cmds_were);
+    let_in = true;
+    lr_store_opened();
+    struct cmd c;
+    memcpy(&c, last_cmd_raw, sizeof(c));
+    assert(cmd_queued == cmds_were + 1 && c.op == FOLLOW);
+    assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){AUTH, 0, 0, 0, 0, 5, 0, 0, 0}, 9, 0, 0) < 0 && cmd_queued == cmds_were + 1);
+    assert(!lr_store_auth(7, 3) && (memcpy(&c, last_cmd_raw, sizeof(c)), c.op == AUTH && c.file == 7 && c.offset == 3));
+
+    linked = false;
+    frames(rec_next, 130);  // some in the ring, some in the batch, a record open
+    assert(ring_used() && rec_count);
+    wipe_err = -EIO;
+    assert(lr_owner_wipe() && store_err && wipes == 1);  // the flash does not erase: nothing goes to it
+    wipe_err = 0;
+    mount_fails = 1;
+    assert(lr_owner_wipe() && wipes == 2);
+    assert(!lr_owner_wipe() && wipes == 3 && !store_err && !formatting);
+    assert(seg > s && !seg_size && !done && !rec_count);
+    uint16_t fresh = seg;
+    uint32_t had = card_len[fresh];
+    frames(rec_next, 1200);
+    drain();
+    assert(seg == fresh && !had && card_len[fresh] && card[fresh][0] == 'A');  // the new owner's, a file from its start
+    // a reset in the middle of an erase: the ring's batches are not written onto the flash at boot
+    frames(rec_next, 450);
+    assert(ring_used());
+    owner_wiping = true;
+    lr_store_init();
+    owner_wiping = false;
+    assert(!ring_used() && !card_len[RECOVERED]);
+    linked = was, subscribed = sub;
+    puts("tenant_check ok: closed before RESULT, LIVE taken up, an erase that fails, one that ends, one cut short");
+}
+#endif
+
 static int nor_files_check(void)
 {
     subscribed = linked = true;
@@ -651,6 +724,7 @@ int main(void)
     if (CONFIG_LR_NOR) {
         int result = nor_files_check();
 #if CONFIG_LR_NOR
+        tenant_check();
         identity_check();
 #endif
         return result;
