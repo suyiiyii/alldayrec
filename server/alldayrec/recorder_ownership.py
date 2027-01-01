@@ -2229,9 +2229,11 @@ class OwnershipStore:
 
             dev, reconciled = self._prepare_device_in_lock(dev_ref, principal=principal)
             with self._connect(write=True) as c:
-                has_intent = c.execute("SELECT 1 FROM projection_intents WHERE device_ref = ?", (dev_ref,)).fetchone() is not None
+                if reconciled:
+                    self._assert_no_pending_intent_in_tx(c, dev_ref, request_id)
+                now = self.now()
+                dev, _ = self._sweep_device_leases_in_tx(c, dev_ref, now)
                 lease = c.execute("SELECT * FROM leases WHERE lease_id = ?", (binding["lease_id"],)).fetchone()
-                dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (dev_ref,)).fetchone()
             status = lease["status"]
             if status in ("closed", "replaced"):
                 decision, reason = "ok", None
@@ -2242,7 +2244,7 @@ class OwnershipStore:
             else:
                 decision, reason = status, None
 
-            state, record = self._render_view(dev, principal, force_unknown=(not reconciled or has_intent))
+            state, record = self._render_view(dev, principal, force_unknown=not reconciled)
             return {
                 "ownership_version": OWNERSHIP_VERSION,
                 "request_id": request_id,

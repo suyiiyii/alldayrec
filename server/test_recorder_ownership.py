@@ -1834,3 +1834,66 @@ with open(lock_path, "a+b") as fh:
     th.join(timeout=10)
     assert q_out[0].status_code == 200 and q_out[0].json()["state"] == "unknown" and q_out[0].json()["record"] is None
     assert store.admin_inspect_device(ref)["device"]["frozen_reason"] == "uncertain"
+
+
+def test_result_sweeps_expiry_inside_final_tx_when_clock_crosses_deadline(env, monkeypatch):
+    """If the clock crosses expires_at between _prepare_device_in_lock and op_result's final BEGIN IMMEDIATE tx,
+    op_result MUST sweep expiry inside that final tx and never return stale 'permitted'."""
+    client_a, store, clock = env["client_a"], env["store"], env["clock"]
+    cfg_a = _cfg(client_a)
+    inst, sess = crypto.random_id16(), crypto.random_id16()
+    rec = _claim_legacy(client_a, store, cfg_a, family="lr", name=BOARD_LR, install_id=inst, session_id=sess)
+    ref = rec["device_ref"]
+
+    # Case 1: connect lease crosses expires_at right after _prepare_device_in_lock -> 'expired', never 'permitted'
+    req_c = crypto.random_id16()
+    c_resp = client_a.post("/api/recorder-ownership/lease", json={
+        **_common(cfg_a, inst, sess, req_c),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 1, "action": "connect",
+    }).json()
+    exp_c = c_resp["expires_at"]
+    clock.t = exp_c - 1
+
+    orig_prepare = ro.OwnershipStore._prepare_device_in_lock
+
+    def prepare_then_advance_to(target_ts: int):
+        def _wrapped(self, device_ref, **kwargs):
+            out = orig_prepare(self, device_ref, **kwargs)
+            clock.t = target_ts
+            return out
+        return _wrapped
+
+    monkeypatch.setattr(ro.OwnershipStore, "_prepare_device_in_lock", prepare_then_advance_to(exp_c))
+    r_res = client_a.post("/api/recorder-ownership/result", json=_common(cfg_a, inst, sess, req_c))
+    assert r_res.status_code == 200
+    assert r_res.json()["decision"] == "expired" and r_res.json()["reason"] == "lease_expired"
+
+    # Case 2: risky board_clear crosses expires_at right after _prepare_device_in_lock -> 'uncertain' + persisted freeze
+    monkeypatch.setattr(ro.OwnershipStore, "_prepare_device_in_lock", orig_prepare)
+    req_u = crypto.random_id16()
+    l_u = client_a.post("/api/recorder-ownership/lease", json={
+        **_common(cfg_a, inst, sess, req_u),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 1, "action": "connect",
+    }).json()["lease_id"]
+    client_a.post("/api/recorder-ownership/commit", json={
+        **_common(cfg_a, inst, sess, req_u),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 1, "lease_id": l_u, "action": "connect", "outcome": "ok",
+    })
+    req_bc = crypto.random_id16()
+    bc_exp = client_a.post("/api/recorder-ownership/lease", json={
+        **_common(cfg_a, inst, sess, req_bc),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 1, "action": "board_clear",
+        "confirmed": True, "previous_lease_id": l_u,
+    }).json()["expires_at"]
+    clock.t = bc_exp - 1
+
+    monkeypatch.setattr(ro.OwnershipStore, "_prepare_device_in_lock", prepare_then_advance_to(bc_exp))
+    r_bc_res = client_a.post("/api/recorder-ownership/result", json=_common(cfg_a, inst, sess, req_bc))
+    assert r_bc_res.status_code == 200
+    assert r_bc_res.json()["decision"] == "uncertain" and r_bc_res.json()["reason"] == "verify_required"
+    assert r_bc_res.json()["state"] == "unknown" and r_bc_res.json()["record"] is None
+    assert store.admin_inspect_device(ref)["device"]["frozen_reason"] == "uncertain"
