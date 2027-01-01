@@ -1,6 +1,7 @@
 """Optional, per-tenant additions to the installed app. Read on each config poll."""
 import base64
 import json
+import os
 import re
 from urllib.parse import unquote, urlsplit
 
@@ -22,9 +23,93 @@ backtoapp recordingsource
 """.split())
 
 
+CAPTURE_UPLOAD_INT_SPECS = (
+    ("batch_max", 1, 60),
+    ("batch_gap_ms", 1, 3000),
+    ("connect_timeout_s", 3, 60),
+    ("read_timeout_s", 5, 180),
+    ("retry_min_s", 1, 30),
+    ("retry_max_s", 5, 300),
+    ("refused_cooldown_s", 30, 86400),
+    ("phone_gain_db", -12, 12),
+    ("opus_bitrate_bps", 12000, 64000),
+    ("bean_join_timeout_s", 15, 240),
+    ("bean_join_late_s", 5, 120),
+    ("bean_join_reopens", 0, 8),
+    ("bean_reopens", 0, 16),
+    ("bean_file_retries", 0, 10),
+    ("bean_day_tries", 1, 30),
+    ("bean_packet_gap_ms", 0, 200),
+    ("bean_file_gap_ms", 0, 2000),
+    ("low_battery_pct", 1, 100),
+    ("pending_age_s", 30, 86400),
+    ("recorder_backlog_s", 60, 86400),
+    ("pause_s", 1, 86400),
+)
+ANDROID_AUDIO_SOURCES = frozenset({"MIC", "VOICE_RECOGNITION", "UNPROCESSED"})
+_INT_RE = re.compile(r"^-?[0-9]+$")
+
+
 def valid_label(value):
     return (isinstance(value, str) and value.strip()
             and re.sub(r"[\s\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]", "", value.lower()) not in RESERVED_LABELS)
+
+
+def _normalize_capture_upload_relations(out):
+    if "retry_min_s" in out and "retry_max_s" in out and out["retry_max_s"] < out["retry_min_s"]:
+        out["retry_max_s"] = out["retry_min_s"]
+    if "bean_join_timeout_s" in out and "bean_join_late_s" in out and out["bean_join_late_s"] > out["bean_join_timeout_s"]:
+        out["bean_join_late_s"] = out["bean_join_timeout_s"]
+    return out
+
+
+def capture_upload(item):
+    """Validate and clamp the 22 capture/upload parameters (PROTOCOLS.md §2.7).
+    Protocol-fixed values (frame length, sample rate, clock alignment) are never accepted."""
+    if not isinstance(item, dict):
+        return None
+    out = {}
+    for key, lo, hi in CAPTURE_UPLOAD_INT_SPECS:
+        val = item.get(key)
+        if type(val) is int:
+            out[key] = max(lo, min(val, hi))
+    src = item.get("android_audio_source")
+    if isinstance(src, str) and src in ANDROID_AUDIO_SOURCES:
+        out["android_audio_source"] = src
+    return _normalize_capture_upload_relations(out) or None
+
+
+def _capture_upload_from_env():
+    out = {}
+    raw_json = os.environ.get("CAPTURE_UPLOAD_JSON")
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+        except (ValueError, RecursionError):
+            parsed = None
+        if valid := capture_upload(parsed):
+            out.update(valid)
+    for key, lo, hi in CAPTURE_UPLOAD_INT_SPECS:
+        raw = os.environ.get(f"CAPTURE_UPLOAD_{key.upper()}")
+        if raw is not None and _INT_RE.fullmatch(raw.strip()):
+            try:
+                val = int(raw.strip())
+            except ValueError:
+                continue
+            out[key] = max(lo, min(val, hi))
+    raw_src = os.environ.get("CAPTURE_UPLOAD_ANDROID_AUDIO_SOURCE")
+    if raw_src is not None and raw_src.strip() in ANDROID_AUDIO_SOURCES:
+        out["android_audio_source"] = raw_src.strip()
+    return _normalize_capture_upload_relations(out)
+
+
+def capture_upload_config(raw=None):
+    """Effective capture_upload overrides for the active tenant (env defaults + tenant client-config.json)."""
+    out = _capture_upload_from_env()
+    data = read_config() if raw is None else (raw if isinstance(raw, dict) else {})
+    if tenant_cu := capture_upload(data.get("capture_upload")):
+        out.update(tenant_cu)
+    return _normalize_capture_upload_relations(out) or None
 
 
 def local_path(value):
@@ -202,4 +287,6 @@ def config():
         out["device_commands"] = commands
     if update := notice(raw.get("app_update_notice")):
         out["app_update_notice"] = update
+    if cu := capture_upload_config(raw):
+        out["capture_upload"] = cu
     return out
