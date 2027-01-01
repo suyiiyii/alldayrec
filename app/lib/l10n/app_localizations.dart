@@ -116,6 +116,54 @@ abstract class AppLocalizations {
   /// **'人物'**
   String get tabPeople;
 
+  /// No description provided for @interfaceTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'界面'**
+  String get interfaceTitle;
+
+  /// No description provided for @appInterface.
+  ///
+  /// In zh, this message translates to:
+  /// **'App 界面'**
+  String get appInterface;
+
+  /// No description provided for @webInterface.
+  ///
+  /// In zh, this message translates to:
+  /// **'网页界面'**
+  String get webInterface;
+
+  /// No description provided for @webUnavailable.
+  ///
+  /// In zh, this message translates to:
+  /// **'此版本或服务器暂不支持网页界面'**
+  String get webUnavailable;
+
+  /// No description provided for @backToApp.
+  ///
+  /// In zh, this message translates to:
+  /// **'返回 App 界面'**
+  String get backToApp;
+
+  /// No description provided for @webLoadFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'网页加载失败，已返回 App 界面'**
+  String get webLoadFailed;
+
+  /// No description provided for @webTimeout.
+  ///
+  /// In zh, this message translates to:
+  /// **'网页超时或没有内容，已返回 App 界面'**
+  String get webTimeout;
+
+  /// No description provided for @webOutOfScope.
+  ///
+  /// In zh, this message translates to:
+  /// **'网页超出服务器范围，已返回 App 界面'**
+  String get webOutOfScope;
+
   /// No description provided for @tabMe.
   ///
   /// In zh, this message translates to:

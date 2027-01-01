@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
@@ -43,6 +44,7 @@ import 'session_controller.dart';
 import 'settings.dart';
 import 'settings_page.dart';
 import 'update.dart';
+import 'ui_session.dart';
 import 'upload_page.dart';
 import 'web_perf.dart';
 import 'web_skeleton.dart';
@@ -300,6 +302,7 @@ class WebLoad {
 class Home extends StatefulWidget {
   final AccountAuthAdapter? authAdapter;
   const Home({super.key, this.authAdapter});
+  bool get supportsWebRecording => NativeBridge.methods.contains('recording_control');
   @override
   State<Home> createState() => _HomeState();
 }
@@ -320,15 +323,22 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   Map status = fakeStatus.isEmpty ? {} : cannedStatus(fakeStatus);
   String note = '';
   bool stopping = false;
-  int page = 0;  // the bottom bar's: 0 时间线, 1 实时, 2 人物 (web pages), 3 我的 (its entries open over it)
-  final webs = <WebViewController?>[null, null, null];  // one per web page: each keeps its scroll while another is shown
-  final _tabRequested = <bool>[false, false, false];  // lazy tab loading: true once a tab has started loading
-  final _tabPaths = List<String>.of(paths);  // active path per tab (preserved across retries / deep-link _follow)
+  int page = 0;
+  List<String> paths = defaultPaths;
+  var webs = List<WebViewController?>.filled(defaultPaths.length, null);
+  var _tabRequested = List<bool>.filled(defaultPaths.length, false);
+  var _tabPaths = List<String>.of(defaultPaths);
+  UiSession? _ui;
+  UiLayout get _layout => _ui?.layout ?? const UiLayout();
+  WebViewController? _full;
+  WebHealth? _health;
+  bool get _webAvailable => WebViewPlatform.instance != null &&
+      widget.supportsWebRecording && _layout.fullscreen != null;
   // WebViews whose page iOS took away while the app was in the background (it reclaims web processes idle for hours:
   // the three tabs stayed blank, 10-25): loaded again when visible / resumed
   final dropped = <WebViewController>{};
   final _modalReloads = <WebViewController, VoidCallback>{};  // non-tab modal WebViews (/me) awaiting foreground recovery
-  final loads = [WebLoad(), WebLoad(), WebLoad()];  // the tabs' page loads
+  var loads = List.generate(defaultPaths.length, (_) => WebLoad());
   final webPerf = WebPerfTracker();  // opt-in WebView profiling bridge (web_perf.dart, off by default)
   final _homeWidget = HomeWidgetController();  // home & lock-screen widget snapshots
   String? _boundRecorderName;
@@ -350,7 +360,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   String? _lastWrittenCookieToken;  // last accessToken written into WebView cookies
   int get _sessionGen => _sessions.generation;
 
-  static const paths = ['/', '/live', '/speakers'];
   static const prewarmDelay = Duration(seconds: 2);
 
   final SelfHostedAuthAdapter _selfHostedFallback = SelfHostedAuthAdapter();
@@ -414,6 +423,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (!load.authErrored && !staleVisibleColdLoad) continue;
       if (!load.claimAutoReload(next.accessToken)) continue;
       final target = _isTrustedDocumentUri(load.authErrorTarget) ? load.authErrorTarget! : _url(_tabPaths[i]);
+      if (!strictOrigin(target.toString(), _activeServer)) continue;
       if (headers.isEmpty) {
         unawaited(w.loadRequest(target));
       } else {
@@ -509,7 +519,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         await _syncLiveSummaryAndTokens(s, generation, forceClear: true);
       }
       if (!mounted || !identical(installed, _installedAdapter)) return;
-      setState(() => settings = s);
+      final prefs = await SharedPreferences.getInstance();
+      if (!mounted || !identical(installed, _installedAdapter)) return;
+      setState(() {
+        settings = s;
+        _ui = UiSession(prefs, _signedIn ? _owner : '', _activeServer);
+        _config = _ui!.entries;
+        _extensionsGeneration = _sessionGen;
+        _resetTabs();
+      });
+      _syncInterface();
       if (_signedIn) unawaited(_checkStorage());
       unawaited(_readEntries());
       // Apply any cold-start deep link (e.g. alldayrec://live) before deciding which tab to load first.
@@ -580,6 +599,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     _sessions.bind(null);
     _entries.setMethodCallHandler(null);
     _incoming.dispose();
+    _dropFull();
     ticker?.cancel();
     _prewarmTimer?.cancel();
     _cancelShare();
@@ -599,6 +619,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     Recorder.foreground(state == AppLifecycleState.resumed);
     webPerf.onLifecycle(state);
+    _health?.foreground(state == AppLifecycleState.resumed);
     if (state == AppLifecycleState.resumed) {
       unawaited(_readEntries());
       _consumePendingLink();
@@ -700,7 +721,22 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             setState(() {
               _extensionsGeneration = generation;
               _config = ClientExtensions.parse(body);
+              final next = UiLayout.parse(body, _activeServer);
+              final changed = !listEquals(_layout.tabs.map((t) => (t.id,t.path)).toList(),
+                  next.tabs.map((t) => (t.id,t.path)).toList());
+              final wasMe = page == webs.length;
+              final selected = !wasMe && _layout.tabs.isNotEmpty ? _layout.tabs[page].id : null;
+              _ui?.entries = _config;
+              _ui?.layout = next;
+              _ui?.save();
+              if (changed) {
+                _resetTabs();
+                final index = next.tabs.indexWhere((t) => t.id == selected);
+                page = wasMe ? webs.length : index < 0 ? 0 : index;
+              }
             });
+            _syncInterface();
+            _loadActiveTab();
           },
           onWebViews: (views) => setState(() => _webViews = (generation, views)));
       if (!current()) return;
@@ -724,28 +760,183 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     rev.value++;
   }
 
-  /// The tab a web path belongs to: 时间线 (the feed, one conversation, the calendar, the todos), 实时 (the live
-  /// captions), 人物 (the list and one person), 我的 (the web /me). null: none in particular (stay where it is: 进度,
-  /// 设备...)
-  static int? _tabOf(String path) =>
-      path == '/' || path == '/conversations' || path.startsWith('/c/') || path == '/calendar' || path == '/todos' ? 0
-      : path == '/live' ? 1
-      : path == '/speakers' || path.startsWith('/p/') ? 2
-      : path == '/me' ? 3 : null;
+  String? _fullPath;
+
+  void _dropFull() {
+    _health?.dispose();
+    _health = null;
+    final previous = _full;
+    _full = null;
+    _fullPath = null;
+    if (previous == null) return;
+    _managedModals.remove(previous);
+    previous.runJavaScript("window.dispatchEvent(new Event('app-hidden'))").ignore();
+  }
+
+  void _chooseInterface(bool web, [WebFailure? reason]) {
+    _ui?.choice = web;
+    _ui?.save();
+    _syncInterface();
+    _loadActiveTab();
+    if (reason != null) {
+      final l = AppLocalizations.of(context);
+      _showSnack(switch (reason) {
+        WebFailure.timeout => l.webTimeout,
+        WebFailure.outside => l.webOutOfScope,
+        WebFailure.load => l.webLoadFailed,
+      });
+    }
+  }
+
+  void _syncInterface() {
+    final path = _ui?.web(_webAvailable) == true ? _layout.fullscreen : null;
+    if (path == _fullPath) return;
+    _dropFull();
+    if (path == null) {
+      setState(() {});
+      return;
+    }
+    final selected = page;
+    _resetTabs();
+    page = selected;
+    final generation = _sessionGen;
+    final uri = _url(path);
+    late final WebHealth health;
+    bool current() => mounted && _signedIn && generation == _sessionGen && identical(health, _health);
+    health = WebHealth(() async {
+      final web = _full;
+      if (!current() || web == null) return false;
+      final url = await web.currentUrl();
+      if (!current() || url == null || url.isEmpty) return false;
+      if (!strictOrigin(url, _activeServer)) {
+        health.fail(WebFailure.outside);
+        return false;
+      }
+      return await web.runJavaScriptReturningResult(visibleDocument) == true;
+    }, (reason) {
+      if (current()) _chooseInterface(false, reason);
+    });
+    _health = health;
+    _fullPath = path;
+    health.started(uri);
+    health.foreground(WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
+    if (!strictOrigin(uri.toString(), _activeServer)) return health.fail(WebFailure.outside);
+    try {
+      final web = _web(modalLoad: WebLoad(), modalUrl: uri, modalActive: current,
+          modalVisible: () => current() && ModalRoute.of(context)?.isCurrent == true,
+          serverOnly: true, health: health);
+      setState(() => _full = web);
+      unawaited(() async {
+        try {
+          await _ensureUa(web);
+          if (!current()) return;
+          if (ua != null) await web.setUserAgent('$ua AllDayRecFullscreen/1');
+          if (!current()) return;
+          await _applyWebViewCookies(_currentSession());
+          if (!current()) return;
+          final target = _url(path);
+          if (!strictOrigin(target.toString(), _activeServer)) return health.fail(WebFailure.outside);
+          health.started(target);
+          await web.loadRequest(target, headers: _adapter.webViewHeaders(_currentSession()));
+        } catch (_) {
+          health.fail(WebFailure.load);
+        }
+      }());
+    } catch (_) {
+      health.fail(WebFailure.load);
+    }
+  }
+
+  Widget _webInterface(BuildContext context, WebViewController web) {
+    final l = AppLocalizations.of(context);
+    final action = recordingAction('stop', ble ? 'ble' : 'mic', status);
+    final canStop = !stopping && (action == RecordingAction.stopMic || action == RecordingAction.stopBean);
+    final board = ble && ((status['hw'] as Map?)?['name'] ?? status['tag'] ?? '').toString().startsWith('LR-');
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && web == _full) _chooseInterface(false);
+      },
+      child: Scaffold(body: SafeArea(child: Column(children: [
+        Material(child: Row(children: [
+          Expanded(child: Align(alignment: AlignmentDirectional.centerStart,
+            child: TextButton.icon(onPressed: () => _chooseInterface(false),
+              icon: const Icon(Icons.arrow_back), label: Text(l.backToApp)))),
+          StatusChip(status: status, ble: ble, stopping: stopping, onPressed: _statusSheet,
+              warn: status['error'] != null || note.isNotEmpty),
+          if (board && connected)
+            PauseButton(paused: pauseLeftMin(status) > 0, onDone: _pauseNote)
+          else
+            IconButton(tooltip: l.stop, icon: const Icon(Icons.stop_circle_outlined),
+              color: Theme.of(context).colorScheme.error, onPressed: canStop ? () => _shortcut('stop') : null),
+        ])),
+        Expanded(child: KeyedSubtree(key: ObjectKey(web), child: _webSurface(web))),
+      ]))),
+    );
+  }
+
+  void _resetTabs() {
+    _prewarmTimer?.cancel();
+    for (final load in loads) {
+      load.timer?.cancel();
+    }
+    for (final web in webs.nonNulls) {
+      dropped.remove(web);
+      web.runJavaScript("window.dispatchEvent(new Event('app-hidden'))").ignore();
+    }
+    paths = _layout.tabs.isEmpty ? defaultPaths : [for (final tab in _layout.tabs) tab.path!];
+    webs = List.filled(paths.length, null);
+    _tabRequested = List.filled(paths.length, false);
+    _tabPaths = List.of(paths);
+    loads = List.generate(paths.length, (_) => WebLoad());
+    page = 0;
+  }
+
+  void _changeUiOwner(String? owner, String server) {
+    final ui = _ui;
+    if (ui == null) return;
+    final sameOwner = owner != null && ui.owner == Settings.ownerTag(owner);
+    final previous = _full;
+    _dropFull();
+    if (previous != null) _managedModals.add(previous);
+    _managedModals.addAll(webs.nonNulls);
+    if (!sameOwner) ui.clear();
+    _ui = UiSession(ui.prefs, owner ?? '', server);
+    _config = const ClientExtensions();
+    _resetTabs();
+  }
+
+  void _deepPage(String target, String title) {
+    final tab = _full == null ? tabForPath(paths, target) : null;
+    if (tab == null) {
+      _openWeb(title, target, serverOnly: true);
+      return;
+    }
+    unawaited(_ensureTabLoaded(tab, path: target, trigger: 'deep_link'));
+    _show(tab);
+  }
 
   /// A tab's WebView went to another tab's page (实时's last conversation opens in 时间线): that tab shows it, and this one
   /// steps back to where it was. A page is a tab, not a place inside one.
   void _follow(int tab, String url) {
+    if (!strictOrigin(url, _activeServer)) return;
     final uri = Uri.parse(url);
-    final to = _tabOf(uri.path);
+    final base = Uri.parse(_normalizeServer(_activeServer)).path;
+    final path = uri.path.substring(base.length);
+    final query = Map.of(uri.queryParameters)..remove('token');
+    final target = Uri(path: path.isEmpty ? '/' : path, queryParameters: query.isEmpty ? null : query,
+        fragment: uri.hasFragment ? uri.fragment : null).toString();
+    if (target == paths[tab]) return;
+    final to = tabForPath(paths, target) ?? (path == '/me' ? webs.length : null);
     if (to == null || to == tab) return;
     if (to < webs.length) {
-      final target = uri.hasQuery ? '${uri.path}?${uri.query}' : uri.path;
       unawaited(_ensureTabLoaded(to, path: target));
     }
     _show(to);
     final c = webs[tab]!;
-    c.canGoBack().then((b) => b ? c.goBack() : c.loadRequest(_url(paths[tab])));
+    c.canGoBack().then((back) {
+      if (tab < webs.length && webs[tab] == c) back ? c.goBack() : c.loadRequest(_url(paths[tab]));
+    });
   }
 
   WebViewController _web({
@@ -753,6 +944,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     WebLoad? modalLoad,
     Uri? modalUrl,
     bool serverOnly = false,
+    WebHealth? health,
     VoidCallback? onModalChanged,
     ValueChanged<String>? onModalTitle,
     VoidCallback? onModalReload,
@@ -766,8 +958,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final generation = _sessionGen;
     final adapter = _adapter;
     bool active() => mounted && generation == _sessionGen && _signedIn && identical(adapter, _adapter) &&
-        (tab != null ? identical(webs[tab], c) : modalActive?.call() == true);
-    WebLoad? currentLoad() => tab != null ? loads[tab] : modalLoad;
+        (tab != null ? _full == null && tab < webs.length && identical(webs[tab], c) : modalActive?.call() == true);
+    WebLoad? currentLoad() => tab != null ? (active() ? loads[tab] : null) : modalLoad;
     c = WebViewController.fromPlatformCreationParams(
         WebViewPlatform.instance is WebKitWebViewPlatform
             ? WebKitWebViewControllerCreationParams(allowsInlineMediaPlayback: true, mediaTypesRequiringUserAction: const {})
@@ -775,7 +967,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         onPermissionRequest: (r) async {
           final own = strictOrigin(await c.currentUrl(), settings?.server ?? '');
           final ok = own && active() && r.types.difference({WebViewPermissionResourceType.microphone}).isEmpty && mounted && await micPermission(context);
-          ok ? r.grant() : r.deny();
+          ok && active() && strictOrigin(await c.currentUrl(), settings?.server ?? '') && active() ? r.grant() : r.deny();
         });
     c.setBackgroundColor(Colors.transparent);  // the scaffold/skeleton shows through until the page paints (no white flash)
     final p = c.platform;
@@ -848,7 +1040,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       })
       // the web page hides its own navigation in the app: it reads ua; an older server's page only Android's own mark
       ..setNavigationDelegate(NavigationDelegate(
-          onHttpError: bridge == null ? null : (error) async {
+          onHttpError: bridge == null && health == null ? null : (error) async {
+            if (health != null) {
+              if (active()) health.httpError(error.response?.statusCode, error.request?.uri ?? error.response?.uri);
+              return;
+            }
             if (error.response?.statusCode != 401 || !active()) return;
             final rawTarget = error.request?.uri ?? error.response?.uri;
             // Android's onReceivedHttpError fires for subresources without isForMainFrame:
@@ -911,7 +1107,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           },
           onNavigationRequest: (r) {
             final wLoad = currentLoad();
+            if (!active()) return NavigationDecision.prevent;
             if (serverOnly && !strictOrigin(r.url, _activeServer)) {
+              if (health != null) {
+                if (r.isMainFrame) health.fail(WebFailure.outside);
+                return NavigationDecision.prevent;
+              }
               if (active() && wLoad?.loaded == true) {
                 navigation(r, _activeServer, (u) async {
                   // NavigationRequest has no gesture flag. Match a trusted link tap
@@ -919,7 +1120,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
                   try {
                     final tapped = await c.runJavaScriptReturningResult(
                         'window.__alldayrecLinkTap?.(${jsonEncode(u)}) === true');
-                    if (tapped == true && active() && strictOrigin(await c.currentUrl(), _activeServer) && active()) {
+                    if (tapped == true && active() && strictOrigin(await c.currentUrl(), settings?.server ?? '') && active()) {
                       await Recorder.open(u);
                     }
                   } catch (_) {
@@ -947,6 +1148,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
               ? null
               : (u) {
                   if (!active()) return;
+                  if (health != null) {
+                    if (!strictOrigin(u, _activeServer)) return health.fail(WebFailure.outside);
+                    health.started(Uri.parse(u));
+                  }
                   native.started();
                   bridge?.started(u);
                   currentLoad()?.started(u);
@@ -958,7 +1163,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           onPageFinished: (u) {
             if (!active()) return;
             if (strictOrigin(u, _activeServer)) c.runJavaScript(native.installClick()).ignore();
-            c.runJavaScript("document.documentElement.classList.add('in-app')").ignore();
+            if (health != null && !strictOrigin(u, _activeServer)) return health.fail(WebFailure.outside);
+            c.runJavaScript(health == null ? "document.documentElement.classList.add('in-app')"
+                : "document.documentElement.classList.remove('in-app')").ignore();
             if (serverOnly && strictOrigin(u, _activeServer)) {
               c.runJavaScript('''
                 (() => {
@@ -993,6 +1200,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             if (!active()) return;
             final wLoad = currentLoad();
             final mainFailed = wLoad != null && wLoad.error(e);
+            if (health != null && (mainFailed || e.errorType == WebResourceErrorType.webContentProcessTerminated)) {
+              return health.fail(WebFailure.load);
+            }
             if (tab != null) {
               webPerf.onWebResourceError(tab, _tabPaths[tab], e, mainFrameFailed: mainFailed && mounted);
             }
@@ -1030,10 +1240,20 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
               if (onModalReload != null) _modalReloads[c] = onModalReload;
             }
           },
-          onUrlChange: tab == null ? null : (u) => active() && u.url != null ? _follow(tab, u.url!) : null));
+          onUrlChange: (u) {
+            if (!active() || u.url == null) return;
+            if (serverOnly && !strictOrigin(u.url, _activeServer)) {
+              health?.fail(WebFailure.outside);
+              return;
+            }
+            if (tab != null) _follow(tab, u.url!);
+          }));
   }
 
-  Uri _url(String path) => _adapter.webViewUri(_currentSession(), path);
+  Uri _url(String path) {
+    final session = _currentSession();
+    return _adapter.webViewUri(session.copyWith(server: _normalizeServer(session.server)), path);
+  }
 
   Future<void> _applyWebViewCookies(AccountSession session) => _sessions.serialize(() async {
     if (_sessions.owns(session)) await _writeCookies(session);
@@ -1065,7 +1285,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   void _loadActiveTab() {
     if (!_signedIn) return;
-    final initial = TabLoadPolicy.initialTab(page);
+    if (_full != null) return;
+    final initial = page < paths.length ? page : null;
     if (initial != null) unawaited(_ensureTabLoaded(initial, trigger: 'cold_start'));
   }
 
@@ -1076,11 +1297,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final targetPath = path ?? paths[tab];
     _tabRequested[tab] = true;
     _tabPaths[tab] = targetPath;
-    final w = webs[tab] ??= _web(tab: tab);
+    final w = webs[tab] ??= _web(tab: tab, serverOnly: true);
     dropped.remove(w);  // explicit navigation supersedes any deferred reload
     if (mounted) setState(() {});
     await _ensureUa(w);
-    if (!mounted || gen != _sessionGen || webs[tab] != w) return;
+    if (!mounted || gen != _sessionGen || tab >= webs.length || webs[tab] != w || _tabPaths[tab] != targetPath) return;
     if (ua != null) w.setUserAgent(ua);
     loads[tab].timer?.cancel();
     if (path == null || !loads[tab].loaded) {
@@ -1091,15 +1312,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     webPerf.onTrigger(tab, targetPath, trigger, visible: tab == page && trigger != 'prewarm');
     final session = _currentSession();
     await _applyWebViewCookies(session).catchError((Object _) {});
-    if (!mounted || gen != _sessionGen || webs[tab] != w) return;
+    if (!mounted || gen != _sessionGen || tab >= webs.length || webs[tab] != w || _tabPaths[tab] != targetPath) return;
     final current = _currentSession();
     loads[tab].loadedToken = current.accessToken;
-    final headers = _adapter.webViewHeaders(current);
-    if (headers.isEmpty) {
-      w.loadRequest(_url(targetPath));
-    } else {
-      w.loadRequest(_url(targetPath), headers: headers);
-    }
+    final target = _url(targetPath);
+    if (!strictOrigin(target.toString(), _activeServer)) return _failed(tab);
+    w.loadRequest(target, headers: _adapter.webViewHeaders(current));
     if (mounted) setState(() {});
   }
 
@@ -1109,7 +1327,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   }
 
   void _schedulePrewarm() {
-    if (!_signedIn || _prewarmTimer?.isActive == true) return;
+    if (!_signedIn || _layout.tabs.isNotEmpty || _full != null || _prewarmTimer?.isActive == true) return;
     final inFront = WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused;
     final next = TabLoadPolicy.nextPrewarmTab(_tabRequested, activePage: page, inForeground: inFront);
     if (next == null) return;
@@ -1298,10 +1516,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     webPerf.onTrigger(i, _tabPaths[i], trigger);
     final session = _currentSession();
     await _applyWebViewCookies(session).catchError((Object _) {});
-    if (!mounted || gen != _sessionGen || !_signedIn || !identical(webs[i], w)) return;
+    if (!mounted || gen != _sessionGen || !_signedIn || i >= webs.length || !identical(webs[i], w)) return;
     final current = _currentSession();
     final headers = _adapter.webViewHeaders(current);
     final target = _url(_tabPaths[i]);
+    if (!strictOrigin(target.toString(), _activeServer)) return _failed(i);
     void fromStart() {
       loads[i].loadedToken = current.accessToken;
       if (headers.isEmpty) {
@@ -1339,7 +1558,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       body: _ModalWebPage(
         surface: _webSurface,
         createController: (load, onChanged, onReload) => _web(
-          onModalTitle: (value) => label.value = value.isEmpty ? title : value,
+          onModalTitle: (value) => label.value = value.isEmpty || reservedTitle(value) ? title : value,
           modalLoad: load,
           modalUrl: modalUri,
           serverOnly: serverOnly,
@@ -1416,7 +1635,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       nextServer: session.server,
       nextToken: session.accessToken,
     );
-    final sessionChanged = reason != WebCleanupReason.none ||
+    final sessionChanged = reason != WebCleanupReason.none || _sessions.accountId != session.accountId ||
         _normalizeServer(_activeServer) != _normalizeServer(session.server) ||
         _activeToken.trim() != session.accessToken.trim();
     final ownerKey = Settings.glanceOwnerKey(
@@ -1435,6 +1654,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
     _sessions.bind(null);
     resetRecorderView();
+    _changeUiOwner(ownerKey, session.server);
     _activeMode = AuthMode.managed;
     s.authMode = 'managed';
     s.server = session.server;
@@ -1451,7 +1671,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     await _homeWidget.activateSession(ownerKey);
     await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || sessionChanged || reason != WebCleanupReason.none);
     if (!mounted || generation != _sessionGen) return;
-    if (reason != WebCleanupReason.none) {
+    if (reason != WebCleanupReason.none || sessionChanged && _managedModals.isNotEmpty) {
       webPerf.setEnabled(false, persist: true);
       await _clearWebSession();
     }
@@ -1462,7 +1682,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     setState(() => page = 0);
     if (sessionChanged && _signedIn) unawaited(_checkStorage());
     unawaited(_readEntries());
-    if (_signedIn && (sessionChanged || !_tabRequested[0])) {
+    if (_signedIn && _full == null && (sessionChanged || !_tabRequested[0])) {
       unawaited(_ensureTabLoaded(0));
     }
     _slices();
@@ -1478,6 +1698,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (s == null) return;
     _incoming.value = [];
     _sessions.bind(null);
+    _changeUiOwner(null, '');
     _boundRecorderName = null;
     await _homeWidget.freezeAndClear();
     // Detach even if the host cannot report progress or has a stuck microphone.
@@ -1542,6 +1763,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       _boundRecorderName = null;
       await _homeWidget.freezeAndClear();
       _sessions.bind(null);
+      _changeUiOwner(ownerKey, s.server);
       resetRecorderView();
     }
     s.glanceOwner = ownerKey;
@@ -1555,7 +1777,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     await _homeWidget.activateSession(ownerKey);
     await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || sessionChanged);
     if (!mounted || generation != _sessionGen) return;
-    if (reason != WebCleanupReason.none) {
+    if (reason != WebCleanupReason.none || sessionChanged && _managedModals.isNotEmpty) {
       webPerf.setEnabled(false, persist: true);
       await _clearWebSession();
     }
@@ -1572,7 +1794,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     setState(() => page = 0);
     if (sessionChanged && _signedIn) unawaited(_checkStorage());
     unawaited(_readEntries());
-    if (_signedIn && (sessionChanged || !_tabRequested[0])) {
+    if (_signedIn && _full == null && (sessionChanged || !_tabRequested[0])) {
       unawaited(_ensureTabLoaded(0));
     }
     _slices();
@@ -2097,6 +2319,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             ConnectionPage(form: form, onSwitch: _hasManagedPlugin ? _switchToManagedMode : null)),
       ])));
     }
+    if (_full case final web?) return _webInterface(context, web);
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 240),
@@ -2108,10 +2331,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   Widget _tabs(BuildContext context) {
     final l = AppLocalizations.of(context);
-    final titles = [l.tabTimeline, l.tabLive, l.tabPeople, l.tabMe];
+    final tabs = _layout.tabs;
+    final titles = tabs.isEmpty ? [l.tabTimeline, l.tabLive, l.tabPeople, l.tabMe]
+        : [for (final tab in tabs) tab.label(context), l.tabMe];
     return PopScope(canPop: false, onPopInvokedWithResult: (didPop, _) => didPop ? null : _back(), child: Scaffold(
       appBar: AppBar(
-        title: Text(titles[page]),
+        title: Text(titles[page], maxLines: 1, overflow: TextOverflow.ellipsis),
         actionsPadding: const EdgeInsets.only(right: 8),  // the chip alone (我的) off the edge
         actions: [
           if (settings != null)
@@ -2132,8 +2357,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
               Expanded(child: IndexedStack(index: page, children: [  // keeps the WebView alive across pages
               for (final (i, w) in webs.indexed)
                   w == null
-                        ? WebTabSkeleton(tab: i, active: page == i && _tabRequested[i])
-                        : Stack(children: [
+                        ? WebTabSkeleton(tab: defaultPaths.indexOf(paths[i]), active: page == i && _tabRequested[i])
+                        : Stack(key: ObjectKey(w), children: [
                             _webSurface(w),
                             Positioned.fill(
                               child: IgnorePointer(
@@ -2142,7 +2367,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
                                   opacity: loads[i].showSkeleton ? 1 : 0,
                                   duration: const Duration(milliseconds: 200),
                                   curve: Curves.easeOut,
-                                  child: WebTabSkeleton(tab: i, active: page == i && loads[i].showSkeleton),
+                                  child: WebTabSkeleton(tab: defaultPaths.indexOf(paths[i]), active: page == i && loads[i].showSkeleton),
                                 ),
                               ),
                             ),
@@ -2155,10 +2380,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         selectedIndex: page,
         onDestinationSelected: _show,
         destinations: [
+          if (tabs.isNotEmpty)
+            for (final (index, tab) in tabs.indexed)
+              NavigationDestination(icon: Icon(ServerEntry.icons[tab.icon] ?? Icons.language), label: titles[index])
+          else ...[
           NavigationDestination(icon: const Icon(Icons.view_agenda_outlined), selectedIcon: const Icon(Icons.view_agenda), label: titles[0]),
           NavigationDestination(icon: const Icon(Icons.subtitles_outlined), selectedIcon: const Icon(Icons.subtitles), label: titles[1]),
           NavigationDestination(icon: const Icon(Icons.people_outline), selectedIcon: const Icon(Icons.people), label: titles[2]),
-          NavigationDestination(icon: const Icon(Icons.person_outline), selectedIcon: const Icon(Icons.person), label: titles[3]),
+          ],
+          NavigationDestination(icon: const Icon(Icons.person_outline), selectedIcon: const Icon(Icons.person), label: titles.last),
         ],
       ),
     ));
@@ -2178,7 +2408,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final generation = _sessionGen;
     _open(
       AppLocalizations.of(context).settings,
-      SettingsPage(
+      ListenableBuilder(listenable: rev, builder: (_, _) => SettingsPage(
+        layout: _layout, webAvailable: _webAvailable, useWeb: _full != null,
+        onInterface: (web) {
+          if (generation != _sessionGen || !_signedIn || web && !_webAvailable) return;
+          Navigator.popUntil(context, (r) => r.isFirst);
+          _chooseInterface(web);
+        },
         entries: _extensions.settings,
         onEntry: (title, path) {
           if (generation == _sessionGen) _openWeb(title, path, serverOnly: true);
@@ -2205,7 +2441,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         onCheckUpdate: () => updates.currentState?.checkNow(version),
         onWeb: _openWeb,
         privacyExtra: _adapter.buildPrivacySettings(context, _uiHost()),
-      ),
+      )),
     );
   }
 
@@ -2272,7 +2508,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     switch (target) {
       case AppLink.live:
         Navigator.popUntil(context, (r) => r.isFirst);
-        _show(1);
+        _deepPage('/live', l.tabLive);
       case AppLink.device:
         Navigator.popUntil(context, (r) => r.isFirst);
         _openRecorder();
@@ -2283,8 +2519,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         final convId = appLinkConversationId(raw);
         if (convId == null) return;
         Navigator.popUntil(context, (r) => r.isFirst);
-        unawaited(_ensureTabLoaded(0, path: '/c/${Uri.encodeComponent(convId)}', trigger: 'deep_link'));
-        _show(0);
+        _deepPage('/c/${Uri.encodeComponent(convId)}', l.tabTimeline);
       case AppLink.widgetToggle:
         unawaited(_handleWidgetToggle());
     }
@@ -2315,20 +2550,27 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     Widget entry(IconData icon, String title, VoidCallback onTap, [String? sub]) => ListTile(
         leading: Icon(icon), title: Text(title), subtitle: sub == null ? null : Text(sub), onTap: onTap,
         trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant));
+    bool shown(String id) => _layout.me[id]?.hidden != true;
+    Widget item(String id, IconData icon, String title, VoidCallback onTap) {
+      final override = _layout.me[id];
+      final label = override?.label(context, title) ?? title;
+      return entry(icon, label, override?.path == null ? onTap : () => _openWeb(label, override!.path!, serverOnly: true));
+    }
     return ListView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 24), children: [
       accountCard(context, _adapter, _currentSession(), onTap: _openAccount),
-      for (final extra in _adapter.buildMeEntries(context, _uiHost())) entry(extra.icon, extra.title, extra.onTap, extra.subtitle),
+      for (final extra in _adapter.buildMeEntries(context, _uiHost())) if (!reservedTitle(extra.title)) entry(extra.icon, extra.title, extra.onTap, extra.subtitle),
       groupCard(context, l.recordingSection, [
         entry(Icons.bluetooth_outlined, l.recorder, _openRecorder),
-        entry(Icons.cloud_upload_outlined, l.upload, () => _open(l.upload, UploadPage(settings: settings!))),
+        if (shown('upload')) item('upload', Icons.cloud_upload_outlined, l.upload, () => _open(l.upload, UploadPage(settings: settings!))),
       ]),
-      groupCard(context, l.myContent, [
-        entry(Icons.check_circle_outline_rounded, l.todos, () => _openWeb(l.todos, '/todos')),
-        entry(Icons.star_outline_rounded, l.savedAndMemory,
+      if (['todos','saved','incoming','import'].any(shown) || _extensions.me.isNotEmpty)
+        groupCard(context, l.myContent, [
+        if (shown('todos')) item('todos', Icons.check_circle_outline_rounded, l.todos, () => _openWeb(l.todos, '/todos')),
+        if (shown('saved')) item('saved', Icons.star_outline_rounded, l.savedAndMemory,
             () => _openWeb(l.savedAndMemory, _knowsView('saved') ? '/me?view=saved' : '/me?view=records')),
-        ValueListenableBuilder(valueListenable: _incoming, builder: (_, items, _) => items.isEmpty
-            ? const SizedBox.shrink() : entry(Icons.inbox_outlined, '${l.pendingAudio} · ${items.length}', _openIncoming)),
-        entry(Icons.file_upload_outlined, l.importRecordings, () => _openWeb(l.importRecordings, '/import')),
+        if (shown('incoming')) ValueListenableBuilder(valueListenable: _incoming, builder: (_, items, _) => items.isEmpty
+            ? const SizedBox.shrink() : item('incoming', Icons.inbox_outlined, '${l.pendingAudio} · ${items.length}', _openIncoming)),
+        if (shown('import')) item('import', Icons.file_upload_outlined, l.importRecordings, () => _openWeb(l.importRecordings, '/import')),
         for (final e in _extensions.me) e.tile(context, (title, path) => _openWeb(title, path, serverOnly: true)),
       ]),
       groupCard(context, l.groupGeneral, [entry(Icons.settings_outlined, l.settings, _openSettings, l.settingsSub)]),

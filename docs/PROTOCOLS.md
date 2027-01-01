@@ -213,7 +213,7 @@
 
 ### 2.1 现有基线与新增字段
 
-实盘核对 `server/alldayrec/routes_upload.py`（`client_config`）与 `app/lib/settings.dart`（`Slices.fetch`），既有响应体的基础字段如下。§2.2–2.4 的扩展已可选，§2.5–2.7、§3.4 的新增方法与 §5 的命令扩展为待实现契约。
+实盘核对 `server/alldayrec/routes_upload.py`（`client_config`）与 `app/lib/settings.dart`（`Slices.fetch`），既有响应体的基础字段如下。§2.2–2.5 的扩展已可选，§2.6–2.7、§3.4 的新增方法与 §5 的命令扩展为待实现契约。
 
 ```json
 {
@@ -310,7 +310,7 @@
 
 ### 2.5 标签、固定条目与界面模式
 
-以下为目标契约。`711555ef` 的 `home.dart` 仍固定三个网页标签，`settings_page.dart` 仍筛选四个保留期。所有新键均为 `/api/client-config` 顶层可选字段，和 §2.2 的追加入口并存。
+在租户数据目录的 `client-config.json` 中配置下列顶层可选字段，可与 §2.2 的追加入口并存。App 启动、回到前台或定期刷新时读取配置。删除字段后，下次成功刷新即恢复对应的内置布局，用户明确选过的界面偏好仍保留。下例中网页界面由用户选择，设 `ui_mode` 为 `"web"` 可向尚未选择的用户推荐网页界面。网页须自行提供导航，App 会在整屏页的 User-Agent 附加 `AllDayRecFullscreen/1`。只有桥接支持 `recording_control` 且指定了合法网页路径时，网页界面才可用。
 
 ```json
 {
