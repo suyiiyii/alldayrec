@@ -261,11 +261,12 @@ class RecorderService : Service() {
             str: (Int, Array<out Any?>) -> String,
             pendingAgeS: Int = 120,
             pendingAgeExplicit: Boolean = false,
+            lowBatteryPct: Int = LOW_BATTERY,
         ): StatusDisplay {
             fun t(id: Int, vararg a: Any?) = str(id, a)
             val running = s["running"] == true
             val (noticeTitle, noticeBody) = notice(s, now, str, pendingAgeS = pendingAgeS, pendingAgeExplicit = pendingAgeExplicit)
-            val head = headline(s, now, str)
+            val head = headline(s, now, str, lowBatteryPct = lowBatteryPct)
             val noteMap = s["note"] as Map<*, *>?
             val noteCode = noteMap?.get("code") as String?
             val noteText = said(noteMap, str)
@@ -273,8 +274,7 @@ class RecorderService : Service() {
                 t(R.string.notice_recording_error, if (it == "storageFull") t(R.string.storage_full) else it)
             }
             val oldest = s["oldest"] as Long?
-            val backlogMs = if (pendingAgeExplicit) pendingAgeS * 1000L else BACKLOG_MS
-            val phoneBacklog = oldest != null && now - oldest > backlogMs
+            val phoneBacklog = oldest != null && (if (pendingAgeExplicit) now - oldest >= pendingAgeS * 1000L else now - oldest > BACKLOG_MS)
             val backlogText = if (phoneBacklog) t(R.string.notice_pending, s["pending"]) else null
 
             val ble = s["source"] == "ble"
@@ -652,7 +652,14 @@ class RecorderService : Service() {
         val now = System.currentTimeMillis()
         val nowSec = now / 1000L
         val str = { id: Int, a: Array<out Any?> -> getString(id, *a) }
-        val display = buildStatusDisplay(s, now, str, pendingAgeS = cu.pendingAgeS, pendingAgeExplicit = cu.pendingAgeExplicit)
+        val display = buildStatusDisplay(
+            s,
+            now,
+            str,
+            pendingAgeS = cu.pendingAgeS,
+            pendingAgeExplicit = cu.pendingAgeExplicit,
+            lowBatteryPct = cu.lowBatteryPct,
+        )
         val spec = LiveSummaryNotificationPlanner.build(
             payload = activeLiveSummary(nowSec),
             glanceEnabled = glance,

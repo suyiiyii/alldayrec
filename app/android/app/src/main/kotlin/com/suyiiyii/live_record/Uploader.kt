@@ -90,6 +90,13 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
             else -> Answer.RETRY
         }
 
+        /** Whether an HTTP status code counts toward capture_upload automatic fallback (PROTOCOLS.md §2.7):
+         *  only 408, 429, and 500..599. Other RETRY statuses (e.g. 202, 204, 304) still keep pieces queued
+         *  and retry without reverting server-delivered capture_upload parameters. */
+        fun countsForConfigFallback(code: Int): Boolean = code == 408 || code == 429 || code in 500..599
+
+        private class RetryableHttpException(val code: Int) : Exception("HTTP $code")
+
         /** The first pieces of the queue `q` of one device that follow each other without a gap (a stop or a kill
          *  leaves one), at most [maxBatch]: one request, one stretch from its first piece's start. Following means
          *  later: with what is said now first, the backlog after it is older and goes on its own. Never batches across
@@ -217,15 +224,26 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                     Answer.BAD_AUDIO -> {  // quarantine the bytes without blocking later pieces
                         CaptureUploadStore.onUploadNonRetryableOutcome(prefs, snap.sessionGen, snap.signature)
                         val bytes = b.sumOf { it.length() }
-                        events.app(deviceOf(b[0]).ifEmpty { device }, "upload_rejected", "服务端无法解码 ${b.size} 块" +
-                            "（起于 ${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(startMs(b[0])))}，${bytes / 1024} KB），留在手机上",
-                            "error", mapOf("start" to startMs(b[0]), "pieces" to b.size, "bytes" to bytes))
                         // a bean's file with these in it stays on the bean (BeanSync.confirmed): said before they leave the queue
                         val k = "refused:${deviceOf(b[0])}"
                         prefs.edit().putStringSet(k, prefs.getStringSet(k, null).orEmpty() + b.map { "${startMs(it)}" }).commit()
-                        val rejected = File(dir, "rejected").apply { mkdirs() }
-                        b.forEach { RecordingCopies.isolate(it, rejected) }
-                        note = say("rejected")
+                        try {
+                            val rejected = File(dir, "rejected")
+                            b.forEach { RecordingCopies.isolate(it, rejected) }
+                            events.app(deviceOf(b[0]).ifEmpty { device }, "upload_rejected", "服务端无法解码 ${b.size} 块" +
+                                "（起于 ${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(startMs(b[0])))}，${bytes / 1024} KB），留在手机上",
+                                "error", mapOf("start" to startMs(b[0]), "pieces" to b.size, "bytes" to bytes))
+                            note = say("rejected")
+                        } catch (e: Exception) {
+                            // Local quarantine I/O error: keep pieces queued, back off, never mark removed, never trigger capture_upload fallback.
+                            Log.w("live-record", "quarantine rejected audio failed (${fails + 1}): ${e.message}")
+                            if (++fails == 1) {
+                                failedAt = System.currentTimeMillis()
+                                events.app(deviceOf(b[0]).ifEmpty { device }, "upload_fail", "隔离无法解码分片失败：${e.message}", "error")
+                            }
+                            note = say("archiveFailed", "detail" to (e.message ?: e.javaClass.simpleName))
+                            retry.tryAcquire(CaptureUploadStore.effective(prefs).retryDelayMs(fails), java.util.concurrent.TimeUnit.MILLISECONDS)
+                        }
                     }
                     Answer.AUTH, Answer.REFUSED -> {  // not the server's "not audio": a proxy's, a token's; the pieces stay
                         CaptureUploadStore.onUploadNonRetryableOutcome(prefs, snap.sessionGen, snap.signature)
@@ -240,18 +258,24 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                             "${queue(dir).size} 块留在手机上；保存设置后马上再试，否则 30 分钟后再试", "error", mapOf("code" to code, "pieces" to queue(dir).size))
                         note = say(if (a == Answer.AUTH) "uploadUnauthorized" else "uploadRefused", "detail" to "HTTP $code")
                     }
-                    Answer.RETRY -> throw Exception("HTTP $code")
+                    Answer.RETRY -> throw RetryableHttpException(code)
                 }
             } catch (e: Exception) {
                 if (!current(account)) continue
                 Log.w("live-record", "upload failed (${fails + 1}): ${e.message}")
                 val reason = e.message ?: e.javaClass.simpleName
                 val reportDev = deviceOf(b[0]).ifEmpty { device }
-                CaptureUploadStore.onUploadRetryableFailure(prefs, reason, snap.sessionGen, snap.signature) { count, why ->
-                    events.app(reportDev, "capture_upload_fallback",
-                        "下发参数连续上传失败 $count 次，已自动退回内置默认值（$why）", "warn",
-                        mapOf("failures" to count, "reason" to why))
-                    report(reportDev, emptyMap())
+                val countsForFallback = when (e) {
+                    is RetryableHttpException -> countsForConfigFallback(e.code)
+                    else -> true
+                }
+                if (countsForFallback) {
+                    CaptureUploadStore.onUploadRetryableFailure(prefs, reason, snap.sessionGen, snap.signature) { count, why ->
+                        events.app(reportDev, "capture_upload_fallback",
+                            "下发参数连续上传失败 $count 次，已自动退回内置默认值（$why）", "warn",
+                            mapOf("failures" to count, "reason" to why))
+                        report(reportDev, emptyMap())
+                    }
                 }
                 if (++fails == 1) {
                     failedAt = System.currentTimeMillis()

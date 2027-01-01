@@ -231,4 +231,33 @@ for days in [3, 30, -1, -2, 0] {
   }
 }
 precondition(fm.fileExists(atPath: pieceA.path) && fm.fileExists(atPath: pieceB.path))
+
+// P1-2: Bad-audio quarantine I/O error throws, leaves piece queued, and never triggers capture_upload fallback.
+do {
+  let qRoot = root.appendingPathComponent("quarantine-fail", isDirectory: true)
+  try fm.createDirectory(at: qRoot, withIntermediateDirectories: true)
+  let badPiece = qRoot.appendingPathComponent("1700000000000.ogg")
+  try Data([1, 2, 3]).write(to: badPiece)
+  // Regular file at "rejected" blocks directory creation and forces UploadQueue.isolate() to throw.
+  let blockedRejected = qRoot.appendingPathComponent("rejected")
+  try Data("blocker".utf8).write(to: blockedRejected)
+  let cuSuite = "su-uploadcheck-cu-\(UUID().uuidString)"
+  let cuPrefs = UserDefaults(suiteName: cuSuite)!
+  defer { cuPrefs.removePersistentDomain(forName: cuSuite) }
+  CaptureUploadStore.resetSession()
+  _ = CaptureUploadStore.applySnapshot(cuPrefs, raw: ["batch_max": 11], requestStartedAtMs: 1000)
+  let snap = CaptureUploadStore.snapshot(cuPrefs)
+  CaptureUploadStore.onUploadNonRetryableOutcome(cuPrefs, expectedSessionGen: snap.sessionGen, expectedSignature: snap.signature)
+  var threw = false
+  do {
+    try UploadQueue.isolate(badPiece, in: blockedRejected)
+  } catch {
+    threw = true
+  }
+  precondition(threw, "UploadQueue.isolate must throw when rejected folder cannot be created")
+  precondition(fm.fileExists(atPath: badPiece.path), "piece must remain in queue after quarantine failure")
+  precondition(!CaptureUploadStore.isFallback(cuPrefs), "quarantine I/O failure must not trigger capture_upload fallback")
+  precondition(CaptureUploadStore.effective(cuPrefs).batchMax == 11, "non-default capture_upload stays active")
+}
+
 print("uploadcheck ok")

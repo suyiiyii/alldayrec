@@ -1532,6 +1532,54 @@ do {
   check(Store.batch(micFiles, maxBatch: 10, batchGapMs: 1500).count, 2, "mic batch does not cross capture gain")
   check(UploadAnswer.waits(haltedAt: 1000, now: 1000 + 59_000, haltMs: 60_000), true, "custom haltMs still waiting")
   check(UploadAnswer.waits(haltedAt: 1000, now: 1000 + 60_000, haltMs: 60_000), false, "custom haltMs elapsed")
+
+  // P1-1: Only network/timeout/408/429/500..599 count toward capture_upload fallback; 202/204/304 retry queue without reverting config
+  for code in [202, 204, 304] {
+    check(UploadAnswer.of(code, nil), .retry, "HTTP \(code) retries queue")
+    check(UploadAnswer.countsForConfigFallback(code), false, "HTTP \(code) excluded from config fallback")
+  }
+  for code in [400, 401, 403] {
+    check(UploadAnswer.countsForConfigFallback(code), false, "HTTP \(code) excluded from config fallback")
+  }
+  for code in [408, 429, 500, 502, 503, 599] {
+    check(UploadAnswer.countsForConfigFallback(code), true, "HTTP \(code) counts toward config fallback")
+  }
+  let s204 = "su-cu-204-\(UUID().uuidString)"
+  let p204 = UserDefaults(suiteName: s204)!
+  defer { p204.removePersistentDomain(forName: s204) }
+  CaptureUploadStore.resetSession()
+  _ = CaptureUploadStore.applySnapshot(p204, raw: ["batch_max": 11], requestStartedAtMs: 1000)
+  let snap204 = CaptureUploadStore.snapshot(p204)
+  for _ in 0..<3 {
+    if UploadAnswer.countsForConfigFallback(204) {
+      _ = CaptureUploadStore.onUploadRetryableFailure(p204, reason: "HTTP 204",
+                                                      expectedSessionGen: snap204.sessionGen,
+                                                      expectedSignature: snap204.signature)
+    }
+  }
+  check(CaptureUploadStore.isFallback(p204), false, "3 consecutive HTTP 204 do not trigger fallback")
+  check(CaptureUploadStore.effective(p204).batchMax, 11, "non-default config stays active after 3x 204")
+  for _ in 0..<3 {
+    if UploadAnswer.countsForConfigFallback(503) {
+      _ = CaptureUploadStore.onUploadRetryableFailure(p204, reason: "HTTP 503",
+                                                      expectedSessionGen: snap204.sessionGen,
+                                                      expectedSignature: snap204.signature)
+    }
+  }
+  check(CaptureUploadStore.isFallback(p204), true, "3 consecutive HTTP 503 trigger fallback")
+
+  // P2-3: Same-ms client-config (nil token) must not overwrite an already-adopted native RequestToken
+  CaptureUploadStore.resetSession()
+  CaptureUploadStore.clear(p204)
+  let nativeTok = CaptureUploadStore.beginRequest(startedAtMs: 9000)
+  _ = CaptureUploadStore.applySnapshot(p204, raw: ["batch_max": 11], token: nativeTok)
+  check(CaptureUploadStore.effective(p204).batchMax, 11, "native token applied at t=9000")
+  let (sameMsCfg, sameMsChanged) = CaptureUploadStore.applySnapshotResult(p204, raw: ["batch_max": 5], requestStartedAtMs: 9000, token: nil)
+  check(sameMsChanged, false, "same-ms nil token ignored after native token")
+  check(sameMsCfg.batchMax, 11, "same-ms nil token did not overwrite native token")
+  let (newerCfg, newerChanged) = CaptureUploadStore.applySnapshotResult(p204, raw: ["batch_max": 5], requestStartedAtMs: 9001, token: nil)
+  check(newerChanged, true, "strictly newer nil token at t=9001 applies")
+  check(newerCfg.batchMax, 5, "newer nil token updated config")
 }
 
 print("storecheck ok")

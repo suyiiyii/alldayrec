@@ -1388,7 +1388,8 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             1 -> { file(x.file, x.file * 1000).tries = io.hotspotConfig().dayTries - 1; failed(x, "no such file") }  // its last try today
             4 -> {  // still at the transfer before (10-25: asked 2 ms after its end): again in a moment, not a try
                 if (busy++ == 0) io.log("bean_xfer", "${if (x.live) "实时" else "补传"}文件 ${x.file} 豆子还忙（code 4），稍后再要", fields = mapOf("file" to x.file))
-                quietUntil = io.now() + minOf(5000L, PACE_MS * busy)
+                val pace = if (overWifi) wifiConfig.fileGapMs else io.hotspotConfig().fileGapMs
+                quietUntil = io.now() + minOf(5000L, pace * busy)
                 xfer = null
                 // its own 20 in a row over BLE (about a minute and more; Wi-Fi's and live reads' not counted): a read that
                 // brought nothing, and a new connection, the bean perhaps stuck in a transfer before

@@ -2013,7 +2013,7 @@ final class BeanSync {
     case 4:  // still at the transfer before (10-25: asked 2 ms after its end): again in a moment, not a try
       if busy == 0 { log("bean_xfer", "\(x.live ? "实时" : "补传")文件 \(x.file) 豆子还忙（code 4），稍后再要", fields: ["file": x.file]) }
       busy += 1
-      let pace = Int64(io.hotspotConfig().fileGapMs)
+      let pace = Int64(overWifi ? wifiCfg.fileGapMs : io.hotspotConfig().fileGapMs)
       quietUntil = io.now() + min(5000, pace * busy)
       xfer = nil
       // its own 20 in a row over BLE (about a minute and more; Wi-Fi's and live reads' not counted): a read that brought

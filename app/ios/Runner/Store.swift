@@ -628,6 +628,12 @@ enum UploadAnswer: Equatable {
     default: return .retry
     }
   }
+  /// Whether an HTTP status code counts toward `capture_upload` automatic fallback (PROTOCOLS.md §2.7):
+  /// only 408, 429, and 500...599. Other `.retry` statuses (e.g. 202, 204, 304) still keep pieces queued
+  /// and retry without reverting server-delivered `capture_upload` parameters.
+  static func countsForConfigFallback(_ code: Int) -> Bool {
+    code == 408 || code == 429 || (500...599).contains(code)
+  }
   /// A refused queue (.auth, .refused) tries again on its own this long after (a proxy fixed meanwhile: a recorder as the
   /// source has no start to tap), as the Android Uploader.HALT_MS.
   static let haltMs: Int64 = 30 * 60_000
@@ -931,16 +937,19 @@ enum CaptureUploadStore {
       return (effectiveLocked(prefs), false)
     }
     let reqMs = token?.startedAtMs ?? requestStartedAtMs
-    let reqSeq = token?.seq ?? Int64.max
     if reqMs > 0 {
-      if reqMs < lastAdoptedRequestMs || (reqMs == lastAdoptedRequestMs && token != nil && reqSeq < lastAdoptedRequestSeq) {
+      let staleSameMs = reqMs == lastAdoptedRequestMs && (
+        (token != nil && token!.seq < lastAdoptedRequestSeq) ||
+        (token == nil && lastAdoptedRequestSeq > 0)
+      )
+      if reqMs < lastAdoptedRequestMs || staleSameMs {
         return (effectiveLocked(prefs), false)
       }
       if reqMs > lastAdoptedRequestMs {
         lastAdoptedRequestMs = reqMs
-        lastAdoptedRequestSeq = token != nil ? reqSeq : 0
-      } else if token != nil && reqSeq > lastAdoptedRequestSeq {
-        lastAdoptedRequestSeq = reqSeq
+        lastAdoptedRequestSeq = token?.seq ?? 0
+      } else if let token, token.seq > lastAdoptedRequestSeq {
+        lastAdoptedRequestSeq = token.seq
       }
     }
     let beforeEffective = effectiveLocked(prefs)

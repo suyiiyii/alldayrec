@@ -141,18 +141,31 @@ final class Uploader: Thread {
       case .badAudio:  // quarantine the bytes without blocking later pieces
         CaptureUploadStore.onUploadNonRetryableOutcome(owner.prefs, expectedSessionGen: snap.sessionGen, expectedSignature: snap.signature)
         let bytes = b.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
-        DeviceLog.app(p.device ?? device, "upload_rejected", "服务端无法解码 \(b.count) 块（起于 \(Recorder.clock(p.start))，\(bytes / 1024) KB），留在手机上",
-                      level: "error", fields: ["start": p.start, "pieces": b.count, "bytes": bytes], owner: owner.prefs)
         // a bean's file with these in it stays on the bean (BeanSync.confirmed): said before they leave the queue
         if let d = p.device {
           let k = "refused:\(d)", u = owner.prefs
           u.set(Array(Set((u.stringArray(forKey: k) ?? []) + b.compactMap { Store.piece($0).map { "\($0.start)" } })), forKey: k)
         }
         let rejected = dir.appendingPathComponent("rejected")
-        for f in b { try? UploadQueue.isolate(f, in: rejected) }
-        note = ["code": "rejected"]
-        alone = max(0, alone - 1)
-        if #available(iOS 17.0, *) { Glance.requestTick() }
+        do {
+          for f in b { try UploadQueue.isolate(f, in: rejected) }
+          DeviceLog.app(p.device ?? device, "upload_rejected", "服务端无法解码 \(b.count) 块（起于 \(Recorder.clock(p.start))，\(bytes / 1024) KB），留在手机上",
+                        level: "error", fields: ["start": p.start, "pieces": b.count, "bytes": bytes], owner: owner.prefs)
+          note = ["code": "rejected"]
+          alone = max(0, alone - 1)
+          if #available(iOS 17.0, *) { Glance.requestTick() }
+        } catch {
+          // Local quarantine I/O error: keep piece queued, back off, never mark removed, never trigger capture_upload fallback.
+          fails += 1
+          if fails == 1 {
+            failedAt = Recorder.now()
+            DeviceLog.app(p.device ?? device, "upload_fail", "隔离无法解码分片失败：\(error.localizedDescription)",
+                          level: "error", owner: owner.prefs)
+          }
+          note = ["code": "archiveFailed", "detail": error.localizedDescription]
+          if #available(iOS 17.0, *) { Glance.requestTick() }
+          _ = wake.wait(timeout: .now() + CaptureUploadStore.effective(owner.prefs).retryDelayS(fails: fails))
+        }
       case .auth, .refused:  // not the server's "not audio": a proxy's, a token's; the pieces stay
         CaptureUploadStore.onUploadNonRetryableOutcome(owner.prefs, expectedSessionGen: snap.sessionGen, expectedSignature: snap.signature)
         haltedAt = Recorder.now()
@@ -161,19 +174,22 @@ final class Uploader: Thread {
                       level: "error", fields: ["code": code, "pieces": n], owner: owner.prefs)
         note = ["code": answer == .auth ? "uploadUnauthorized" : "uploadRefused", "detail": "HTTP \(code)"]
         if #available(iOS 17.0, *) { Glance.requestTick() }
-      case .retry: throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
+      case .retry: throw RetryableHttpError(code: code)
       }
     } catch {
       guard owner.matches(account) else { return }
       let why = DeviceLog.why(error, server: account.server)
       let reportDev = p.device ?? self.device
-      CaptureUploadStore.onUploadRetryableFailure(owner.prefs, reason: why,
-                                                  expectedSessionGen: snap.sessionGen,
-                                                  expectedSignature: snap.signature) { count, reason in
-        DeviceLog.app(reportDev, "capture_upload_fallback",
-                      "下发参数连续上传失败 \(count) 次，已自动退回内置默认值（\(reason)）",
-                      level: "warn", fields: ["failures": count, "reason": reason], owner: self.owner.prefs)
-        self.report(reportDev, [:])
+      let countsForFallback = (error as? RetryableHttpError)?.countsForConfigFallback ?? true
+      if countsForFallback {
+        CaptureUploadStore.onUploadRetryableFailure(owner.prefs, reason: why,
+                                                    expectedSessionGen: snap.sessionGen,
+                                                    expectedSignature: snap.signature) { count, reason in
+          DeviceLog.app(reportDev, "capture_upload_fallback",
+                        "下发参数连续上传失败 \(count) 次，已自动退回内置默认值（\(reason)）",
+                        level: "warn", fields: ["failures": count, "reason": reason], owner: self.owner.prefs)
+          self.report(reportDev, [:])
+        }
       }
       fails += 1
       if fails == 1 {
@@ -201,6 +217,12 @@ final class Uploader: Thread {
 
   /// Independently parses `capture_upload` from the upload's HTTP 200 JSON (works in background/lock-screen
   /// without Dart or `slice` succeeding). Missing/null/empty restores built-in defaults.
+  private struct RetryableHttpError: LocalizedError {
+    let code: Int
+    var errorDescription: String? { "HTTP \(code)" }
+    var countsForConfigFallback: Bool { UploadAnswer.countsForConfigFallback(code) }
+  }
+
   private func captureUpload(_ reply: Data, token: CaptureUploadStore.RequestToken) {
     guard let root = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any] else { return }
     let cu = root["capture_upload"] as? [String: Any]

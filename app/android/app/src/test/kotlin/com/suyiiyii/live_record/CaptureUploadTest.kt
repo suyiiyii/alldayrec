@@ -443,4 +443,188 @@ class CaptureUploadTest {
         assertEquals("Pause 10 min", RecorderService.pauseActionLabel(600, "Pause 5 min", isZh = false))
         assertEquals("Pause 90 s", RecorderService.pauseActionLabel(90, "Pause 5 min", isZh = false))
     }
+
+    @Test fun nonFallbackRetryHttp204DoesNotTriggerCaptureUploadFallback() {
+        for (code in listOf(202, 204, 304)) {
+            assertEquals(Uploader.Companion.Answer.RETRY, Uploader.answer(code, null))
+            assertFalse("HTTP $code must not count toward config fallback", Uploader.countsForConfigFallback(code))
+        }
+        for (code in listOf(400, 401, 403)) {
+            assertFalse("HTTP $code must not count toward config fallback", Uploader.countsForConfigFallback(code))
+        }
+        for (code in listOf(408, 429, 500, 502, 503, 599)) {
+            assertTrue("HTTP $code must count toward config fallback", Uploader.countsForConfigFallback(code))
+        }
+
+        val dir = tmp.newFolder()
+        val prefs = fakePrefs()
+        CaptureUploadStore.resetSession()
+        CaptureUploadStore.applySnapshotMap(prefs, mapOf("batch_max" to 10, "retry_min_s" to 1, "retry_max_s" to 1), requestStartedAtMs = 1000L)
+        val piece = File(dir, "1700000000000.ogg").apply { writeBytes(ByteArray(32) { 1 }) }
+
+        val server = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+        val reqCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val acceptThread = Thread {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use { sock ->
+                        val inp = sock.getInputStream().bufferedReader()
+                        var len = 0
+                        while (true) {
+                            val line = inp.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                len = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        if (len > 0) repeat(len) { inp.read() }
+                        reqCount.incrementAndGet()
+                        sock.getOutputStream().write("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                        sock.getOutputStream().flush()
+                    }
+                } catch (_: Exception) { break }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val up = Uploader(prefs, dir, "http://127.0.0.1:${server.localPort}", "tok", "phone", null).apply { start() }
+        try {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+            while (reqCount.get() < 3 && System.nanoTime() < deadline) Thread.sleep(50)
+            assertTrue("expected >= 3 HTTP 204 attempts, got ${reqCount.get()}", reqCount.get() >= 3)
+            Thread.sleep(150)
+            assertTrue("piece must stay queued on 204 retry", piece.exists())
+            assertFalse("3 consecutive HTTP 204 must NOT trigger capture_upload fallback", CaptureUploadStore.isFallback(prefs))
+            assertEquals(10, CaptureUploadStore.effective(prefs).batchMax)
+        } finally {
+            up.running = false
+            up.join(3000)
+            runCatching { server.close() }
+            acceptThread.join(1000)
+        }
+    }
+
+    @Test fun badAudioQuarantineIoFailureKeepsQueuedAndDoesNotTriggerFallback() {
+        val dir = tmp.newFolder()
+        val prefs = fakePrefs()
+        CaptureUploadStore.resetSession()
+        CaptureUploadStore.applySnapshotMap(prefs, mapOf("batch_max" to 10, "retry_min_s" to 1, "retry_max_s" to 1), requestStartedAtMs = 1000L)
+        val piece = File(dir, "1700000000000.ogg").apply { writeBytes(ByteArray(32) { 2 }) }
+        // Regular file at dir/rejected forces RecordingCopies.isolate() to throw IOException.
+        File(dir, "rejected").writeText("block-directory-creation")
+
+        val bodyJson = """{"detail":"could not decode"}"""
+        val server = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+        val reqCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val acceptThread = Thread {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use { sock ->
+                        val inp = sock.getInputStream().bufferedReader()
+                        var len = 0
+                        while (true) {
+                            val line = inp.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                len = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        if (len > 0) repeat(len) { inp.read() }
+                        reqCount.incrementAndGet()
+                        val resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ${bodyJson.length}\r\nConnection: close\r\n\r\n$bodyJson"
+                        sock.getOutputStream().write(resp.toByteArray())
+                        sock.getOutputStream().flush()
+                    }
+                } catch (_: Exception) { break }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val up = Uploader(prefs, dir, "http://127.0.0.1:${server.localPort}", "tok", "phone", null).apply { start() }
+        try {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6)
+            while (((up.queued("phone")["upload_fails"] as? Int) ?: 0) < 2 && System.nanoTime() < deadline) Thread.sleep(50)
+            val fails = (up.queued("phone")["upload_fails"] as? Int) ?: 0
+            assertTrue("expected quarantine failure to record failure & back off, got fails=$fails", fails >= 2)
+            assertTrue("piece must stay queued when quarantine fails", piece.exists())
+            assertEquals("archiveFailed", up.note?.get("code"))
+            assertFalse("local quarantine I/O error must NOT trigger capture_upload fallback", CaptureUploadStore.isFallback(prefs))
+            assertEquals(10, CaptureUploadStore.effective(prefs).batchMax)
+        } finally {
+            up.running = false
+            up.join(3000)
+            runCatching { server.close() }
+            acceptThread.join(1000)
+        }
+    }
+
+    @Test fun buildStatusDisplayUsesCustomLowBatteryAndExplicitPendingAgeBoundary() {
+        val str: (Int, Array<out Any?>) -> String = { id, args ->
+            when (id) {
+                R.string.notice_battery_low -> "LOW_BATT:${args.firstOrNull()}"
+                R.string.notice_pending -> "PENDING:${args.firstOrNull()}"
+                R.string.notice_recording -> "REC"
+                R.string.recording_today_m -> "TODAY_M:${args.firstOrNull()}"
+                R.string.notice_public_recording -> "PUB_REC"
+                R.string.notice_battery -> "BATT:${args.firstOrNull()}"
+                else -> "S$id"
+            }
+        }
+        val now = 1_700_000_000_000L
+        val statusLowBatt = mapOf<String, Any?>(
+            "running" to true,
+            "connected" to true,
+            "source" to "ble",
+            "hw" to mapOf("battery" to 30),
+            "pending" to 1,
+            "oldest" to (now - 60_000L),
+            "todayS" to 120,
+        )
+        // Custom lowBatteryPct=35 flags 30% battery; exact explicit pendingAgeS=60 triggers >= boundary
+        val custom = RecorderService.buildStatusDisplay(
+            statusLowBatt,
+            now = now,
+            str = str,
+            pendingAgeS = 60,
+            pendingAgeExplicit = true,
+            lowBatteryPct = 35,
+        )
+        assertEquals("LOW_BATT:30", custom.idleTitle)
+        assertTrue("issueLine includes low battery", custom.issueLine?.contains("LOW_BATT:30") == true)
+        assertTrue("issueLine includes pending at exact >= boundary", custom.issueLine?.contains("PENDING:1") == true)
+        assertTrue("uploadStalled true at exact >= boundary", custom.uploadStalled)
+
+        // 1 ms under explicit threshold does not trigger backlog, and default lowBatteryPct=20 does not flag 30%
+        val under = RecorderService.buildStatusDisplay(
+            statusLowBatt + ("oldest" to (now - 59_999L)),
+            now = now,
+            str = str,
+            pendingAgeS = 60,
+            pendingAgeExplicit = true,
+            lowBatteryPct = 20,
+        )
+        assertFalse("30% not flagged under default 20% threshold", under.idleTitle.contains("LOW_BATT"))
+        assertFalse("59999ms < 60000ms not stalled", under.uploadStalled)
+    }
+
+    @Test fun sameMsNullTokenCannotOverwriteNativeRequestToken() {
+        val prefs = fakePrefs()
+        CaptureUploadStore.resetSession()
+        val nativeTok = CaptureUploadStore.beginRequest(startedAtMs = 9000L)
+        CaptureUploadStore.applySnapshot(prefs, JSONObject("""{"batch_max":11}"""), token = nativeTok)
+        assertEquals(11, CaptureUploadStore.effective(prefs).batchMax)
+
+        // Same-ms client-config response (no native RequestToken) must not overwrite the adopted native token
+        val (cfgSameMs, changedSameMs) = CaptureUploadStore.applySnapshotMapResult(
+            prefs, mapOf("batch_max" to 5), requestStartedAtMs = 9000L, token = null
+        )
+        assertFalse(changedSameMs)
+        assertEquals(11, cfgSameMs.batchMax)
+        assertEquals(11, CaptureUploadStore.effective(prefs).batchMax)
+
+        // Strictly newer ms (9001) without token still applies normally
+        val (cfgNewer, changedNewer) = CaptureUploadStore.applySnapshotMapResult(
+            prefs, mapOf("batch_max" to 5), requestStartedAtMs = 9001L, token = null
+        )
+        assertTrue(changedNewer)
+        assertEquals(5, cfgNewer.batchMax)
+    }
 }

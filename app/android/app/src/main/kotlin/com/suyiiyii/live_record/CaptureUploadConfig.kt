@@ -309,16 +309,19 @@ object CaptureUploadStore {
             return effectiveLocked(prefs) to false
         }
         val reqMs = token?.startedAtMs ?: requestStartedAtMs
-        val reqSeq = token?.seq ?: Long.MAX_VALUE
         if (reqMs > 0L) {
-            if (reqMs < lastAdoptedRequestMs || (reqMs == lastAdoptedRequestMs && token != null && reqSeq < lastAdoptedRequestSeq)) {
+            val staleSameMs = reqMs == lastAdoptedRequestMs && (
+                (token != null && token.seq < lastAdoptedRequestSeq) ||
+                (token == null && lastAdoptedRequestSeq > 0L)
+            )
+            if (reqMs < lastAdoptedRequestMs || staleSameMs) {
                 return effectiveLocked(prefs) to false
             }
             if (reqMs > lastAdoptedRequestMs) {
                 lastAdoptedRequestMs = reqMs
-                lastAdoptedRequestSeq = if (token != null) reqSeq else 0L
-            } else if (token != null && reqSeq > lastAdoptedRequestSeq) {
-                lastAdoptedRequestSeq = reqSeq
+                lastAdoptedRequestSeq = token?.seq ?: 0L
+            } else if (token != null && token.seq > lastAdoptedRequestSeq) {
+                lastAdoptedRequestSeq = token.seq
             }
         }
         val beforeEffective = effectiveLocked(prefs)
