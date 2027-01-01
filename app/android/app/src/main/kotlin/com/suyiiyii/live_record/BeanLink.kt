@@ -223,9 +223,11 @@ internal class BeanDiscovery<T>(name: String, private val now: () -> Long,
     fun unavailable(error: Exception) { wait.fail(error, scanError = false) }
 }
 
-/** The existing connectedDevice service owns the session; this receiver only wakes its scan waiter. */
+/** The existing connectedDevice service owns the sessions; this receiver wakes every active bean's scan waiter. */
 class BeanScanReceiver : BroadcastReceiver() {
-    override fun onReceive(ctx: Context, intent: Intent) { RecorderService.bean?.scanResult(intent) }
+    override fun onReceive(ctx: Context, intent: Intent) {
+        RecorderService.beanLinks.values.forEach { it.scanResult(intent) }
+    }
 }
 
 /** A scan result's bean: its name (from the MAC in its manufacturer data) and the flags byte it advertises (bit 7:
@@ -339,13 +341,23 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         override fun wifiJoin(ssid: String, password: String, endpoint: ByteArray, timeoutMs: Long, packetGapMs: Int) {
             // the BLE link goes meanwhile (the bean drops it): its GONE waits in `notes` for the way back, which ends the session
             checkAccess()
+            if (!BeanWifiMutex.tryAcquire(name)) {
+                val other = BeanWifiMutex.holder()
+                log("bean_wifi_busy", "另一台录音设备（${other ?: "?"}）正在 Wi-Fi 快传，先继续蓝牙传输", "warn", mapOf("holder" to other), null)
+                throw Bean.Fail("another bean holds Wi-Fi fast transfer ($other)", "beanWifiOtherBusy")
+            }
             val w = BeanWifi(ssid, password, AndroidNet(ctx) { k, t, l, f -> log(k, t, l, f, null) },
                 packetGapMs = packetGapMs) { k, t, l, f -> log(k, t, l, f, null) }
             w.onStep = { step, n -> sync.wifiAt(mapOf("step" to step, "try" to n)) }
             wifi = w
             try { w.open(endpoint, timeoutMs) } catch (e: Exception) { wifiLeave(); throw e }
         }
-        override fun wifiLeave() { wifi?.close(); wifi = null }
+        override fun wifiLeave() {
+            try { wifi?.close() } finally {
+                wifi = null
+                BeanWifiMutex.release(name)
+            }
+        }
         override fun wifiReconnect() { checkAccess(); (wifi ?: throw IOException("no Wi-Fi socket")).reconnect() }
         override fun trace(what: String, v: Map<String, Any?>) {
             val w = capture ?: return
@@ -389,12 +401,14 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         thread.interrupt()
         gatt?.disconnect()
         wifi?.close()
+        wifi = null
+        BeanWifiMutex.release(name)
         access?.close()
     }
 
     private fun loop() = scan.loop({ on }, {
         linkEstablished = false
-        if (!Bean.isBean(name) || prefs.getString("bleName", null) != name) {
+        if (!Bean.isBean(name) || !BoundDeviceStore.contains(prefs, name)) {
             linkState = say("unbound")
             false
         } else {
@@ -419,12 +433,14 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         }
     }, { e -> Log.w("live-record", "bean: $e; retry on scan results after 5 s") })
 
-    private fun scanIntent(mode: BeanDiscovery.Mode, id: String) =
-        PendingIntent.getBroadcast(ctx, 0, Intent(ctx, BeanScanReceiver::class.java)
-            .setAction("${ctx.packageName}.BEAN_SCAN.${mode.name}").setData(Uri.parse("bean-scan:$id")),
+    private fun scanIntent(mode: BeanDiscovery.Mode, id: String): PendingIntent {
+        val reqCode = (name.hashCode() * 31) + mode.ordinal
+        return PendingIntent.getBroadcast(ctx, reqCode, Intent(ctx, BeanScanReceiver::class.java)
+            .setAction("${ctx.packageName}.BEAN_SCAN.${mode.name}.${Ble.tag(name)}").setData(Uri.parse("bean-scan:$id")),
             PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0))
+    }
     private fun available() = on && !Thread.currentThread().isInterrupted && adapter?.isEnabled == true &&
-        prefs.getString("bleName", null) == name
+        BoundDeviceStore.contains(prefs, name)
     private var cleanedScans = false
     private val scanOwner = BeanScanOwner<Pair<BluetoothLeScanner, PendingIntent>>(
         { (scanner, intent) -> scanner.stopScan(intent) }, { (_, intent) -> intent.cancel() }, { e ->
@@ -441,7 +457,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
 
     @Suppress("DEPRECATION")
     internal fun scanResult(intent: Intent) {
-        if (!on || prefs.getString("bleName", null) != name) return
+        if (!on || !BoundDeviceStore.contains(prefs, name)) return
         val id = intent.data?.schemeSpecificPart ?: return
         val results = intent.getParcelableArrayListExtra<ScanResult>(BluetoothLeScanner.EXTRA_LIST_SCAN_RESULT).orEmpty()
         beanTiming {
@@ -453,7 +469,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         if (error != 0) { discovery.fail(id, Exception("scan failed: $error")); return }
         for (r in results) {
             val (n, flags) = beanAdv(r) ?: continue
-            if (n != name || !on || prefs.getString("bleName", null) != name) continue
+            if (n != name || !on || !BoundDeviceStore.contains(prefs, name)) continue
             rssi = r.rssi
             if (flags != advFlags || r.isConnectable != advConnectable) {
                 advFlags = flags; advConnectable = r.isConnectable
@@ -484,12 +500,22 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
             if (!available()) throw Gone()
             val scanner = adapter?.bluetoothLeScanner ?: throw Gone()
             stopOwnedScan()  // An unconfirmed prior stop must finish before any replacement registration.
-            // Remember the two identities so a new process can remove registrations left by a killed service.
+            // Remember per-device scan identities so a new process can remove registrations left by a killed service.
             if (!cleanedScans) {
-                for (oldMode in BeanDiscovery.Mode.entries) prefs.getString("beanScan:${oldMode.name}", null)?.let {
-                    val old = scanIntent(oldMode, it)
-                    scanOwner.own(scanner to old)
-                    stopOwnedScan()
+                for (oldMode in BeanDiscovery.Mode.entries) {
+                    prefs.getString("beanScan:$name:${oldMode.name}", null)?.let {
+                        val old = scanIntent(oldMode, it)
+                        scanOwner.own(scanner to old)
+                        stopOwnedScan()
+                    }
+                    prefs.getString("beanScan:${oldMode.name}", null)?.let {
+                        val oldLegacy = PendingIntent.getBroadcast(ctx, 0,
+                            Intent(ctx, BeanScanReceiver::class.java)
+                                .setAction("${ctx.packageName}.BEAN_SCAN.${oldMode.name}").setData(Uri.parse("bean-scan:$it")),
+                            PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0))
+                        scanOwner.own(scanner to oldLegacy)
+                        stopOwnedScan()
+                    }
                 }
                 val legacy = PendingIntent.getBroadcast(ctx, 0,
                     Intent(ctx, BeanScanReceiver::class.java).setAction("${ctx.packageName}.BEAN_SCAN"),
@@ -498,7 +524,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
                 stopOwnedScan()
                 cleanedScans = true
             }
-            check(prefs.edit().putString("beanScan:${mode.name}", id).commit()) { "cannot retain scan cleanup identity" }
+            check(prefs.edit().putString("beanScan:$name:${mode.name}", id).commit()) { "cannot retain scan cleanup identity" }
             val intent = scanIntent(mode, id)
             scanOwner.own(scanner to intent)
             val error = scanner.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(Bean.SERVICE)).build()),

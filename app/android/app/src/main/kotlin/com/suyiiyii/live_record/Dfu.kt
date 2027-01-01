@@ -102,7 +102,7 @@ object Dfu {
             override fun onDfuCompleted(a: String) {
                 log?.done(); state = say("dfuDone"); busy = false
                 // what the page shows until the link reads it
-                log?.let { prefs.edit().putString("bleFw", it.to).apply() }
+                log?.let { BoundDeviceStore.update(prefs, name) { d -> d.copy(fw = it.to) } }
                 ended()
             }
             override fun onDfuAborted(a: String) { log?.fail(null, "升级已取消"); state = say("dfuAborted"); busy = false; ended() }
@@ -112,7 +112,7 @@ object Dfu {
                 android.util.Log.w("live-record", "dfu error $error type $errorType: $message")
                 ended()
             }
-            fun ended() { Ownership.finishDfu(); DfuServiceListenerHelper.unregisterProgressListener(ctx, this); if (RecordingAccount.epoch(ctx) == session) RecorderService.relink(ctx) }
+            fun ended() { Ownership.finishDfu(); DfuServiceListenerHelper.unregisterProgressListener(ctx, this); if (RecordingAccount.epoch(ctx) == session) RecorderService.relink(ctx, name) }
         })
         state = say("dfuPreparing"); busy = true
         android.util.Log.i("live-record", "dfu ${zip.name} to $address")

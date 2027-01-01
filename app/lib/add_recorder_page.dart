@@ -89,11 +89,14 @@ class AddRecorderPage extends StatefulWidget {
 class _AddRecorderPageState extends State<AddRecorderPage> {
   Map perms = {};
   List<Map> found = [];
+  Set<String> boundNames = {};
   Map<String, String> aliases = {};
   final Set<String> ringing = {};
   final Map<String, DateTime> ringingUntil = {};
   Timer? timer;
   bool scanning = false;
+
+  bool get atLimit => boundNames.length >= Recorder.maxBoundDevices;
 
   @override
   void initState() {
@@ -121,9 +124,14 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
       await Recorder.scan(true);
     }
     final f = await Recorder.nearby();
+    final rec = await Recorder.recorder();
+    final bound = <String>{
+      for (final d in boundDeviceList(const {}, rec))
+        if (d['name'] is String && (d['name'] as String).isNotEmpty) d['name'] as String,
+    };
     final now = DateTime.now();
     ringingUntil.removeWhere((_, until) => !until.isAfter(now));
-    if (mounted) setState(() { perms = p; found = mergeNearby(found, f); });
+    if (mounted) setState(() { perms = p; found = mergeNearby(found, f); boundNames = bound; });
   }
 
   bool binding = false;
@@ -152,13 +160,20 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
   Future<void> _bind(Map d) async {
     if (binding || !canBindNearby(d)) return;
     final l = AppLocalizations.of(context);
+    final name = d['name'] as String;
+    if (atLimit && !boundNames.contains(name)) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(l.deviceLimitReached(Recorder.maxBoundDevices)), behavior: SnackBarBehavior.floating));
+      return;
+    }
     final body = switch (bindConfirmKind(d)) {
       BindConfirmKind.v2Recorder => l.pairConfirmV2,
       BindConfirmKind.legacyRecorder => l.pairConfirm,
       BindConfirmKind.bean => l.beanConfirm,
     };
     final ok = await showDialog<bool>(context: context, builder: (c) => AlertDialog(
-      title: Text(l.bindTitle(d['name'])),
+      title: Text(l.bindTitle(name)),
       content: Text(body),
       actions: [
         TextButton(onPressed: () => Navigator.pop(c, false), child: Text(l.cancel)),
@@ -168,10 +183,7 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
     if (ok != true || !mounted) return;
     setState(() => binding = true);
     try {
-      final old = (await Recorder.recorder())['name'] as String?;
-      await Recorder.bind(d['name'], d['address']);
-      await Recorder.withoutLink(() async {});
-      if (old != null && old != d['name']) await releaseHold(old);
+      await Recorder.bind(name, d['address']);
       if (mounted) Navigator.pop(context, true);
     } on PlatformException catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(platformText(context, e))));
@@ -216,6 +228,18 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
               ])),
             ],
           ])),
+        if (atLimit)
+          Card.outlined(
+            margin: const EdgeInsets.only(top: 12),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(children: [
+                Icon(Icons.info_outline_rounded, color: cs.primary),
+                const SizedBox(width: 10),
+                Expanded(child: Text(l.deviceLimitBanner(boundNames.length, Recorder.maxBoundDevices), style: small)),
+              ]),
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 12),
           child: Text(l.addRecorderHelp, style: small),
@@ -240,16 +264,19 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
       padding: WidgetStateProperty.all(const EdgeInsets.symmetric(horizontal: 10)),
       visualDensity: VisualDensity.compact,
     );
-    final (String what, Widget? bindAction) = d['ambiguous'] == true
+    final alreadyBound = boundNames.contains(name);
+    final (String what, Widget? bindAction) = alreadyBound
+        ? (l.alreadyAdded, null)
+        : d['ambiguous'] == true
         ? (l.sameName, null)
         : d['gone']
         ? (l.signalLost, null)
         : busy
             ? (l.busyOtherPhone, null)
             : bound
-                ? (l.boundOtherPhone, TextButton(style: compactStyle, onPressed: binding ? null : () => _bind(d), child: Text(l.bind)))
+                ? (l.boundOtherPhone, TextButton(style: compactStyle, onPressed: binding || atLimit ? null : () => _bind(d), child: Text(l.bind)))
                 : (beanText(l, d).isNotEmpty ? '' : state < 0 ? l.oldFirmware : l.notBound,  // a bean: its vendor binding state
-                    FilledButton(style: compactStyle, onPressed: binding ? null : () => _bind(d), child: Text(l.bind)));
+                    FilledButton(style: compactStyle, onPressed: binding || atLimit ? null : () => _bind(d), child: Text(l.bind)));
     final showRing = canRingNearbyUnbound(d);
     final now = DateTime.now();
     final until = ringingUntil[address];

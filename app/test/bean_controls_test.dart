@@ -42,7 +42,7 @@ void main() {
       locale: const Locale('zh'),
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
-      home: const Scaffold(body: RecorderPage(onSource: _noop)),
+      home: const Scaffold(body: RecorderDetailPage(deviceName: 'D3200-TEST', onSource: _noop)),
     ));
     await tester.pumpAndSettle();
     expect(commands, isEmpty);
@@ -72,11 +72,11 @@ void main() {
     await tester.pumpAndSettle();
     await tap('开始录音');
     expect(commands, [
-      {'action': 'stop', 'seconds': 0},
-      {'action': 'pause', 'seconds': 900},
-      {'action': 'pause', 'seconds': 3600},
-      {'action': 'stop', 'seconds': 0},
-      {'action': 'start', 'seconds': 0},
+      {'action': 'stop', 'seconds': 0, 'device': 'D3200-TEST'},
+      {'action': 'pause', 'seconds': 900, 'device': 'D3200-TEST'},
+      {'action': 'pause', 'seconds': 3600, 'device': 'D3200-TEST'},
+      {'action': 'stop', 'seconds': 0, 'device': 'D3200-TEST'},
+      {'action': 'start', 'seconds': 0, 'device': 'D3200-TEST'},
     ]);
     expect(find.textContaining('读不到自己的存储'), findsNothing);
     total = 0;

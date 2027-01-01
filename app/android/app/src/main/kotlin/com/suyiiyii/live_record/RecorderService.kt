@@ -1,5 +1,6 @@
 package com.suyiiyii.live_record
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.os.IBinder
@@ -20,6 +22,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /** What the app shows, said as a code and its values for the app to word in the phone's language (recorder_status.dart
  *  nativeText): a link state, a note, a firmware update's step. */
@@ -43,9 +46,17 @@ class RecorderService : Service() {
         const val CHANNEL = "live_record_silent_v2"
         private var activeService: RecorderService? = null
 
-        /** Method-channel calls and service lifecycle transitions are serialized on the main thread. */
-        internal fun removeRecorder(ctx: android.content.Context) {
-            if (link != null || bean != null) activeService?.stopRecording(RecordingAccount.prefs(ctx), RecordingAccount.chunks(ctx))
+        /** Method-channel calls and service lifecycle transitions are serialized on the main thread.
+         *  Stops only [deviceName] when provided (leaving phone mic and other bound devices running),
+         *  or all hardware links if [deviceName] is null. */
+        internal fun removeRecorder(ctx: android.content.Context, deviceName: String? = null) {
+            val prefs = RecordingAccount.prefs(ctx)
+            val dir = RecordingAccount.chunks(ctx)
+            if (deviceName != null) {
+                activeService?.stopSingleDevice(prefs, dir, deviceName)
+            } else if (bleLinks.isNotEmpty() || beanLinks.isNotEmpty()) {
+                activeService?.stopAllDevices(prefs, dir)
+            }
         }
 
         internal fun detach() {
@@ -64,12 +75,47 @@ class RecorderService : Service() {
             val svc = activeService ?: return false
             return svc.refreshIfForeground()
         }
+        /** Strictly the phone microphone Slicer (never created for BLE/D3200 devices). */
         @Volatile var slicer: Slicer? = null
         @Volatile var uploader: Uploader? = null
-        @Volatile var link: BleLink? = null  // the BLE recorder, when it is the source instead of the microphone
-        @Volatile var bean: BeanLink? = null  // or a D3200 recorder bean (Bean.kt)
+        /** Concurrent hardware links keyed by bound device name (`LR-...` or `D3200-...`). */
+        val bleLinks = ConcurrentHashMap<String, BleLink>()
+        val beanLinks = ConcurrentHashMap<String, BeanLink>()
+        /** Primary active LR link (backwards-compatible accessor). */
+        val link: BleLink? get() = bleLinks.values.firstOrNull { it.authorized() && it.state["code"] == "connected" } ?: bleLinks.values.firstOrNull()
+        /** Primary active D3200 link (backwards-compatible accessor). */
+        val bean: BeanLink? get() = beanLinks.values.firstOrNull { it.connected } ?: beanLinks.values.firstOrNull()
+        /** Slice lengths shared by phone mic and all concurrent hardware links. */
+        @Volatile var fgS = 5
+        @Volatile var bgS = 20
+        @Volatile var offS = 60
+        @Volatile var screenOff = false
         @Volatile var interruptedAt: Long = 0
         @Volatile var foregroundApp = true
+
+        fun sliceS(): Int = if (screenOff) offS else if (foregroundApp) fgS else bgS
+
+        fun updateSlices(fg: Int, bg: Int, off: Int) {
+            fgS = fg; bgS = bg; offS = off
+            slicer?.apply { fgS = fg; bgS = bg; offS = off }
+        }
+
+        fun anyActive(): Boolean = slicer != null || bleLinks.isNotEmpty() || beanLinks.isNotEmpty()
+
+        /** Dynamically computes the Android 14+ foreground service type bitmask from active sources and
+         *  currently granted permissions. Gracefully degrades to MICROPHONE when Bluetooth permission
+         *  is absent/revoked so phone-mic recording never crashes with SecurityException. */
+        fun resolveFgsType(
+            micActive: Boolean,
+            bleActive: Boolean,
+            hasMicPermission: Boolean,
+            hasBlePermission: Boolean,
+        ): Int {
+            var mask = 0
+            if (micActive && hasMicPermission) mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            if (bleActive && hasBlePermission) mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            return if (mask != 0) mask else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        }
         /** The device's conversation from the latest upload's answer (`talk`, SU-776), and when it came (wall ms). */
         @Volatile var talk: org.json.JSONObject? = null
         @Volatile var talkAt = 0L
@@ -85,9 +131,14 @@ class RecorderService : Service() {
         const val LOW_BATTERY = 20  // the recorder's battery at or below this is said first
         const val PAUSE_S = 300  // the notification's and the lock screen's 暂停 5 分钟
 
-        /** 暂停 the connected recorder for `s` seconds (0: go on now): an LR board, or a bean (BeanLink.pause); false:
-         *  none to pause (the microphone, nothing connected: a bean's ask would wait for its next session). */
-        fun pause(s: Int): Boolean {
+        /** 暂停 a connected recorder for `s` seconds (0: go on now): targets [device] if specified,
+         *  else the primary connected LR board or bean; false: none connected to pause. */
+        fun pause(s: Int, device: String? = null): Boolean {
+            if (device != null) {
+                bleLinks[device]?.let { return runCatching { it.pause(s) }.isSuccess }
+                beanLinks[device]?.let { return it.control(if (s == 0) BeanSync.Action.RESUME else BeanSync.Action.PAUSE, s) }
+                return false
+            }
             link?.let { return runCatching { it.pause(s) }.isSuccess }  // throws when the board is out of reach
             bean?.let { return it.control(if (s == 0) BeanSync.Action.RESUME else BeanSync.Action.PAUSE, s) }
             return false
@@ -125,9 +176,8 @@ class RecorderService : Service() {
                 return str(R.string.notice_battery_low, arrayOf(battery))
             return null
         }
-        /** Active phone-microphone capture snapshot; null whenever BLE is active or not recording. */
-        fun activeMicCapture(): ActiveCaptureParams? =
-            if (slicer != null && link == null && bean == null) slicer?.activeCapture else null
+        /** Active phone-microphone capture snapshot; null whenever phone mic is not recording. */
+        fun activeMicCapture(): ActiveCaptureParams? = slicer?.activeCapture
 
         /** Reports phone-mic `hw.capture_upload` status to `/api/device-status` when pure mic recording is active. */
         fun reportPhoneStatus(prefs: SharedPreferences) {
@@ -148,31 +198,133 @@ class RecorderService : Service() {
 
         fun status(dir: File, prefs: SharedPreferences? = null): Map<String, Any?> {
             val q = Uploader.queue(dir)
-            val l = link; val b = bean
-            val micActive = slicer != null && l == null && b == null
+            val boundDevices = prefs?.let { BoundDeviceStore.list(it) } ?: emptyList()
+            val wifiHolder = BeanWifiMutex.holder()
+            val micPieces = q.filter { Uploader.deviceOf(it).isEmpty() }
+            val micRunning = slicer != null
+            val micEnabled = prefs?.let { BoundDeviceStore.isMicEnabled(it) } ?: micRunning
+            val micMap = mapOf(
+                "enabled" to micEnabled,
+                "running" to micRunning,
+                "files" to slicer?.files,
+                "slice" to slicer?.sliceS(),
+                "micQuietMs" to slicer?.input?.quietMs,
+                "error" to slicer?.error,
+                "pending" to micPieces.size,
+                "pendingBytes" to micPieces.sumOf { it.length() },
+                "oldest" to micPieces.firstOrNull()?.let(Uploader::startMs),
+            )
+
+            // Build per-device live status list for every bound device (plus any active link not yet in prefs).
+            val deviceOrder = LinkedHashSet<String>()
+            boundDevices.forEach { deviceOrder += it.name }
+            bleLinks.keys.forEach { deviceOrder += it }
+            beanLinks.keys.forEach { deviceOrder += it }
+
+            val devicesList = deviceOrder.map { name ->
+                val meta = boundDevices.firstOrNull { it.name == name }
+                val l = bleLinks[name]
+                val b = beanLinks[name]
+                val isBean = meta?.isBean ?: (b != null || Bean.isBean(name))
+                val tag = Ble.tag(name)
+                val devPieces = q.filter { Uploader.deviceOf(it) == tag || Uploader.deviceOf(it) == name }
+                val devConnected = (l?.authorized() == true && l.state["code"] == "connected") || (b?.connected == true)
+                mapOf(
+                    "name" to name,
+                    "address" to (meta?.address ?: ""),
+                    "kind" to (meta?.kind ?: if (isBean) BoundDeviceStore.KIND_BEAN else BoundDeviceStore.KIND_LR),
+                    "enabled" to (meta?.enabled ?: (l != null || b != null)),
+                    "model" to (meta?.model ?: (l?.hw?.get("model") as? String)),
+                    "fw" to (meta?.fw ?: (l?.hw?.get("fw") as? String)),
+                    "bootloader" to meta?.validBootloader(),
+                    "otaTransport" to (meta?.validOtaTransport() ?: SmpDfu.TRANSPORT_LEGACY),
+                    "kicked" to (meta?.kicked ?: false),
+                    "running" to (l != null || b != null),
+                    "connected" to devConnected,
+                    "link" to (l?.state ?: b?.state),
+                    "hw" to (l?.hw ?: b?.hw),
+                    "sync" to (l?.ledger ?: b?.ledger),
+                    "syncDone" to (l?.syncDoneKb ?: b?.syncDoneKb),
+                    "syncTotal" to (l?.syncTotalKb ?: b?.syncTotalKb),
+                    "syncLive" to l?.syncLiveKb,
+                    "lastSync" to l?.syncNote,
+                    "wifiNote" to b?.wifiNote,
+                    "wifiStep" to b?.wifiStep,
+                    "wifiBusyOther" to (isBean && wifiHolder != null && wifiHolder != name),
+                    "pausedUntil" to (l?.pausedUntil ?: b?.pausedUntil),
+                    "listen" to l?.listening?.lines,
+                    "pending" to devPieces.size,
+                    "pendingBytes" to devPieces.sumOf { it.length() },
+                    "oldest" to devPieces.firstOrNull()?.let(Uploader::startMs),
+                )
+            }
+
+            // Pick primary active hardware device for backwards-compatible top-level fields.
+            val primaryDev = devicesList.firstOrNull { it["connected"] == true }
+                ?: devicesList.firstOrNull { it["running"] == true }
+            val hwRunning = bleLinks.isNotEmpty() || beanLinks.isNotEmpty()
+            val running = micRunning || hwRunning
+            val source = when {
+                !running -> null
+                micRunning && !hwRunning -> "mic"
+                !micRunning && hwRunning -> "ble"
+                else -> "both"
+            }
+
             return mapOf(
-                "running" to (slicer != null), "uploading" to (uploader != null), "files" to slicer?.files, "slice" to slicer?.sliceS(),
-                "micQuietMs" to slicer?.input?.quietMs, "error" to slicer?.error, "sent" to uploader?.sent, "note" to uploader?.note,
-                "pending" to q.size, "pendingBytes" to q.sumOf { it.length() }, "oldest" to q.firstOrNull()?.let(Uploader::startMs),
-                "interruptedAt" to if (interruptedAt > 0) interruptedAt else null, "link" to (l?.state ?: b?.state),
-                "connected" to (l?.authorized() == true && l.state["code"] == "connected" || b?.connected == true), "tag" to slicer?.tag, "hw" to (l?.hw ?: b?.hw),
-                "dfu" to Dfu.state, "dfuBusy" to Dfu.busy, "source" to (if (slicer == null) null else if (l != null || b != null) "ble" else "mic"), "wifiNote" to b?.wifiNote, "wifiStep" to b?.wifiStep, "lastSync" to l?.syncNote,
-                "syncDone" to (l?.syncDoneKb ?: b?.syncDoneKb), "syncTotal" to (l?.syncTotalKb ?: b?.syncTotalKb), "syncLive" to l?.syncLiveKb, "sync" to (l?.ledger ?: b?.ledger), "pausedUntil" to (l?.pausedUntil ?: b?.pausedUntil),
-                "listen" to link?.listening?.lines,
-                "todayS" to RecordingToday.seconds(dir, prefs = prefs, useTrackedActive = micActive),
-                "captureUpload" to CaptureUploadStore.statusReport(prefs, activeMicCapture()))
+                "running" to running,
+                "uploading" to (uploader != null),
+                "files" to slicer?.files,
+                "slice" to (slicer?.sliceS() ?: if (running) sliceS() else null),
+                "micQuietMs" to slicer?.input?.quietMs,
+                "error" to slicer?.error,
+                "sent" to uploader?.sent,
+                "note" to uploader?.note,
+                "pending" to q.size,
+                "pendingBytes" to q.sumOf { it.length() },
+                "oldest" to q.firstOrNull()?.let(Uploader::startMs),
+                "interruptedAt" to if (interruptedAt > 0) interruptedAt else null,
+                "link" to primaryDev?.get("link"),
+                "connected" to (primaryDev?.get("connected") == true),
+                "tag" to (primaryDev?.get("name") as? String)?.let(Ble::tag),
+                "hw" to primaryDev?.get("hw"),
+                "dfu" to Dfu.state,
+                "dfuBusy" to Dfu.busy,
+                "source" to source,
+                "wifiNote" to primaryDev?.get("wifiNote"),
+                "wifiStep" to primaryDev?.get("wifiStep"),
+                "wifiHolder" to wifiHolder,
+                "lastSync" to primaryDev?.get("lastSync"),
+                "syncDone" to primaryDev?.get("syncDone"),
+                "syncTotal" to primaryDev?.get("syncTotal"),
+                "syncLive" to primaryDev?.get("syncLive"),
+                "sync" to primaryDev?.get("sync"),
+                "pausedUntil" to primaryDev?.get("pausedUntil"),
+                "listen" to primaryDev?.get("listen"),
+                "mic" to micMap,
+                "devices" to devicesList,
+                "maxDevices" to BoundDeviceStore.MAX_DEVICES,
+                "todayS" to RecordingToday.seconds(dir, prefs = prefs, useTrackedActive = micRunning),
+                "captureUpload" to CaptureUploadStore.statusReport(prefs, activeMicCapture()),
+            )
         }
 
-        /** A firmware update ended (Dfu.kt): the BLE link back at once, set up as the last start left it, as the home
-         *  page's ticker would bring it (on iOS the ticker does not run in the background: 18 min without LIVE).
-         *  From the background the system may refuse a foreground service start: the ticker is left to it then. */
-        fun relink(ctx: Context) {
+        /** A firmware update ended (Dfu.kt) or a widget asked to reconnect BLE: sync enabled bound devices
+         *  (or [deviceName] specifically) without disturbing phone mic or other running links. */
+        fun relink(ctx: Context, deviceName: String? = null) {
             val p = RecordingAccount.prefs(ctx)
-            if (slicer != null || p.getString("source", "mic") != "ble" || p.uploadTarget() == null) return
-            val i = RecordingAccount.intent(ctx).putExtra("nonce", System.currentTimeMillis())
-            for (k in listOf("device", "source")) i.putExtra(k, p.getString(k, null))
+            if (p.uploadTarget() == null) return
+            val devices = BoundDeviceStore.list(p)
+            val shouldStart = if (deviceName != null) {
+                devices.any { it.name == deviceName && it.enabled } && !bleLinks.containsKey(deviceName) && !beanLinks.containsKey(deviceName)
+            } else {
+                devices.any { it.enabled && !bleLinks.containsKey(it.name) && !beanLinks.containsKey(it.name) }
+            }
+            if (!shouldStart) return
+            val i = RecordingAccount.intent(ctx).setAction("syncDevices").putExtra("nonce", System.currentTimeMillis())
+            for (k in listOf("device")) i.putExtra(k, p.getString(k, null))
             for (k in listOf("foreground", "background", "screenOff")) i.putExtra(k, p.getInt(k, 20))
-            try { ctx.startForegroundService(i) } catch (e: Exception) { Log.w("live-record", "relink after dfu: $e") }
+            try { ctx.startForegroundService(i) } catch (e: Exception) { Log.w("live-record", "relink: $e") }
         }
 
         /** The recorder's card when it does not record to it, as recorder_status.dart cardState says it: store an errno,
@@ -280,7 +432,7 @@ class RecorderService : Service() {
             val phoneBacklog = oldest != null && (if (pendingAgeExplicit) now - oldest >= pendingAgeS * 1000L else now - oldest > BACKLOG_MS)
             val backlogText = if (phoneBacklog) t(R.string.notice_pending, s["pending"]) else null
 
-            val ble = s["source"] == "ble"
+            val ble = s["source"] == "ble" || s["source"] == "both"
             val connected = s["connected"] == true
             val linkCode = (s["link"] as Map<*, *>?)?.get("code") as String?
             val sync = s["sync"] as Map<*, *>? ?: emptyMap<String, Any?>()
@@ -288,8 +440,8 @@ class RecorderService : Service() {
             val totalKb = (sync["total_kb"] as Number?)?.toLong() ?: 0L
             val phase = sync["phase"] as String?
             val hasRecorderSync = owedS > 0L || totalKb > 0L || phase == "stuck" || phase == "wifi"
-            val disconnectedBle = running && ble && !connected
-            val beanIdle = running && ble && linkCode == "beanIdle"
+            val disconnectedBle = running && s["source"] == "ble" && !connected
+            val beanIdle = running && s["source"] == "ble" && linkCode == "beanIdle"
 
             val hw = (s["hw"] as Map<*, *>?).takeIf { connected || phase in setOf("catching", "wifi", "stuck") }
             val cardIssue = cardLine(
@@ -397,6 +549,7 @@ class RecorderService : Service() {
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             val off = i.action == Intent.ACTION_SCREEN_OFF
+            screenOff = off
             slicer?.screenOff = off
             DeviceLog.app(DeviceLog.mine(), if (off) "screen_off" else "screen_on", if (off) "手机熄屏" else "手机亮屏")
         }
@@ -412,13 +565,17 @@ class RecorderService : Service() {
             .createNotificationChannel(LiveSummaryNotificationPlanner.createSilentChannel(getString(R.string.recording_channel)))
         registerReceiver(screen, IntentFilter().apply { addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON) })
         val prefs = RecordingAccount.prefs(this)
+        fgS = prefs.getInt("foreground", 5)
+        bgS = prefs.getInt("background", 20)
+        offS = prefs.getInt("screenOff", 60)
+        screenOff = !(getSystemService(POWER_SERVICE) as PowerManager).isInteractive
         glance = RecordingAccount.scope(this) != QueueIdentity.OFF && prefs.uploadTarget() != null
         glanceKnown = true
         DeviceLog.start(this, "录音服务启动")
         Thread {
             while (alive) {
-                // a fast transfer's wait for BLE timed here: the link's own thread waits on a scan up to 10 min
-                eachAlone({ bean?.wifiWait() }, { refresh() })
+                // a fast transfer's wait for BLE timed here: each bean's thread waits on a scan up to 10 min
+                eachAlone({ beanLinks.values.forEach { it.wifiWait() } }, { refresh() })
                 Thread.sleep(2000)
             }
         }.apply { isDaemon = true }.start()
@@ -426,48 +583,239 @@ class RecorderService : Service() {
 
     private var latestStart = 0
 
+    private fun hasMicPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasBlePermission(): Boolean =
+        Ble.permissions.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
+    private fun applySlicesFromIntent(prefs: SharedPreferences, intent: Intent?) {
+        if (intent?.extras == null) return
+        val dev = intent.getStringExtra("device")
+        val fg = if (intent.hasExtra("foreground")) intent.getIntExtra("foreground", fgS) else null
+        val bg = if (intent.hasExtra("background")) intent.getIntExtra("background", bgS) else null
+        val off = if (intent.hasExtra("screenOff")) intent.getIntExtra("screenOff", offS) else null
+        prefs.edit().apply {
+            if (!dev.isNullOrBlank()) putString("device", dev)
+            if (fg != null) putInt("foreground", fg)
+            if (bg != null) putInt("background", bg)
+            if (off != null) putInt("screenOff", off)
+        }.apply()
+        if (fg != null && bg != null && off != null) updateSlices(fg, bg, off)
+    }
+
+    private fun startMicLocked(prefs: SharedPreferences, dir: File, uploads: Uploader) {
+        if (slicer != null) return
+        Log.i("live-record", "starting phone mic slicer")
+        if (startedAt == 0L) startedAt = System.currentTimeMillis()
+        val cu = CaptureUploadStore.effective(prefs)
+        val deviceName = prefs.getString("device", "phone") ?: "phone"
+        prefs.edit().remove("end:").apply()
+        slicer = Slicer(dir, fgS, bgS, offS, false,
+            getSystemService(AudioManager::class.java), deviceName,
+            onPieceStart = { startMs -> RecordingToday.onActivePieceStart(startMs) },
+            onPieceHandoff = { publish -> RecordingToday.handoffPublishedPiece(dir, prefs, publish) },
+            captureGainDb = cu.phoneGainDb,
+            requestedAudioSource = cu.androidAudioSource,
+            opusBitrateBps = cu.opusBitrateBps,
+            onCaptureReady = { uploads.report(deviceName, emptyMap()) }).also {
+            it.foreground = foregroundApp
+            it.screenOff = !(getSystemService(POWER_SERVICE) as PowerManager).isInteractive
+            it.start()
+        }
+    }
+
+    private fun stopMicLocked(prefs: SharedPreferences) {
+        val cur = slicer ?: return
+        prefs.edit().putLong("end:", System.currentTimeMillis()).apply()
+        slicer = null
+        cur.stop()
+        RecordingToday.onActivePieceStart(0L)
+    }
+
+    private fun syncDevicesLocked(prefs: SharedPreferences, dir: File, uploads: Uploader) {
+        val bound = BoundDeviceStore.list(prefs)
+        val wantedEnabled = bound.filter { it.enabled }.associateBy { it.name }
+        val report = { name: String, hw: Map<String, Any?> -> uploads.report(name, hw) }
+
+        // Stop any link whose device was disabled or removed.
+        for (name in bleLinks.keys.toList()) {
+            if (name !in wantedEnabled) {
+                bleLinks.remove(name)?.stop()
+                prefs.edit().putLong("end:${Ble.tag(name)}", System.currentTimeMillis()).apply()
+            }
+        }
+        for (name in beanLinks.keys.toList()) {
+            if (name !in wantedEnabled) {
+                beanLinks.remove(name)?.stop()
+                prefs.edit().putLong("end:${Ble.tag(name)}", System.currentTimeMillis()).apply()
+            }
+        }
+
+        if (wantedEnabled.isEmpty() || !hasBlePermission()) return
+        if (startedAt == 0L) startedAt = System.currentTimeMillis()
+
+        // Start any enabled device that does not yet have an active link.
+        // Never touch Slicer.tag (onName is a no-op so phone mic pieces stay un-tagged).
+        for (dev in wantedEnabled.values) {
+            if (dev.isBean) {
+                if (!beanLinks.containsKey(dev.name)) {
+                    prefs.edit().remove("end:${Ble.tag(dev.name)}").remove("end:${dev.name}").apply()
+                    val link = BeanLink(this, prefs, dir, ::sliceS, { _ -> }, { _ -> }, report, dev.name)
+                    beanLinks[dev.name] = link
+                    link.start()
+                }
+            } else {
+                if (!bleLinks.containsKey(dev.name)) {
+                    prefs.edit().remove("end:${Ble.tag(dev.name)}").apply()
+                    val link = BleLink(this, prefs, dir, File(RecordingAccount.external(this), "undated"),
+                        ::sliceS, { _ -> }, { _ -> }, report, targetName = dev.name)
+                    bleLinks[dev.name] = link
+                    link.start()
+                }
+            }
+        }
+    }
+
+    private fun updateActiveFlags(prefs: SharedPreferences) {
+        val active = anyActive()
+        prefs.edit().putBoolean("active", active).apply()
+        if (active) prefs.edit().putInt("pid", Process.myPid()).apply()
+    }
+
+    private fun promoteForegroundForState(wantMic: Boolean, wantBle: Boolean): Throwable? {
+        val type = resolveFgsType(wantMic, wantBle, hasMicPermission(), hasBlePermission())
+        return runCatching { foreground(type); null }.getOrElse { it }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStart = startId
         if (intent != null && !RecordingAccount.current(this, intent)) {
-            if (slicer != null || uploader != null) return START_STICKY
+            if (anyActive() || uploader != null) return START_STICKY
             finishUnusedStart(startId)
             return START_NOT_STICKY
         }
         val prefs = RecordingAccount.prefs(this)
+        BoundDeviceStore.ensureMigrated(prefs)
         RecordingCopies.initialize(this, prefs, File(RecordingAccount.external(this), "recordings"))
-        Log.i("live-record", "onStartCommand action=${intent?.action} extras=${intent?.extras != null} slicer=${slicer != null} pid=${Process.myPid()} lastPid=${prefs.getInt("pid", 0)}")
+        Log.i("live-record", "onStartCommand action=${intent?.action} extras=${intent?.extras != null} mic=${slicer != null} ble=${bleLinks.size} bean=${beanLinks.size} pid=${Process.myPid()} lastPid=${prefs.getInt("pid", 0)}")
         val dir = RecordingAccount.chunks(this).apply { mkdirs() }
-        if (intent?.action == "stop") {
+        val action = intent?.action
+
+        if (action == "stop") {
             stopRecording(prefs, dir)
             return START_STICKY
         }
-        if (intent?.action == "upload") {  // from the UI: pieces left (and maybe an end) after a kill or a lost network
-            if (slicer == null) uploadOnly(prefs, dir, startId)
+        if (action == "stopMic") {
+            BoundDeviceStore.setMicEnabled(prefs, false)
+            stopMicLocked(prefs)
+            updateActiveFlags(prefs)
+            if (anyActive()) {
+                promoteForegroundForState(wantMic = false, wantBle = bleLinks.isNotEmpty() || beanLinks.isNotEmpty())
+                refresh()
+            } else {
+                uploadOnly(prefs, dir)
+            }
+            AllDayRecWidgetUpdater.syncNativeState(this, null)
             return START_STICKY
         }
-        if (intent?.action == "pause" || intent?.action == "mark") {  // the notification's buttons (SU-776)
+        if (action == "stopDevice") {
+            val target = intent.getStringExtra("deviceName")
+            if (!target.isNullOrBlank()) {
+                stopSingleDevice(prefs, dir, target)
+            }
+            return START_STICKY
+        }
+        if (action == "upload") {  // from the UI: pieces left (and maybe an end) after a kill or a lost network
+            if (!anyActive()) uploadOnly(prefs, dir, startId)
+            return START_STICKY
+        }
+        if (action == "pause" || action == "mark") {  // the notification's buttons (SU-776)
             val defaultPause = CaptureUploadStore.effective(prefs).pauseS
-            if (intent.action == "mark") mark() else pause(intent.getIntExtra("s", defaultPause))
+            if (action == "mark") mark() else pause(intent.getIntExtra("s", defaultPause), intent.getStringExtra("device"))
             refresh()
             return START_STICKY
         }
+
         val account = prefs.uploadTarget()
         if (account == null) {
             prefs.edit().putBoolean("active", false).apply()
             finishUnusedStart(if (intent != null) startId else null)
             return START_NOT_STICKY
         }
+
         // a start from the UI carries a fresh nonce; after a kill the system restarts us with no intent or
         // redelivers the old one, so: same or no nonce while the last run was still active = we were killed
         val nonce = intent?.getLongExtra("nonce", 0L) ?: 0L
         if (nonce != 0L && nonce != prefs.getLong("nonce", 0L)) {
             interruptedAt = 0
             prefs.edit().putLong("nonce", nonce).apply()
-        } else if (slicer == null && prefs.getBoolean("active", false) && prefs.getInt("pid", 0) != Process.myPid()) {
+        } else if (!anyActive() && prefs.getBoolean("active", false) && prefs.getInt("pid", 0) != Process.myPid()) {
             interruptedAt = System.currentTimeMillis()
             Log.w("live-record", "restarted after being killed")
             DeviceLog.app(DeviceLog.mine(), "restart", "被系统结束后自动恢复录音", "warn")
         }
+
+        if (action == "startMic") {
+            applySlicesFromIntent(prefs, intent)
+            uploader?.refresh(account)
+            prefs.edit().remove("haltedAt").apply()
+            val wantBle = BoundDeviceStore.list(prefs).any { it.enabled } && hasBlePermission()
+            val fgError = promoteForegroundForState(wantMic = true, wantBle = wantBle)
+            if (fgError != null) {
+                Log.w("live-record", "startMic startForeground refused: ${fgError.message}")
+                if (!anyActive()) {
+                    AllDayRecWidgetUpdater.syncNativeState(this, feedback = getString(R.string.widget_feedback_open_app_to_start))
+                    stopSelfResult(startId)
+                    return START_NOT_STICKY
+                }
+                return START_STICKY
+            }
+            BoundDeviceStore.setMicEnabled(prefs, true)
+            val uploads = ensureUploader(prefs, dir)
+            startMicLocked(prefs, dir, uploads)
+            syncDevicesLocked(prefs, dir, uploads)
+            updateActiveFlags(prefs)
+            refresh()
+            AllDayRecWidgetUpdater.syncNativeState(this, null)
+            return START_STICKY
+        }
+
+        if (action == "syncDevices") {
+            applySlicesFromIntent(prefs, intent)
+            uploader?.refresh(account)
+            prefs.edit().remove("haltedAt").apply()
+            val wantMic = slicer != null
+            val enabledDevices = BoundDeviceStore.list(prefs).filter { it.enabled }
+            val wantBle = enabledDevices.isNotEmpty() && hasBlePermission()
+            if (!wantMic && !wantBle) {
+                // Stop any leftover links and drain queue if needed.
+                val uploads = uploader
+                if (uploads != null) syncDevicesLocked(prefs, dir, uploads)
+                else stopAllDevices(prefs, dir)
+                updateActiveFlags(prefs)
+                if (!anyActive()) uploadOnly(prefs, dir, startId)
+                AllDayRecWidgetUpdater.syncNativeState(this, null)
+                return if (anyActive() || uploader != null) START_STICKY else START_NOT_STICKY
+            }
+            val fgError = promoteForegroundForState(wantMic = wantMic, wantBle = wantBle)
+            if (fgError != null) {
+                Log.w("live-record", "syncDevices startForeground refused: ${fgError.message}")
+                if (!anyActive()) {
+                    stopSelfResult(startId)
+                    return START_NOT_STICKY
+                }
+                return START_STICKY
+            }
+            val uploads = ensureUploader(prefs, dir)
+            syncDevicesLocked(prefs, dir, uploads)
+            updateActiveFlags(prefs)
+            refresh()
+            AllDayRecWidgetUpdater.syncNativeState(this, null)
+            return START_STICKY
+        }
+
+        // Legacy/widget "start" or START_STICKY process-kill restoration (null intent)
         val widgetStart = intent?.getBooleanExtra("widgetStart", false) == true
         val expectedSource = intent?.getStringExtra("expectedSource")
         val expectedGen = intent?.getLongExtra("expectedSourceGen", -1L) ?: -1L
@@ -490,6 +838,11 @@ class RecorderService : Service() {
                         if (bumpGen) putLong(WidgetSourceGuard.KEY_SOURCE_GEN, prevGen + 1L)
                         for (k in listOf("foreground", "background", "screenOff")) putInt(k, intent.getIntExtra(k, 20))
                     }.commit()
+                    updateSlices(
+                        intent.getIntExtra("foreground", fgS),
+                        intent.getIntExtra("background", bgS),
+                        intent.getIntExtra("screenOff", offS),
+                    )
                     uploader?.refresh(account)  // a start tries a refused queue again
                     prefs.edit().remove("haltedAt").apply()
                 }
@@ -499,60 +852,46 @@ class RecorderService : Service() {
             Log.w("live-record", "rejected stale widget start: expected=$expectedSource@$expectedGen clearGen=$expectedClearGen")
             AllDayRecWidgetUpdater.syncNativeState(this, feedback = getString(R.string.widget_feedback_source_unknown))
             finishUnusedStart(startId)
-            return if (slicer != null || uploader != null) START_STICKY else START_NOT_STICKY
+            return if (anyActive() || uploader != null) START_STICKY else START_NOT_STICKY
         }
         if (intent?.extras == null && !prefs.getBoolean("active", false)) {  // restarted after a kill while only uploading, or nothing to do
-            // a store build uploads only when the person starts it (上传's 立即上传, a stop): the pieces wait for that
             if (BuildConfig.STORE) { background(); stopSelf() } else uploadOnly(prefs, dir)
             return START_STICKY
         }
-        prefs.edit().putBoolean("active", true).putInt("pid", Process.myPid()).apply()
-        val ble = WidgetSourceGuard.current(prefs).first == "ble"
-        // Stage 2: Android 14+ can reject foreground microphone promotion inside onStartCommand.
-        val fgError = runCatching {
-            foreground(if (ble) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-            null
-        }.getOrElse { it }
-        if (fgError != null) {
-            Log.w("live-record", "Stage 2 startForeground refused (ble=$ble): ${fgError.message}")
+
+        val explicitSource = intent?.getStringExtra("source")
+        val wantMic = when (explicitSource) {
+            "mic" -> true
+            "ble" -> slicer != null || BoundDeviceStore.isMicEnabled(prefs)
+            else -> BoundDeviceStore.isMicEnabled(prefs) || (WidgetSourceGuard.current(prefs).first != "ble" && BoundDeviceStore.list(prefs).none { it.enabled })
+        }
+        if (explicitSource == "mic") BoundDeviceStore.setMicEnabled(prefs, true)
+        val wantBle = BoundDeviceStore.list(prefs).any { it.enabled } && hasBlePermission()
+        if (!wantMic && !wantBle) {
             prefs.edit().putBoolean("active", false).apply()
-            AllDayRecWidgetUpdater.syncNativeState(this, feedback = getString(R.string.widget_feedback_open_app_to_start))
-            stopSelfResult(startId)
+            finishUnusedStart(startId)
             return START_NOT_STICKY
         }
-        if (slicer == null) {
-            Log.i("live-record", "starting slicer")
-            startedAt = System.currentTimeMillis()
-            val cu = CaptureUploadStore.effective(prefs)
-            val deviceName = prefs.getString("device", "phone")!!
-            val uploads = ensureUploader(prefs, dir)
-            slicer = Slicer(dir, prefs.getInt("foreground", 5), prefs.getInt("background", 20), prefs.getInt("screenOff", 60), ble,
-                getSystemService(AudioManager::class.java), deviceName,
-                onPieceStart = { startMs -> RecordingToday.onActivePieceStart(startMs) },
-                onPieceHandoff = { publish -> RecordingToday.handoffPublishedPiece(dir, prefs, publish) },
-                captureGainDb = cu.phoneGainDb,
-                requestedAudioSource = cu.androidAudioSource,
-                opusBitrateBps = cu.opusBitrateBps,
-                onCaptureReady = if (!ble) { { uploads.report(deviceName, emptyMap()) } } else null).also {
-                it.foreground = foregroundApp
-                it.screenOff = !(getSystemService(POWER_SERVICE) as PowerManager).isInteractive
-                it.start()
+
+        // Stage 2: Android 14+ dynamically combines MICROPHONE | CONNECTED_DEVICE by permissions & active streams.
+        val fgError = promoteForegroundForState(wantMic = wantMic, wantBle = wantBle)
+        if (fgError != null) {
+            Log.w("live-record", "Stage 2 startForeground refused (mic=$wantMic ble=$wantBle): ${fgError.message}")
+            if (!anyActive()) {
+                prefs.edit().putBoolean("active", false).apply()
+                AllDayRecWidgetUpdater.syncNativeState(this, feedback = getString(R.string.widget_feedback_open_app_to_start))
+                stopSelfResult(startId)
+                return START_NOT_STICKY
             }
-            prefs.edit().remove("end:${prefs.getString("endDevice", "")}").remove("endDevice").apply()
-            // Capture the actual owners. A late BLE callback cannot update another recorder or its transport.
-            val recording = checkNotNull(slicer)
-            val piece = { n: Int -> recording.files += n }
-            val tag = { name: String -> recording.tag = name }
-            val report = { name: String, hw: Map<String, Any?> -> uploads.report(name, hw) }
-            if (ble && Bean.isBean(prefs.getString("bleName", null))) {
-                bean = BeanLink(this, prefs, dir, recording::sliceS, piece, tag, report).also { it.start() }
-            } else if (ble) {
-                link = BleLink(this, prefs, dir, File(RecordingAccount.external(this), "undated"),
-                    recording::sliceS, piece, tag, report).also { it.start() }
-            }
-            refresh()  // recording now, not the upload foreground() saw a moment ago
-            AllDayRecWidgetUpdater.syncNativeState(this, null)
+            return START_STICKY
         }
+
+        val uploads = ensureUploader(prefs, dir)
+        if (wantMic && hasMicPermission()) startMicLocked(prefs, dir, uploads)
+        syncDevicesLocked(prefs, dir, uploads)
+        updateActiveFlags(prefs)
+        refresh()
+        AllDayRecWidgetUpdater.syncNativeState(this, null)
         return START_STICKY
     }
 
@@ -563,12 +902,59 @@ class RecorderService : Service() {
             .also { uploader = it; it.start() }
     }
 
-    /** The microphone goes now; the queue keeps uploading, the end signal goes after its last piece (Uploader.ends). */
+    internal fun stopSingleDevice(prefs: SharedPreferences, dir: File, deviceName: String) {
+        val hadBle = bleLinks.remove(deviceName)?.also { it.stop() } != null
+        val hadBean = beanLinks.remove(deviceName)?.also { it.stop() } != null
+        if (hadBle || hadBean) {
+            prefs.edit().putLong("end:${Ble.tag(deviceName)}", System.currentTimeMillis()).apply()
+        }
+        updateActiveFlags(prefs)
+        if (anyActive()) {
+            promoteForegroundForState(wantMic = slicer != null, wantBle = bleLinks.isNotEmpty() || beanLinks.isNotEmpty())
+            refresh()
+        } else {
+            uploadOnly(prefs, dir)
+        }
+        AllDayRecWidgetUpdater.syncNativeState(this, null)
+    }
+
+    internal fun stopAllDevices(prefs: SharedPreferences, dir: File) {
+        val now = System.currentTimeMillis()
+        val edit = prefs.edit()
+        for (name in bleLinks.keys.toList()) {
+            bleLinks.remove(name)?.stop()
+            edit.putLong("end:${Ble.tag(name)}", now)
+        }
+        for (name in beanLinks.keys.toList()) {
+            beanLinks.remove(name)?.stop()
+            edit.putLong("end:${Ble.tag(name)}", now)
+        }
+        edit.apply()
+        updateActiveFlags(prefs)
+        if (anyActive()) {
+            promoteForegroundForState(wantMic = slicer != null, wantBle = false)
+            refresh()
+        } else {
+            uploadOnly(prefs, dir)
+        }
+        AllDayRecWidgetUpdater.syncNativeState(this, null)
+    }
+
+    /** Stops phone mic and all hardware links, recording per-device `end:` / `end:<tag>` markers. */
     private fun stopRecording(prefs: android.content.SharedPreferences, dir: File) {
-        val tag = slicer?.tag ?: ""  // the pieces' device: "" for the microphone's
-        prefs.edit().putBoolean("active", false).putLong("end:$tag", System.currentTimeMillis()).putString("endDevice", tag).apply()
-        link?.stop(); link = null
-        bean?.stop(); bean = null
+        val now = System.currentTimeMillis()
+        val edit = prefs.edit().putBoolean("active", false)
+        BoundDeviceStore.setMicEnabled(prefs, false)
+        if (slicer != null) edit.putLong("end:", now)
+        for (name in bleLinks.keys.toList()) {
+            bleLinks.remove(name)?.stop()
+            edit.putLong("end:${Ble.tag(name)}", now)
+        }
+        for (name in beanLinks.keys.toList()) {
+            beanLinks.remove(name)?.stop()
+            edit.putLong("end:${Ble.tag(name)}", now)
+        }
+        edit.apply()
         slicer?.stop(); slicer = null
         RecordingToday.onActivePieceStart(0L)
         AllDayRecWidgetUpdater.syncNativeState(this, null)
@@ -601,12 +987,12 @@ class RecorderService : Service() {
         if (draining === u) return
         draining = u
         Thread {
-            while (slicer == null && left() && u.running && u.target != null && u.haltedAt == 0L) Thread.sleep(2000)
+            while (!anyActive() && left() && u.running && u.target != null && u.haltedAt == 0L) Thread.sleep(2000)
             mainExecutor.execute {
                 // A queued completion can run after a stop, a new start, or a switch back to the original scope.
                 if (draining !== u || uploader !== u || activeService !== this) return@execute
                 draining = null
-                if (slicer != null || !u.running) return@execute
+                if (anyActive() || !u.running) return@execute
                 if (u.haltedAt == 0L && u.target != null && left()) {
                     uploadOnly(prefs, dir)
                     return@execute
@@ -699,11 +1085,11 @@ class RecorderService : Service() {
         return Shown(
             spec = spec,
             paused = (s["pausedUntil"] as Long? ?: 0L) > now,
-            pausable = slicer != null && s["connected"] == true &&
+            pausable = anyActive() && s["connected"] == true &&
                 (bean == null || bean?.hw?.get("recording") == true || (s["pausedUntil"] as Long? ?: 0L) > now),
             pauseS = cu.pauseS,
             marked = marked,
-            uploadingOnly = slicer == null,
+            uploadingOnly = !anyActive(),
         )
     }
 
@@ -796,26 +1182,32 @@ class RecorderService : Service() {
     private fun disconnect() {
         draining = null
         uploader?.retire(); uploader = null
-        val board = link; link = null
-        val recorder = bean; bean = null
+        val boards = bleLinks.values.toList(); bleLinks.clear()
+        val beans = beanLinks.values.toList(); beanLinks.clear()
         val capture = slicer; slicer = null
-        eachAlone({ board?.stop() }, { recorder?.stop() }, { capture?.stop() })
+        boards.forEach { eachAlone({ it.stop() }) }
+        beans.forEach { eachAlone({ it.stop() }) }
+        eachAlone({ capture?.stop() })
     }
 
     private fun retireAccount() {
-        val recording = slicer
+        val hadMic = slicer != null
+        val activeDeviceNames = bleLinks.keys.toList() + beanLinks.keys.toList()
         val prefs = RecordingAccount.prefs(this)
         disconnect()
-        if (recording != null) {
-            val tag = recording.tag.orEmpty()
-            prefs.edit().putLong("end:$tag", System.currentTimeMillis()).putString("endDevice", tag).apply()
+        if (hadMic || activeDeviceNames.isNotEmpty()) {
+            val now = System.currentTimeMillis()
+            val edit = prefs.edit()
+            if (hadMic) edit.putLong("end:", now)
+            for (name in activeDeviceNames) edit.putLong("end:${Ble.tag(name)}", now)
+            edit.apply()
         }
         background()
         if (latestStart != 0) stopSelfResult(latestStart)
     }
 
     override fun onDestroy() {
-        Log.w("live-record", "onDestroy slicer=${slicer != null}")
+        Log.w("live-record", "onDestroy mic=${slicer != null} ble=${bleLinks.size} bean=${beanLinks.size}")
         alive = false
         background()
         unregisterReceiver(screen)

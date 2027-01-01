@@ -157,7 +157,10 @@ object Ble {
         prefs: SharedPreferences,
         targetName: String,
         bonded: Boolean,
-    ): Boolean = adding && bonded && prefs.getBoolean("bleKicked", false) && prefs.getString("bleName", null) == targetName
+    ): Boolean = adding && bonded && (
+        BoundDeviceStore.find(prefs, targetName)?.kicked == true ||
+            (prefs.getBoolean("bleKicked", false) && prefs.getString("bleName", null) == targetName)
+    )
 
     /** Confirm board pairing clear only when the post-FORGET advertisement explicitly reports BOUND=0. */
     internal fun isBoardClearConfirmed(state: Int, elapsedMs: Long): Boolean =
@@ -694,9 +697,14 @@ class Nearby(private val ctx: Context) {
 @SuppressLint("MissingPermission")
 class BleLink(private val ctx: Context, private val prefs: SharedPreferences, private val chunks: File, private val undated: File,
               private val sliceS: () -> Int, private val onPiece: (Int) -> Unit,
-              private val onName: (String) -> Unit, private val report: (String, Map<String, Any?>) -> Unit) {
+              private val onName: (String) -> Unit, private val report: (String, Map<String, Any?>) -> Unit,
+              val targetName: String? = null) {
     private val events = DeviceLog.channel()
     private val uploads = RecorderService.uploader
+    private fun boundName(): String? = targetName ?: prefs.getString("bleName", null)
+    private fun boundEntry(): BoundDeviceStore.BoundDevice? = boundName()?.let { BoundDeviceStore.find(prefs, it) }
+    private fun boundAddress(): String? = boundEntry()?.address ?: prefs.getString("bleAddress", null)
+    private fun isKicked(): Boolean = boundEntry()?.kicked ?: prefs.getBoolean("bleKicked", false)
     companion object {
         // what Android reports when the link cannot be encrypted with the keys it has
         val AUTH_FAILED = setOf("GATT 5", "GATT 15", "GATT 137")
@@ -818,8 +826,8 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
 
     private fun scan() {
         val scanner = adapter.bluetoothLeScanner ?: return retry(say("bluetoothNotOn")) { scan() }
-        val bound = prefs.getString("bleName", null) ?: run { state = say("unbound"); return }
-        if (prefs.getBoolean("bleKicked", false)) { state = say("kicked"); return }
+        val bound = boundEntry()?.name ?: run { state = say("unbound"); return }
+        if (isKicked()) { state = say("kicked"); return }
         matches.clear()
         state = say("scanning", "name" to bound)
         // filtered by service: unfiltered scans are paused while the screen is off
@@ -831,14 +839,14 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     private val scanCb = object : ScanCallback() {
         override fun onScanResult(type: Int, r: ScanResult) {
             val name = Ble.fullName(r) ?: return
-            if (name != prefs.getString("bleName", null)) return
+            if (name != boundName()) return
             val st = Ble.state(r)
             advertisement = r.scanRecord?.getManufacturerSpecificData(0xFFFF)
             if (!matches.add(r.device.address) || matches.size != 1) return
             main.postDelayed({
                 adapter.bluetoothLeScanner?.stopScan(this)
                 if (!on || gatt != null) return@postDelayed
-                if (matches.size != 1 || !r.isConnectable || prefs.getString("bleAddress", null) != r.device.address)
+                if (matches.size != 1 || !r.isConnectable || boundAddress() != r.device.address)
                     return@postDelayed retry(say("away")) { scan() }
                 Thread {
                     try {
@@ -855,8 +863,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                             Ble.runCancellableHandoff(
                                 post = { task -> main.post(task) },
                                 run = {
-                                    if (on && gatt == null && access.valid() && prefs.getString("bleName", null) == name &&
-                                        prefs.getString("bleAddress", null) == access.address) {
+                                    if (on && gatt == null && access.valid() && BoundDeviceStore.contains(prefs, name, access.address)) {
                                         permit = access
                                         connect(r.device, false)
                                     } else access.close()
@@ -923,7 +930,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         if (!Ble.fullName(device)) return "device_not_supported" to null
         val bound = gatt ?: return "device_not_connected" to null
         fun ready() = authorized() && on && gatt === bound && state["code"] == "connected" && hw["name"] == device &&
-            prefs.getString("bleName", null) == device
+            boundName() == device && BoundDeviceStore.contains(prefs, device)
         if (!ready()) return "device_not_connected" to null
         if (!commandBusy.compareAndSet(false, true)) return "busy" to null
         val end = android.os.SystemClock.elapsedRealtime() + timeout.coerceIn(1000, 30000)
@@ -1197,8 +1204,10 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     /** The recorder no longer knows this phone: no pairing behind the person's back, no reconnecting. */
     private fun kicked(g: BluetoothGatt, why: String) {
         Log.w("live-record", "ble kicked: $why")
-        prefs.edit().putBoolean("bleKicked", true).apply()
-        events.app(Ble.tag(prefs.getString("bleName", null) ?: g.device.address), "kicked", "录音设备不再认这台手机（$why），不再重连", "error")
+        val target = boundName()
+        if (target != null) BoundDeviceStore.update(prefs, target) { it.copy(kicked = true) }
+        else prefs.edit().putBoolean("bleKicked", true).apply()
+        events.app(Ble.tag(target ?: g.device.address), "kicked", "录音设备不再认这台手机（$why），不再重连", "error")
         state = say("kicked")
         g.disconnect()
     }
@@ -1221,7 +1230,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     fun find(seconds: Int, logNotConnected: Boolean = true): String? {
         val t0 = android.os.SystemClock.elapsedRealtime()
         val secInt = seconds.coerceIn(0, 60)
-        val target = prefs.getString("bleName", null) ?: mirrorName.takeIf { it.isNotEmpty() }
+        val target = boundName() ?: mirrorName.takeIf { it.isNotEmpty() }
         if (!authorized()) {
             if (logNotConnected) Ble.logFind("bound", target, secInt, 0L, "notConnected", events)
             return "notConnected"
@@ -1301,7 +1310,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         val done = CompletableFuture<Map<String, Any>>()
         jobs.put { g, m ->
             fun ready() = authorized() && on && g === bound && gatt === g && state["code"] == "connected" &&
-                Ble.fullName(device) && hw["name"] == device && prefs.getString("bleName", null) == device
+                Ble.fullName(device) && hw["name"] == device && boundName() == device && BoundDeviceStore.contains(prefs, device)
             fun valid() = ready() && android.os.SystemClock.elapsedRealtime() < deadline
             try {
                 if (!valid()) { done.complete(error("device_not_connected")); return@put }
@@ -1454,16 +1463,20 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 else try { String(read(g, Ble.DIS, software)) } catch (e: Exception) { null }
             val boot = Dfu.bootVersion(revision) ?: Dfu.bootVersion(h["fw"] as? String)
             val otaTransport = Ble.detectOtaTransport(g)
-            prefs.edit()
-                .putString("bleBoot", boot)
-                .putString("bleBootAddress", g.device.address)
-                .putString("bleOtaTransport", otaTransport)
-                .putString("bleOtaTransportAddress", g.device.address)
-                .apply()
+            BoundDeviceStore.update(prefs, name) {
+                it.copy(
+                    bootloader = boot,
+                    bootAddress = g.device.address,
+                    otaTransport = otaTransport,
+                    otaTransportAddress = g.device.address,
+                )
+            }
         }
         h.putAll(Ble.rawStatus(raw, advertisement))
         hw = h
-        prefs.edit().putString("bleModel", h["model"] as String?).putString("bleFw", h["fw"] as String?).apply()  // for an update later
+        BoundDeviceStore.update(prefs, name) {
+            it.copy(model = h["model"] as String?, fw = h["fw"] as String?)
+        }  // for an update later
         Dfu.back(h["fw"] as String?)  // the first status after an update, for its log
         report(Ble.tag(name), h - "name")
         return s
@@ -1809,7 +1822,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 // a pairing that did not finish (a dialog left alone) waits a little; unbound or kicked: no reconnecting
                 val wait = if (pairingFailed) 30_000L else 0L
                 pairingFailed = false
-                if (on && prefs.getString("bleName", null) != null && !prefs.getBoolean("bleKicked", false))
+                if (on && boundEntry() != null && !isKicked())
                     main.postDelayed({ if (on) scan() }, wait)
             }
         }

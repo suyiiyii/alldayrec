@@ -101,18 +101,27 @@ extension _BridgeControls on _HomeState {
         fail();
       }
       if (source == 'bean' && (summary['connected'] != true || device == null)) fail('device_not_connected');
-      if (source != summary['source'] || (source == 'phone') == ble) {
+      final bothActive = s['source'] == 'both';
+      if (!bothActive && (source != summary['source'] || (source == 'phone') == ble)) {
         fail('device_not_supported');
       }
       if (args.containsKey('seconds') && (action != 'pause' || seconds is! int || seconds < 1 || seconds > 86400)) {
         fail();
       }
       if (source == 'phone') {
-        if (action == 'pause' && s['running'] != true) fail('busy');
+        final hasDevices = boundDeviceList(s).isNotEmpty;
+        final micRunning = hasDevices ? micStatusMap(s)['running'] == true : s['running'] == true;
+        if (action == 'pause' && !micRunning) fail('busy');
         await commit();
         if (action == 'pause' || action == 'stop') {
-          await _stop();
-          if (!current() || (await Recorder.status())['running'] == true) {
+          if (hasDevices) {
+            await _stopMic();
+          } else {
+            await _stop();
+          }
+          final after = await Recorder.status();
+          final stillRunning = hasDevices ? micStatusMap(after)['running'] == true : after['running'] == true;
+          if (!current() || stillRunning) {
             fail('busy');
           }
           if (action == 'pause' && await trusted()) {
@@ -120,17 +129,24 @@ extension _BridgeControls on _HomeState {
             _micPauseUntil = DateTime.now().add(duration).millisecondsSinceEpoch;
             _micPause = Timer(duration, () {
               _micPause = null;
-              if (current() && !ble && !running) {
-                _start(checkPermission: false).ignore();
+              if (current() && !_micRunning) {
+                if (hasDevices) {
+                  _startMic(checkPermission: false).ignore();
+                } else if (!ble && !running) {
+                  _start(checkPermission: false).ignore();
+                }
               }
             });
           }
-        } else if (s['running'] != true) {
-          final error = await _start(shortcut: true, trusted: trusted);
+        } else if (!micRunning) {
+          final error = hasDevices
+              ? await _startMic(shortcut: true, trusted: trusted)
+              : await _start(shortcut: true, trusted: trusted);
           if (error != null) fail('permission_denied');
           // Android starts a foreground service asynchronously.
           for (var tries = 0; tries < 30 && current(); tries++) {
-            if ((await Recorder.status())['running'] == true) break;
+            final after = await Recorder.status();
+            if (hasDevices ? micStatusMap(after)['running'] == true : after['running'] == true) break;
             await Future<void>.delayed(const Duration(milliseconds: 100));
           }
         }

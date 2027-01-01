@@ -16,8 +16,17 @@ import WidgetKit
 
 enum Recorder {
   static var slicer: Slicer?
-  static var link: BleLink?  // the BLE recorder, when it is the source instead of the microphone
-  static var bean: BeanLink?  // or a D3200 recorder bean (Bean.swift)
+  /// Concurrent hardware links keyed by bound device name (`LR-...` or `D3200-...`).
+  static var bleLinks: [String: BleLink] = [:]
+  static var beanLinks: [String: BeanLink] = [:]
+  /// Backwards-compatible primary LR / bean link accessors.
+  static var link: BleLink? {
+    bleLinks.values.first { $0.authorized && $0.state["code"] as? String == "connected" } ?? bleLinks.values.first
+  }
+  static var bean: BeanLink? {
+    beanLinks.values.first { $0.connected } ?? beanLinks.values.first
+  }
+  static var anyActive: Bool { slicer != nil || !bleLinks.isEmpty || !beanLinks.isEmpty }
   static var nearby: Nearby?  // the add-recorder page's scan, while it is open
   static var probe: CBCentralManager?  // whether Bluetooth is on, for that page
   @Shared static var uploader: Uploader? = nil
@@ -108,7 +117,7 @@ enum Recorder {
       WidgetCenter.shared.reloadAllTimelines()
       queue.revoke()
       uploader?.cancel()
-      if slicer != nil || link != nil || bean != nil { stop() }
+      if anyActive { stop() }
       uploader = nil
       cancelMicRecoveryRetry()
       micRecoveryPending = false
@@ -175,6 +184,56 @@ enum Recorder {
             DispatchQueue.main.async { result(true) }
           } catch { DispatchQueue.main.async { result(false) } }
         }
+      case "startMic":
+        guard UploadTarget(a["server"] as? String, a["token"] as? String) != nil else {
+          result(FlutterError(code: "connectionRequired", message: nil, details: nil)); return
+        }
+        result(startMic(a).map { FlutterError(code: "start", message: $0, details: nil) })
+      case "stopMic":
+        stopMic()
+        result(nil)
+      case "stopDevice":
+        guard let dev = a["device"] as? String, !dev.isEmpty else {
+          result(FlutterError(code: "invalid_params", message: nil, details: nil)); return
+        }
+        stopDevice(dev)
+        result(nil)
+      case "setDeviceEnabled":
+        guard let dev = a["device"] as? String, !dev.isEmpty, let enabled = a["enabled"] as? Bool else {
+          result(FlutterError(code: "invalid_params", message: nil, details: nil)); return
+        }
+        guard BoundDeviceStore.find(defaults, name: dev) != nil else {
+          result(FlutterError(code: "permission_denied", message: nil, details: nil)); return
+        }
+        if enabled {
+          if a["server"] != nil { selectAccount(a, resumeQueue: false) }
+          guard hasCredentials else {
+            result(FlutterError(code: "connectionRequired", message: nil, details: nil)); return
+          }
+          if let fg = a["foreground"] as? Int, let bg = a["background"] as? Int {
+            slices(["foreground": fg, "background": bg])
+          }
+          if let dn = a["deviceName"] as? String, !dn.isEmpty { defaults.set(dn, forKey: "device") }
+          BoundDeviceStore.setEnabled(defaults, name: dev, enabled: true)
+          syncDevices()
+        } else {
+          BoundDeviceStore.setEnabled(defaults, name: dev, enabled: false)
+          stopDevice(dev)
+        }
+        result(nil)
+      case "syncDevices":
+        if a["server"] != nil {
+          guard UploadTarget(a["server"] as? String, a["token"] as? String) != nil else {
+            result(FlutterError(code: "connectionRequired", message: nil, details: nil)); return
+          }
+          selectAccount(a, resumeQueue: false)
+        }
+        if let dn = a["device"] as? String, !dn.isEmpty { defaults.set(dn, forKey: "device") }
+        if let fg = a["foreground"] as? Int, let bg = a["background"] as? Int {
+          slices(["foreground": fg, "background": bg])
+        }
+        syncDevices()
+        result(nil)
       case "start":
         guard UploadTarget(a["server"] as? String, a["token"] as? String) != nil else {
           result(FlutterError(code: "connectionRequired", message: nil, details: nil)); return
@@ -197,9 +256,12 @@ enum Recorder {
       case "takeLink":
         result(DeepLink.take())  // a Live Activity tap before Flutter was ready
       case "progress":  // the device page's 0.05 s poll from the tap to the fast transfer's end: status() lists the upload queue
-        let b = bean, step = b?.wifiStep
+        let target = a["device"] as? String
+        let b = target.flatMap { !$0.isEmpty ? beanLinks[$0] : nil } ?? bean
+        let step = b?.wifiStep
         result(["wifi": step != nil && step?["step"] as? String != "done", "wifiStep": step ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(),
-                "syncDone": b?.syncDoneKb ?? 0, "syncTotal": b?.syncTotalKb ?? 0, "sync": b?.ledger ?? NSNull()] as [String: Any])
+                "syncDone": b?.syncDoneKb ?? 0, "syncTotal": b?.syncTotalKb ?? 0, "sync": b?.ledger ?? NSNull(),
+                "wifiBusyOther": b.map { BeanWifiMutex.isBusyFor($0.name) } ?? false] as [String: Any])
       case "open":  // a link out of the server's pages, the privacy policy: Safari
         guard let s = a["url"] as? String, let u = URL(string: s) else { return result(false) }
         UIApplication.shared.open(u, options: [:]) { ok in result(ok) }
@@ -262,9 +324,20 @@ enum Recorder {
         }
         if #available(iOS 17.0, *) { Glance.requestTick(urgent: true) }
         result(nil)
-      case "recorder":  // the bound BLE recorder, what it last said, and how a firmware update goes
-        result(["name": defaults.string(forKey: "bleName") ?? NSNull(), "model": defaults.string(forKey: "bleModel") ?? NSNull(),
-                "fw": defaults.string(forKey: "bleFw") ?? NSNull(), "otaTransport": defaults.string(forKey: "bleOtaTransport") ?? NSNull(), "dfu": Dfu.state ?? NSNull(), "kicked": defaults.bool(forKey: "bleKicked")] as [String: Any])
+      case "recorder":  // bound BLE recorders, what each last said, and how a firmware update goes
+        let devices = BoundDeviceStore.list(defaults)
+        let target = a["device"] as? String
+        let dev = target.flatMap { t in devices.first { $0.name == t } }
+          ?? devices.first { $0.enabled }
+          ?? devices.first
+        result(["name": dev?.name ?? defaults.string(forKey: "bleName") ?? NSNull(),
+                "model": dev?.model ?? defaults.string(forKey: "bleModel") ?? NSNull(),
+                "fw": dev?.fw ?? defaults.string(forKey: "bleFw") ?? NSNull(),
+                "otaTransport": dev?.otaTransport ?? defaults.string(forKey: "bleOtaTransport") ?? NSNull(),
+                "dfu": Dfu.state ?? NSNull(),
+                "kicked": dev?.kicked ?? defaults.bool(forKey: "bleKicked"),
+                "devices": devices.map { $0.toFlutterMap() },
+                "maxDevices": BoundDeviceStore.maxDevices] as [String: Any])
       case "permissions":  // what adding a recorder asks for: on iOS only Bluetooth (no notification, no battery setting)
         let ok = CBManager.authorization == .allowedAlways
         if ok && probe == nil { probe = CBCentralManager(delegate: nil, queue: nil, options: [CBCentralManagerOptionShowPowerAlertKey: false]) }
@@ -287,11 +360,14 @@ enum Recorder {
         let addr = a["address"] as? String
         let name = a["name"] as? String
         let sec = max(0, min(60, a["seconds"] as? Int ?? 5))
-        let boundName = defaults.string(forKey: "bleName")
-        let boundId = defaults.string(forKey: "bleId")
-        let isBound = (addr == nil && name == nil) || (addr != nil && addr == boundId) || (name != nil && name == boundName)
+        let boundDevices = BoundDeviceStore.list(defaults)
+        let matched = boundDevices.first { (name != nil && $0.name == name) || (addr != nil && $0.address == addr) }
+          ?? (addr == nil && name == nil ? boundDevices.first : nil)
+        let boundName = matched?.name ?? defaults.string(forKey: "bleName")
+        let isBound = matched != nil
+        let activeLink = matched.flatMap { bleLinks[$0.name] } ?? link
         let scan = nearby
-        if isBound, let l = link {
+        if isBound, let l = activeLink {
           let canFallback = addr != nil && scan != nil
           Thread.detachNewThread {
             let err = l.find(sec, logNotConnected: !canFallback)
@@ -323,6 +399,9 @@ enum Recorder {
         guard let name = a["name"] as? String, let addr = a["address"] as? String,
               a["force"] as? Bool != true, scan != nil, a["confirmed"] as? Bool == true
         else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
+        guard BoundDeviceStore.canAdd(p, name: name) else {
+          return result(FlutterError(code: "deviceLimitReached", message: nil, details: ["max": BoundDeviceStore.maxDevices]))
+        }
         Thread.detachNewThread {
           do {
             try Ownership.perform(p, name, addr, scan: scan, select: true)
@@ -330,13 +409,17 @@ enum Recorder {
               guard p === defaults else { return result(FlutterError(code: "cancelled", message: nil, details: nil)) }
               result(nil)
             }
-          } catch { DispatchQueue.main.async { result(FlutterError(code: "permission_denied", message: nil, details: nil)) } }
+          } catch BoundDeviceError.deviceLimitReached(let max) {
+            DispatchQueue.main.async { result(FlutterError(code: "deviceLimitReached", message: nil, details: ["max": max])) }
+          } catch {
+            DispatchQueue.main.async { result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
+          }
         }
       case "repair":
         guard let name = a["name"] as? String, let address = a["address"] as? String else {
           return result(FlutterError(code: "repairNotFound", message: nil, details: nil))
         }
-        guard let l = link else {
+        guard let l = bleLinks[name] ?? link else {
           return result(FlutterError(code: "notStarted", message: nil, details: nil))
         }
         if let err = l.repair(id: address, name: name) {
@@ -356,10 +439,10 @@ enum Recorder {
         guard let payload = (a["payload"] as? FlutterStandardTypedData)?.data, payload.count <= 240 else {
           return result(FlutterError(code: "invalid_params", message: nil, details: nil))
         }
-        guard let device = a["device"] as? String, Ble.isFull(device), bean == nil else {
+        guard let device = a["device"] as? String, Ble.isFull(device), !Bean.isBean(device) else {
           return result(FlutterError(code: "device_not_supported", message: nil, details: nil))
         }
-        guard let board = link else { return result(FlutterError(code: "device_not_connected", message: nil, details: nil)) }
+        guard let board = bleLinks[device] ?? link else { return result(FlutterError(code: "device_not_connected", message: nil, details: nil)) }
         let expect = a["expect"] as? Bool ?? true, timeout = a["timeout"] as? Int ?? 10000
         Thread.detachNewThread {
           let (error, reply) = board.command(device, op, payload, expect, timeout)
@@ -369,39 +452,55 @@ enum Recorder {
           }
         }
       case "boardAction":
-        guard let board = link else { return result(FlutterError(code: "device_not_connected", message: nil, details: nil)) }
         let device = a["device"] as? String ?? "", action = a["action"] as? String ?? ""
+        guard let board = bleLinks[device] ?? link else { return result(FlutterError(code: "device_not_connected", message: nil, details: nil)) }
         Thread.detachNewThread {
           let response = board.boardAction(device, action, a)
           DispatchQueue.main.async { result(response) }
         }
       case "unbind", "local_remove":
-        let p = defaults, board = link, clear = call.method == "unbind"
+        let p = defaults, clear = call.method == "unbind"
+        guard let name = a["device"] as? String, BoundDeviceStore.find(p, name: name) != nil else {
+          return result(FlutterError(code: "permission_denied", message: nil, details: nil))
+        }
+        let board = bleLinks[name]
         let verified = board?.managedClear == true
         let expected = a["session"] as? String
-        guard let name = p.string(forKey: "bleName"), name == a["device"] as? String,
-              !clear || (board?.authorized == true && expected.map { board?.matchesSession($0) == true } == true)
-        else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
+        guard !clear || (board?.authorized == true && expected.map { board?.matchesSession($0) == true } == true) else {
+          return result(FlutterError(code: "permission_denied", message: nil, details: nil))
+        }
         Thread.detachNewThread {
           let ok = !clear || board?.forgetAll(expected) == true
           DispatchQueue.main.async {
-            guard ok, defaults === p, name == p.string(forKey: "bleName") else {
+            guard ok, defaults === p, BoundDeviceStore.find(p, name: name) != nil else {
               let failure = board?.clearing == true ? "uncertain" : "permission_denied"
               return result(FlutterError(code: ok ? "cancelled" : failure, message: nil, details: nil))
             }
-            if link != nil || bean != nil { stop() }
-            for k in ["bleName", "bleId", "bleModel", "bleFw", "bleOtaTransport"] { p.removeObject(forKey: k) }
-            p.set("mic", forKey: "source")
+            stopDevice(name)
+            BoundDeviceStore.remove(p, name: name)
+            if BoundDeviceStore.list(p).isEmpty { p.set("mic", forKey: "source") }
+            syncWidgetRecordingState(feedback: nil)
             if clear { result(verified ? "verified" : "legacy") } else { result(true) }
           }
         }
       case "listen":  // the recorder's sound played on this phone as it comes (Listen.swift), or not; off when the app leaves the front
         let on = a["on"] as? Bool ?? false
-        guard let l = link else { return result(on ? FlutterError(code: "notStarted", message: nil, details: nil) : nil) }
+        let target = a["device"] as? String
+        guard let l = target.flatMap({ !$0.isEmpty ? bleLinks[$0] : nil }) ?? link else {
+          return result(on ? FlutterError(code: "notStarted", message: nil, details: nil) : nil)
+        }
         do { try l.listen(on); result(nil) } catch { result(FlutterError(code: "listen", message: error.localizedDescription, details: nil)) }
       case "beanWifi":  // the bean's Wi-Fi fast transfer, by hand (#431): its session takes it before the next transfer
-        guard let b = bean else { return result(FlutterError(code: "notStarted", message: nil, details: nil)) }
+        let target = a["device"] as? String
+        guard let b = target.flatMap({ !$0.isEmpty ? beanLinks[$0] : nil }) ?? bean else {
+          return result(FlutterError(code: "notStarted", message: nil, details: nil))
+        }
         guard b.connected else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
+        if BeanWifiMutex.isBusyFor(b.name) {
+          DeviceLog.app(b.name, "bean_wifi_ask", "要 Wi-Fi 快传（手动）：另一台设备正在快传", level: "warn",
+                        fields: ["holder": BeanWifiMutex.holder() ?? NSNull()])
+          return result("busy")
+        }
         b.wifiWanted = true  // while the bean records BeanSync logs bean_wifi_skip and goes on over BLE
         b.wifiStep = ["step": "asked"]  // until BeanSync's loop takes it: a BLE transfer under way stops first
         let vpn = BeanWifi.vpn()  // Shadowrocket's tunnel can take the socket (11-08): say so at the tap
@@ -410,10 +509,16 @@ enum Recorder {
                       fields: ["vpn": vpn, "recording": recording])
         result(recording ? "recording" : vpn ? "vpn" : "ok")
       case "beanSlowReconnect":  // manual BLE 0.67x slow-mode teardown + 15–25 s delayed reconnect
-        guard let b = bean else { return result(FlutterError(code: "notStarted", message: nil, details: nil)) }
+        let target = a["device"] as? String
+        guard let b = target.flatMap({ !$0.isEmpty ? beanLinks[$0] : nil }) ?? bean else {
+          return result(FlutterError(code: "notStarted", message: nil, details: nil))
+        }
         result(b.askSlowReconnect())
       case "beanControl":
-        guard let b = bean, b.connected else { return result(FlutterError(code: "notConnected", message: nil, details: nil)) }
+        let target = a["device"] as? String
+        guard let b = target.flatMap({ !$0.isEmpty ? beanLinks[$0] : nil }) ?? bean, b.connected else {
+          return result(FlutterError(code: "notConnected", message: nil, details: nil))
+        }
         let action: BeanSync.Action
         switch a["action"] as? String {
         case "start": action = .start
@@ -429,8 +534,8 @@ enum Recorder {
           }
         }
         if !accepted { result(FlutterError(code: "beanControlFailed", message: nil, details: nil)) }
-      case "pause":  // the connected recorder (an LR board or a bean) keeps nothing for s seconds (0: records again)
-        let ok = pause(a["s"] as? Int ?? 0)
+      case "pause":  // a connected recorder (an LR board or a bean) keeps nothing for s seconds (0: records again)
+        let ok = pause(a["s"] as? Int ?? 0, device: a["device"] as? String)
         if #available(iOS 17.0, *), ok { Glance.requestTick(urgent: true) }
         result(ok ? nil : FlutterError(code: "notConnected", message: nil, details: nil))
       case "glance":  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too
@@ -490,21 +595,33 @@ enum Recorder {
       case "pushTokens":
         if #available(iOS 17.0, *) { result(Glance.cachedPushTokens()) } else { result([]) }
       case "prepareDfu":
-        guard link?.prepareDfu() == true else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
+        let target = a["device"] as? String
+        let l = target.flatMap { !$0.isEmpty ? bleLinks[$0] : nil } ?? link
+        guard l?.prepareDfu() == true else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
         result(nil)
       case "dfu":  // a package from the server for `model`: only onto a recorder that said it is that model (DfuRun.swift, SmpRun.swift)
-        let zip = (a["zip"] as? FlutterStandardTypedData)?.data ?? Data(), id = defaults.string(forKey: "bleId")
+        let zip = (a["zip"] as? FlutterStandardTypedData)?.data ?? Data()
+        let target = a["device"] as? String
+        let boundDev = target.flatMap { !$0.isEmpty ? BoundDeviceStore.find(defaults, name: $0) : nil }
+          ?? BoundDeviceStore.list(defaults).first { !$0.isBean }
+        let devName = boundDev?.name ?? defaults.string(forKey: "bleName")
+        let id = (boundDev?.address.isEmpty == false ? boundDev?.address : nil) ?? defaults.string(forKey: "bleId")
+        let model = boundDev?.model ?? defaults.string(forKey: "bleModel")
+        let fw = boundDev?.fw ?? defaults.string(forKey: "bleFw")
+        let ota = boundDev?.otaTransport ?? defaults.string(forKey: "bleOtaTransport")
         let allowLowBattery = a["allowLowBattery"] as? Bool == true
-        if let no = Dfu.refusal(want: a["model"] as? String, model: defaults.string(forKey: "bleModel"), id: id,
-                                linked: slicer != nil || link != nil || bean != nil, sha256: Dfu.sha256(zip), expected: a["sha256"] as? String,
-                                version: a["version"] as? String, running: defaults.string(forKey: "bleFw"),
-                                transport: a["transport"] as? String, otaTransport: defaults.string(forKey: "bleOtaTransport"),
+        let isLinked = devName.map { bleLinks[$0] != nil } ?? (link != nil)
+        if let no = Dfu.refusal(want: a["model"] as? String, model: model, id: id,
+                                linked: isLinked, sha256: Dfu.sha256(zip), expected: a["sha256"] as? String,
+                                version: a["version"] as? String, running: fw,
+                                transport: a["transport"] as? String, otaTransport: ota,
                                 battery: a["battery"] as? Int, mv: a["mv"] as? Int, charge: a["charge"] as? String,
                                 allowLowBattery: allowLowBattery) {
           return result(FlutterError(code: no["code"] as! String, message: nil, details: no))
         }
-        guard Ownership.takeDfu() else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
-        Dfu.log = DfuLog(device: Ble.tag(defaults.string(forKey: "bleName") ?? id!), from: defaults.string(forKey: "bleFw"),
+        guard Ownership.takeDfu(deviceName: devName) else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
+        Dfu.activeDeviceName = devName
+        Dfu.log = DfuLog(device: Ble.tag(devName ?? id!), from: fw,
                          to: a["version"] as? String ?? "?", bytes: zip.count, sha256: a["sha256"] as? String ?? "",
                          battery: a["battery"] as? Int, allowLowBattery: allowLowBattery)
         do {
@@ -516,6 +633,7 @@ enum Recorder {
           }
           result(nil)
         } catch {
+          Dfu.activeDeviceName = nil
           Ownership.finishDfu()
           Dfu.log?.fail(nil, "固件包打不开：\(error)")
           result(FlutterError(code: error as? SmpError == .transport ? "transportMismatch" : "zip", message: "\(error)", details: nil))
@@ -563,33 +681,113 @@ enum Recorder {
 
   static func status() -> [String: Any] {
     let q = Uploader.files(dir)
-    let bytes = q.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+    let fileSize: (URL) -> Int = { (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 }
+    let bytes = q.reduce(0) { $0 + fileSize($1) }
+    let boundDevices = BoundDeviceStore.list(defaults)
+    let wifiHolder = BeanWifiMutex.holder()
+    let micPieces = q.filter { Store.piece($0)?.device == nil }
+    let micRunning = slicer != nil
+    let micMap: [String: Any] = [
+      "enabled": BoundDeviceStore.isMicEnabled(defaults),
+      "running": micRunning,
+      "files": slicer?.files ?? NSNull(),
+      "slice": slicer?.sliceS() ?? NSNull(),
+      "micQuietMs": slicer?.micQuietMs ?? 0,
+      "error": slicer?.error ?? NSNull(),
+      "retrying": (slicer?.isRetrying ?? false) || micRecoveryRetry.active,
+      "recovery": micRecovery ?? NSNull(),
+      "pending": micPieces.count,
+      "pendingBytes": micPieces.reduce(0) { $0 + fileSize($1) },
+      "oldest": micPieces.first.flatMap { Store.piece($0)?.start } ?? NSNull(),
+    ]
+
+    var order: [String] = []
+    var seen = Set<String>()
+    for d in boundDevices where seen.insert(d.name).inserted { order.append(d.name) }
+    for name in bleLinks.keys.sorted() where seen.insert(name).inserted { order.append(name) }
+    for name in beanLinks.keys.sorted() where seen.insert(name).inserted { order.append(name) }
+
+    let devicesList: [[String: Any]] = order.map { name in
+      let meta = boundDevices.first { $0.name == name }
+      let l = bleLinks[name], b = beanLinks[name]
+      let isBean = meta?.isBean ?? (b != nil || Bean.isBean(name))
+      let tag = Ble.tag(name)
+      let devPieces = q.filter { let d = Store.piece($0)?.device; return d == tag || d == name }
+      let devConnected = (l?.authorized == true && l?.state["code"] as? String == "connected") || (b?.connected == true)
+      return [
+        "name": name,
+        "address": meta?.address ?? "",
+        "kind": meta?.kind ?? (isBean ? BoundDeviceStore.kindBean : BoundDeviceStore.kindLr),
+        "enabled": meta?.enabled ?? (l != nil || b != nil),
+        "model": meta?.model ?? (l?.hw["model"] as? String) ?? NSNull(),
+        "fw": meta?.fw ?? (l?.hw["fw"] as? String) ?? NSNull(),
+        "otaTransport": meta?.otaTransport ?? NSNull(),
+        "kicked": meta?.kicked ?? false,
+        "running": l != nil || b != nil,
+        "connected": devConnected,
+        "link": l?.state ?? b?.state ?? NSNull(),
+        "repairCandidate": l?.repairCandidate ?? NSNull(),
+        "hw": l?.hw ?? b?.hw ?? NSNull(),
+        "bleSlow": b?.bleSlow ?? NSNull(),
+        "sync": l?.ledger ?? b?.ledger ?? NSNull(),
+        "syncDone": l?.syncDoneKb ?? b?.syncDoneKb ?? NSNull(),
+        "syncTotal": l?.syncTotalKb ?? b?.syncTotalKb ?? NSNull(),
+        "syncLive": l?.syncLiveKb ?? NSNull(),
+        "lastSync": l?.syncNote ?? NSNull(),
+        "wifiNote": b?.wifiNote ?? NSNull(),
+        "wifiStep": b?.wifiStep ?? NSNull(),
+        "wifiBusyOther": isBean && wifiHolder != nil && wifiHolder != name,
+        "pausedUntil": l?.pausedUntil ?? b?.pausedUntil ?? NSNull(),
+        "listen": l?.listening?.lines ?? NSNull(),
+        "pending": devPieces.count,
+        "pendingBytes": devPieces.reduce(0) { $0 + fileSize($1) },
+        "oldest": devPieces.first.flatMap { Store.piece($0)?.start } ?? NSNull(),
+      ]
+    }
+
+    let primaryDev = devicesList.first { $0["connected"] as? Bool == true }
+      ?? devicesList.first { $0["running"] as? Bool == true }
+    let hwRunning = !bleLinks.isEmpty || !beanLinks.isEmpty
+    let running = micRunning || hwRunning
+    let source: String? = !running ? nil : (micRunning && !hwRunning ? "mic" : (!micRunning && hwRunning ? "ble" : "both"))
     let l = link, b = bean
-    return ["micQuietMs": slicer?.micQuietMs ?? 0, "running": slicer != nil || l != nil || b != nil, "uploading": uploader != nil && !q.isEmpty, "files": slicer?.files ?? l?.files ?? b?.files ?? NSNull(),
-            "slice": slicer?.sliceS() ?? (l != nil || b != nil ? sliceS() : nil) ?? NSNull(), "error": slicer?.error ?? NSNull(), "sent": uploader?.sent ?? NSNull(),
+
+    return ["micQuietMs": slicer?.micQuietMs ?? 0, "running": running, "uploading": uploader != nil && !q.isEmpty,
+            "files": slicer?.files ?? l?.files ?? b?.files ?? NSNull(),
+            "slice": slicer?.sliceS() ?? (hwRunning ? sliceS() : nil) ?? NSNull(), "error": slicer?.error ?? NSNull(),
+            "sent": uploader?.sent ?? NSNull(),
             "pending": q.count, "pendingBytes": bytes, "oldest": q.first.flatMap { Store.piece($0)?.start } ?? NSNull(),
             "note": uploader?.note ?? NSNull(), "interruptedAt": interruptedAt ?? NSNull(),
             "micRetrying": (slicer?.isRetrying ?? false) || micRecoveryRetry.active,
             "micRecovery": micRecovery ?? NSNull(),
             "uploadFails": uploader?.uploadFails ?? 0, "uploadHaltedAt": uploader?.haltedAt ?? 0,
-            "source": (slicer != nil ? "mic" : l != nil || b != nil ? "ble" : nil) ?? NSNull(), "link": l?.state ?? b?.state ?? NSNull(),
-            "repairCandidate": l?.repairCandidate ?? NSNull(),
-            "connected": l?.authorized == true && l?.state["code"] as? String == "connected" || b?.connected == true, "tag": l?.tag ?? b?.name ?? NSNull(),
-            "hw": l?.hw ?? b?.hw ?? NSNull(), "bleSlow": b?.bleSlow ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(), "wifiStep": b?.wifiStep ?? NSNull(), "lastSync": l?.syncNote ?? NSNull(),
-            "syncDone": l?.syncDoneKb ?? b?.syncDoneKb ?? NSNull(), "syncTotal": l?.syncTotalKb ?? b?.syncTotalKb ?? NSNull(), "syncLive": l?.syncLiveKb ?? NSNull(), "sync": l?.ledger ?? b?.ledger ?? NSNull(), "pausedUntil": l?.pausedUntil ?? b?.pausedUntil ?? NSNull(),
-            "dfu": Dfu.state ?? NSNull(), "dfuBusy": Dfu.busy, "listen": l?.listening?.lines ?? NSNull(),
+            "source": source ?? NSNull(), "link": primaryDev?["link"] ?? NSNull(),
+            "repairCandidate": primaryDev?["repairCandidate"] ?? NSNull(),
+            "connected": primaryDev?["connected"] as? Bool ?? false,
+            "tag": (primaryDev?["name"] as? String).map(Ble.tag) ?? NSNull(),
+            "hw": primaryDev?["hw"] ?? NSNull(), "bleSlow": primaryDev?["bleSlow"] ?? NSNull(),
+            "wifiNote": primaryDev?["wifiNote"] ?? NSNull(), "wifiStep": primaryDev?["wifiStep"] ?? NSNull(),
+            "wifiHolder": wifiHolder ?? NSNull(), "lastSync": primaryDev?["lastSync"] ?? NSNull(),
+            "syncDone": primaryDev?["syncDone"] ?? NSNull(), "syncTotal": primaryDev?["syncTotal"] ?? NSNull(),
+            "syncLive": primaryDev?["syncLive"] ?? NSNull(), "sync": primaryDev?["sync"] ?? NSNull(),
+            "pausedUntil": primaryDev?["pausedUntil"] ?? NSNull(),
+            "dfu": Dfu.state ?? NSNull(), "dfuBusy": Dfu.busy, "listen": primaryDev?["listen"] ?? NSNull(),
+            "mic": micMap, "devices": devicesList, "maxDevices": BoundDeviceStore.maxDevices,
             "todayS": RecordingToday.seconds(now: now(), queue: dir, archive: archiveURL(), prefs: defaults),
             "captureUpload": CaptureUploadStore.statusReport(defaults, activeCapture: activeCaptureParams)]
   }
 
-  /// 暂停 the connected recorder for `s` seconds (0: go on now): an LR board, or a bean (BeanLink.pause); false: none
-  /// to pause (the microphone, nothing connected).
-  @discardableResult static func pause(_ s: Int) -> Bool {
-    let ok: Bool
-    if let l = link { ok = (try? l.pause(s)) != nil }
-    else if let b = bean { ok = b.control(s == 0 ? .resume : .pause(s)) }  // not connected: the ask would wait for its next session
-    else { ok = false }
-    return ok
+  /// 暂停 a connected recorder for `s` seconds (0: go on now): targets `device` when specified, else the primary
+  /// connected LR board or bean; false: none connected to pause.
+  @discardableResult static func pause(_ s: Int, device: String? = nil) -> Bool {
+    if let device, !device.isEmpty {
+      if let l = bleLinks[device] { return (try? l.pause(s)) != nil }
+      if let b = beanLinks[device] { return b.control(s == 0 ? .resume : .pause(s)) }
+      return false
+    }
+    if let l = link { return (try? l.pause(s)) != nil }
+    if let b = bean { return b.control(s == 0 ? .resume : .pause(s)) }
+    return false
   }
 
   /// 标记这一刻 (the lock screen's button): a mark in the device log at this moment, as a bean's double tap is.
@@ -703,7 +901,7 @@ enum Recorder {
       case .reject(let code):
         syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: code), expectedEpoch: epoch)
       case .stopMic:
-        stop()
+        stopMic()
       case .startMic:
         guard AVAudioSession.sharedInstance().recordPermission == .granted else {
           syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "noMicPermission"), expectedEpoch: epoch)
@@ -764,161 +962,240 @@ enum Recorder {
     }
   }
 
-  /// A firmware update ended (DfuRun.swift): the BLE link back at once, set up as the last start left it. The home
-  /// page's ticker would start it, but iOS does not run it in the background, and nothing else wakes the app with the
-  /// link down: after an update in the background, 18 min without LIVE until iOS relaunched the app. Started
-  /// here, the link's connect request waits for the recorder's reboot and wakes the app for it.
-  static func relink() {
-    guard slicer == nil, link == nil, bean == nil, defaults.string(forKey: "source") == "ble" else { return }
-    guard let target = queue.target else { return }
-    var values = Dictionary(uniqueKeysWithValues: ["device", "source", "foreground", "background"]
-      .compactMap { k in defaults.object(forKey: k).map { (k, $0) } })
-    values["server"] = target.server
-    values["token"] = target.token
-    values["accountId"] = queue.accountId
-    values["pollTalk"] = defaults.bool(forKey: "glancePollTalk") && !defaults.bool(forKey: "managedAuth")
-    _ = start(values, restoring: true)
+  /// A firmware update ended (DfuRun.swift) or a widget asked to reconnect BLE: sync enabled bound devices
+  /// (or `device` specifically) without disturbing phone mic or other running links.
+  static func relink(device: String? = nil) {
+    guard hasCredentials else { return }
+    let devices = BoundDeviceStore.list(defaults)
+    let needs = device.map { d in devices.contains { $0.name == d && $0.enabled } && bleLinks[d] == nil && beanLinks[d] == nil }
+      ?? devices.contains { $0.enabled && bleLinks[$0.name] == nil && beanLinks[$0.name] == nil }
+    guard needs else { return }
+    syncDevices()
   }
 
   /// New lengths from the server (the "slices" call, or Uploader from an upload's answer): the running slicer cuts its
-  /// next piece with them, the link reads them. On the main thread.
+  /// next piece with them, the links read them. On the main thread.
   static func slices(_ a: [String: Any]) {
     slicer?.setSlices(fg: a["foreground"] as? Int ?? 1, bg: a["background"] as? Int ?? 20)
     for k in ["foreground", "background"] { defaults.set(a[k] as? Int ?? 20, forKey: k) }
   }
 
-  /// The piece length the BLE link cuts the live file into (the microphone's Slicer has its own).
+  /// The piece length the BLE links cut the live file into (the microphone's Slicer has its own).
   static func sliceS() -> Int { max(1, defaults.integer(forKey: foregroundApp ? "foreground" : "background")) }
 
-  private static func start(_ a: [String: Any], restoring: Bool = false) -> String? {
+  private static func startMic(_ a: [String: Any], restoring: Bool = false) -> String? {
     guard UploadTarget(a["server"] as? String, a["token"] as? String) != nil else { return "connectionRequired" }
     if !restoring { selectAccount(a, resumeQueue: false) }
-    if a["source"] as? String == "ble" && !Ownership.maySwitch(defaults) { return "permission_denied" }
-    if slicer != nil || link != nil || bean != nil { return nil }
-    for k in ["device", "source"] { defaults.set(a[k] as? String ?? "", forKey: k) }
-    defaults.set(a["foreground"] as? Int ?? 1, forKey: "foreground")
-    defaults.set(a["background"] as? Int ?? 20, forKey: "background")
-    if defaults.string(forKey: "source") == "ble" {
-      cancelMicRecoveryRetry()
-      micRecoveryPending = false
-      micRecovery = nil
-      applyNotice(.clear)
-      if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
-      defaults.removeObject(forKey: "micActiveAt")
-      startLink()
-    } else {
-      let cu = CaptureUploadStore.effective(defaults)
-      let s = Slicer(dir: dir, fgS: a["foreground"] as? Int ?? 1, bgS: a["background"] as? Int ?? 20,
-                     captureGainDb: cu.phoneGainDb, opusBitrateBps: cu.opusBitrateBps)
-      s.setForeground(foregroundApp)
-      do { try s.start() } catch { return "\(error)" }
-      cancelMicRecoveryRetry()
-      micRecoveryPending = false
-      micRecovery = nil
-      applyNotice(.clear)
-      if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
-      slicer = s
-      defaults.set(now(), forKey: "micActiveAt")
-      Awake.hold("mic", true)  // the page is meant to be watched
-      if foregroundApp { requestMicNotificationPermissionIfNeeded() }
+    if let dev = a["device"] as? String, !dev.isEmpty { defaults.set(dev, forKey: "device") }
+    if let fg = a["foreground"] as? Int { defaults.set(fg, forKey: "foreground") }
+    if let bg = a["background"] as? Int { defaults.set(bg, forKey: "background") }
+    if slicer != nil {
+      BoundDeviceStore.setMicEnabled(defaults, true)
+      defaults.set(true, forKey: "active")
+      upload()
+      return nil
     }
-    interruptedAt = nil
+    let cu = CaptureUploadStore.effective(defaults)
+    let fg = max(1, defaults.integer(forKey: "foreground"))
+    let bg = max(1, defaults.integer(forKey: "background"))
+    let s = Slicer(dir: dir, fgS: fg > 0 ? fg : 1, bgS: bg > 0 ? bg : 20,
+                   captureGainDb: cu.phoneGainDb, opusBitrateBps: cu.opusBitrateBps)
+    s.setForeground(foregroundApp)
+    do { try s.start() } catch { return "\(error)" }
+    cancelMicRecoveryRetry()
+    micRecoveryPending = false
+    micRecovery = nil
+    applyNotice(.clear)
+    if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
+    slicer = s
+    BoundDeviceStore.setMicEnabled(defaults, true)
+    defaults.set(now(), forKey: "micActiveAt")
     defaults.set(true, forKey: "active")
-    defaults.removeObject(forKey: "endAt")  // a new recording carries on: no end for the last stop
-    defaults.removeObject(forKey: "endDevice")
+    defaults.removeObject(forKey: "end:")  // phone mic's own end marker only
+    interruptedAt = nil
+    Awake.hold("mic", true)
+    if foregroundApp { requestMicNotificationPermissionIfNeeded() }
     upload()
-    if defaults.string(forKey: "source") != "ble" { reportPhoneStatus() }
+    reportPhoneStatus()
     syncWidgetRecordingState(feedback: nil)
     return nil
   }
 
-  /// Reports phone-mic `hw.capture_upload` status to `/api/device-status` when pure phone-mic recording is active.
-  static func reportPhoneStatus() {
-    guard activeCaptureParams != nil else { return }
-    let dev = defaults.string(forKey: "device") ?? "phone"
-    uploader?.report(dev, [:])
-  }
-
-  private static func startLink() {
-    let fm = FileManager.default
-    let support = queue.support
-    upload()
-    let sender = uploader
-    if Bean.isBean(defaults.string(forKey: "bleName")) {  // one recorder at a time: a bean has its own link
-      bean = BeanLink(chunks: dir, state: support.appendingPathComponent("bean"), sliceS: sliceS, report: { name, hw in
-        sender?.report(name, hw)
-        if #available(iOS 17.0, *) { Glance.requestTick() }  // battery, link and sync change the card as they happen
-      })
-      bean!.start()
-      return
-    }
-    let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]  // undated audio: in the Files app, as on Android
-    link = BleLink(chunks: dir, undated: queue.documentFolder(docs, "undated"), mirrors: support.appendingPathComponent("recorder"),
-                   sliceS: sliceS, foreground: foregroundApp, report: { name, hw in
-      sender?.report(name, hw)
-      if #available(iOS 17.0, *) { Glance.requestTick() }
-    })
-    link!.start()
-  }
-
-  private static func stop() {
-    defaults.set(false, forKey: "active")
+  private static func stopMic() {
+    BoundDeviceStore.setMicEnabled(defaults, false)
     defaults.removeObject(forKey: "micActiveAt")
     cancelMicRecoveryRetry()
     micRecoveryPending = false
     micRecovery = nil
     if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
     applyNotice(.clear)
-    if defaults.object(forKey: "endAt") == nil {  // set already: the recording stopped earlier, at a gap (gap(from:))
-      defaults.set(now(), forKey: "endAt")  // sent after the last piece, also by a later launch if this one is killed first
+    if slicer != nil {
+      if defaults.object(forKey: "end:") == nil { defaults.set(now(), forKey: "end:") }
+      slicer?.stop()
+      slicer = nil
     }
     Awake.hold("mic", false)
-    Awake.hold("bean", false)  // a fast transfer stopped with it never reaches done
-    slicer?.stop(); slicer = nil
-    if let l = link { defaults.set(l.tag, forKey: "endDevice"); l.stop(); link = nil }  // the end goes under the recorder's name
-    if let b = bean { defaults.set(b.name, forKey: "endDevice"); b.stop(); bean = nil }
+    defaults.set(anyActive, forKey: "active")
     syncWidgetRecordingState(feedback: nil)
-    // iOS gives about 30 s after the app leaves the screen; what is not sent by then goes on the next launch
+    scheduleDrainAfterStop()
+  }
+
+  private static func stopDevice(_ name: String) {
+    let tag = Ble.tag(name)
+    var stopped = false
+    if let l = bleLinks.removeValue(forKey: name) { l.stop(); stopped = true }
+    if let b = beanLinks.removeValue(forKey: name) { b.stop(); stopped = true }
+    if stopped { defaults.set(now(), forKey: "end:\(tag)") }
+    if beanLinks.isEmpty { Awake.hold("bean", false) }
+    defaults.set(anyActive, forKey: "active")
+    syncWidgetRecordingState(feedback: nil)
+    scheduleDrainAfterStop()
+  }
+
+  private static func syncDevices() {
+    guard hasCredentials else { return }
+    let bound = BoundDeviceStore.list(defaults)
+    let wanted = Dictionary(uniqueKeysWithValues: bound.filter(\.enabled).map { ($0.name, $0) })
+    let ts = now()
+
+    for name in Array(bleLinks.keys) where wanted[name] == nil {
+      bleLinks.removeValue(forKey: name)?.stop()
+      defaults.set(ts, forKey: "end:\(Ble.tag(name))")
+    }
+    for name in Array(beanLinks.keys) where wanted[name] == nil {
+      beanLinks.removeValue(forKey: name)?.stop()
+      defaults.set(ts, forKey: "end:\(Ble.tag(name))")
+    }
+    if beanLinks.isEmpty { Awake.hold("bean", false) }
+
+    if !wanted.isEmpty {
+      upload()
+      let sender = uploader
+      let fm = FileManager.default
+      let support = queue.support
+      let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+      for dev in bound where dev.enabled {
+        if dev.isBean {
+          guard beanLinks[dev.name] == nil else { continue }
+          defaults.removeObject(forKey: "end:\(Ble.tag(dev.name))")
+          defaults.removeObject(forKey: "end:\(dev.name)")
+          let b = BeanLink(chunks: dir, state: support.appendingPathComponent("bean"), sliceS: sliceS, report: { name, hw in
+            sender?.report(name, hw)
+            if #available(iOS 17.0, *) { Glance.requestTick() }
+          }, candidate: dev.name)
+          beanLinks[dev.name] = b
+          b.start()
+        } else {
+          guard bleLinks[dev.name] == nil else { continue }
+          defaults.removeObject(forKey: "end:\(Ble.tag(dev.name))")
+          let l = BleLink(chunks: dir, undated: queue.documentFolder(docs, "undated"), mirrors: support.appendingPathComponent("recorder"),
+                          sliceS: sliceS, foreground: foregroundApp, report: { name, hw in
+            sender?.report(name, hw)
+            if #available(iOS 17.0, *) { Glance.requestTick() }
+          }, deviceName: dev.name)
+          bleLinks[dev.name] = l
+          l.start()
+        }
+      }
+    }
+    defaults.set(anyActive, forKey: "active")
+    syncWidgetRecordingState(feedback: nil)
+  }
+
+  private static func start(_ a: [String: Any], restoring: Bool = false) -> String? {
+    guard UploadTarget(a["server"] as? String, a["token"] as? String) != nil else { return "connectionRequired" }
+    if !restoring { selectAccount(a, resumeQueue: false) }
+    let src = a["source"] as? String ?? "mic"
+    if src == "ble" && !Ownership.maySwitch(defaults) { return "permission_denied" }
+    for k in ["device", "source"] { if let v = a[k] as? String { defaults.set(v, forKey: k) } }
+    defaults.set(a["foreground"] as? Int ?? 1, forKey: "foreground")
+    defaults.set(a["background"] as? Int ?? 20, forKey: "background")
+    if src == "ble" {
+      syncDevices()
+      return nil
+    }
+    let err = startMic(a, restoring: true)
+    if err == nil { syncDevices() }
+    return err
+  }
+
+  /// Reports phone-mic `hw.capture_upload` status to `/api/device-status` when phone-mic recording is active.
+  static func reportPhoneStatus() {
+    guard activeCaptureParams != nil else { return }
+    let dev = defaults.string(forKey: "device") ?? "phone"
+    uploader?.report(dev, [:])
+  }
+
+  private static func stop() {
+    let ts = now()
+    defaults.set(false, forKey: "active")
+    BoundDeviceStore.setMicEnabled(defaults, false)
+    defaults.removeObject(forKey: "micActiveAt")
+    cancelMicRecoveryRetry()
+    micRecoveryPending = false
+    micRecovery = nil
+    if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
+    applyNotice(.clear)
+    Awake.hold("mic", false)
+    Awake.hold("bean", false)
+    if slicer != nil {
+      if defaults.object(forKey: "end:") == nil { defaults.set(ts, forKey: "end:") }
+      slicer?.stop()
+      slicer = nil
+    }
+    for (name, l) in bleLinks {
+      defaults.set(ts, forKey: "end:\(Ble.tag(name))")
+      l.stop()
+    }
+    bleLinks.removeAll()
+    for (name, b) in beanLinks {
+      defaults.set(ts, forKey: "end:\(Ble.tag(name))")
+      b.stop()
+    }
+    beanLinks.removeAll()
+    syncWidgetRecordingState(feedback: nil)
+    scheduleDrainAfterStop()
+  }
+
+  private static func scheduleDrainAfterStop() {
+    guard hasCredentials, queue.hasBacklog else { return }
+    upload()
     var task = UIBackgroundTaskIdentifier.invalid
     let release = {
       DispatchQueue.main.async {
         if task != .invalid { UIApplication.shared.endBackgroundTask(task); task = .invalid }
       }
     }
-    task = UIApplication.shared.beginBackgroundTask(withName: "stop", expirationHandler: release)  // not ended on expiry = killed
+    task = UIApplication.shared.beginBackgroundTask(withName: "stop", expirationHandler: release)
     endAfterQueue(release)
   }
 
-  /// Once every piece is up (however long that takes, across suspensions), the saved end, unless recording started
-  /// or resumed meanwhile (which removes it).
+  /// Waits briefly in the background while Uploader drains pending pieces and per-device `end:<device>` markers.
   private static func endAfterQueue(_ done: @escaping () -> Void = {}) {
-    let owner = queue, sender = uploader
-    guard let at = owner.timestamp("endAt"), let sender, owner.target != nil else { done(); return }
+    let owner = queue
+    guard owner.target != nil, owner.hasBacklog else { done(); return }
+    upload()
     Thread.detachNewThread {
       defer { done() }
-      while let account = owner.target, owner.timestamp("endAt") == at {
-        if autoreleasepool(invoking: { Uploader.pending(owner.chunks) == 0 }) {
-          let device = owner.prefs.string(forKey: "endDevice")
-          guard owner.timestamp("endAt") == at else { continue }
-          if sender.end(at, device: device, account: account) {
-            owner.acknowledgeEnd("endAt", at: at, target: account)
-          } else { Thread.sleep(forTimeInterval: 5) }
-        } else { Thread.sleep(forTimeInterval: 0.5) }
+      var waited = 0
+      while owner.target != nil && owner.hasBacklog && waited < 60 {
+        Thread.sleep(forTimeInterval: 0.5)
+        waited += 1
       }
     }
   }
 
-  /// The system stopped the recording at `at` and it could not resume: the server gets `at` as the recording's end
-  /// once the pieces before it are up, so its conversation closes instead of waiting for audio that is not coming.
+  /// The system stopped phone-mic recording at `at` and it could not resume: record `end:` (phone mic only)
+  /// without ever interfering with any concurrent hardware recorder's `end:<device>`.
   static func gap(from at: Int64) {
-    guard defaults.object(forKey: "endAt") == nil else { return }
-    defaults.set(at, forKey: "endAt")
+    guard defaults.object(forKey: "end:") == nil else { return }
+    defaults.set(at, forKey: "end:")
     endAfterQueue()
   }
 
   static func resumed(after at: Int64) {
     interruptedAt = at
-    defaults.removeObject(forKey: "endAt")
+    defaults.removeObject(forKey: "end:")
   }
 
   /// Request local notification permission once when the user explicitly starts phone-microphone recording in the
@@ -993,7 +1270,7 @@ enum Recorder {
     }
     foregroundApp = on
     slicer?.setForeground(foregroundApp)
-    link?.setForeground(foregroundApp)
+    bleLinks.values.forEach { $0.setForeground(foregroundApp) }
     if foregroundApp {
       onForeground(force: forceRecover)
       if #available(iOS 17.0, *) { Glance.tick(urgent: true) }
@@ -1004,11 +1281,11 @@ enum Recorder {
   }
 
   /// Triggered from UIApplication.didBecomeActive, Flutter foreground(true), or a notification tap: reliably resumes
-  /// an interrupted live mic slicer or recovers an active mic session after an iOS background kill.
+  /// an interrupted live mic slicer or recovers an active mic session after an iOS background kill (even when BLE links are active).
   private static func onForeground(force: Bool) {
     if let s = slicer, s.isInterrupted {
       s.resume(retryInForeground: true, force: force)
-    } else if slicer == nil && link == nil && bean == nil && micRecoveryPending {
+    } else if slicer == nil && micRecoveryPending {
       recoverMicAfterKill(force: force)
     }
   }
@@ -1019,7 +1296,7 @@ enum Recorder {
       s.resume(retryInForeground: true, force: true)
       return !s.isInterrupted
     }
-    if slicer == nil && link == nil && bean == nil && micRecoveryPending {
+    if slicer == nil && micRecoveryPending {
       recoverMicAfterKill(force: true)
       return slicer != nil
     }
@@ -1033,11 +1310,10 @@ enum Recorder {
   }
 
   /// Attempts to automatically restart phone-microphone recording after the process was terminated while mic recording
-  /// was active. Uses the same bounded short-interval foreground backoff as Slicer.resume() for transient AVAudioSession
-  /// errors, and leaves `micRecovery` set (with `active` still true) if blocked so the UI shows a one-tap resume banner.
+  /// was active. Independent of BLE links: mic recovery succeeds even while BLE recorders are already restored.
   private static func recoverMicAfterKill(force: Bool) {
-    guard micRecoveryPending, slicer == nil, link == nil, bean == nil, hasCredentials,
-          defaults.bool(forKey: "active"), defaults.string(forKey: "source") != "ble", foregroundApp else { return }
+    guard micRecoveryPending, slicer == nil, hasCredentials,
+          BoundDeviceStore.isMicEnabled(defaults), foregroundApp else { return }
     if AVAudioSession.sharedInstance().recordPermission != .granted {
       cancelMicRecoveryRetry()
       micRecovery = MicKillRecovery.recoveryNote(code: "killedPermission", at: micRecoveryAt)
@@ -1052,8 +1328,8 @@ enum Recorder {
   }
 
   private static func attemptMicRecovery(gen: UInt64) {
-    guard micRecoveryPending, slicer == nil, link == nil, bean == nil, hasCredentials,
-          defaults.bool(forKey: "active"), defaults.string(forKey: "source") != "ble" else {
+    guard micRecoveryPending, slicer == nil, hasCredentials,
+          BoundDeviceStore.isMicEnabled(defaults) else {
       cancelMicRecoveryRetry()
       return
     }
@@ -1071,23 +1347,22 @@ enum Recorder {
       micRecovery = nil
       interruptedAt = micRecoveryAt
       defaults.set(now(), forKey: "micActiveAt")
-      defaults.removeObject(forKey: "endAt")
+      defaults.set(true, forKey: "active")
+      defaults.removeObject(forKey: "end:")
       upload()
       reportPhoneStatus()
-      defaults.removeObject(forKey: "endDevice")
       if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
       applyNotice(.clear)
       DeviceLog.app(DeviceLog.mine(), "mic_recovered", "上次手机麦克风录音被系统终止，重新打开 App 后已自动恢复")
-      upload()
       if #available(iOS 17.0, *) { Glance.tick(urgent: true) }
     } catch {
       micRecovery = MicKillRecovery.recoveryNote(code: "killed", at: micRecoveryAt, detail: error.localizedDescription)
-      let canRetry = micRecoveryPending && slicer == nil && hasCredentials && defaults.bool(forKey: "active")
+      let canRetry = micRecoveryPending && slicer == nil && hasCredentials && BoundDeviceStore.isMicEnabled(defaults)
       if let next = micRecoveryRetry.nextDelay(foreground: foregroundApp, canRetry: canRetry, now: ProcessInfo.processInfo.systemUptime) {
         let work = DispatchWorkItem {
           micRecoveryWork = nil
           guard micRecoveryRetry.isValid(next.generation, foreground: foregroundApp,
-                                         canRetry: micRecoveryPending && slicer == nil && hasCredentials && defaults.bool(forKey: "active")) else { return }
+                                         canRetry: micRecoveryPending && slicer == nil && hasCredentials && BoundDeviceStore.isMicEnabled(defaults)) else { return }
           attemptMicRecovery(gen: next.generation)
         }
         micRecoveryWork = work
@@ -1148,33 +1423,43 @@ enum Recorder {
     let last = queue.recoverPieces()
     WidgetActions.toggleRecording = { await handleWidgetToggle() }
     if #available(iOS 17.0, *) { Glance.run() }
-    let wasActive = defaults.bool(forKey: "active")
-    let source = defaults.string(forKey: "source")
-    switch MicKillRecovery.launchAction(wasActive: wasActive, source: source, hasCredentials: hasCredentials, foreground: foregroundApp) {
-    case .restoreBLE:
-      startLink()
+    let enabledDevices = BoundDeviceStore.list(defaults).filter(\.enabled).map(\.name)
+    let micWanted = BoundDeviceStore.isMicEnabled(defaults)
+    let plan = MicKillRecovery.launchPlan(
+      micEnabled: micWanted,
+      enabledBleDevices: enabledDevices,
+      hasCredentials: hasCredentials,
+      foreground: foregroundApp
+    )
+    // 1. Background BLE restoration runs independently of phone-mic state.
+    if !plan.restoreBleDevices.isEmpty {
+      syncDevices()
+    }
+    // 2. Phone-mic recovery runs independently in foreground or defers until foreground.
+    switch plan.micAction {
     case .none:
-      guard queue.hasBacklog else { return }
-      upload()
-      endAfterQueue()
+      if plan.restoreBleDevices.isEmpty && queue.hasBacklog {
+        upload()
+        endAfterQueue()
+      }
     case .clearStale:
+      BoundDeviceStore.setMicEnabled(defaults, false)
       defaults.set(false, forKey: "active")
       defaults.removeObject(forKey: "micActiveAt")
     case .deferUntilForeground:
-      // Keep `active == true` so returning to the foreground auto-recovers without losing the user's recording intent.
       let savedAt = (defaults.object(forKey: "micActiveAt") as? NSNumber)?.int64Value ?? 0
       micRecoveryPending = true
       micRecoveryAt = last > 0 ? last : (savedAt > 0 ? savedAt : now())
       micRecovery = MicKillRecovery.recoveryNote(code: "killed", at: micRecoveryAt)
       upload()
-      if last > 0 { defaults.set(last, forKey: "endAt") }
+      if last > 0 { defaults.set(last, forKey: "end:") }
       endAfterQueue()
     case .autoRecoverNow:
       let savedAt = (defaults.object(forKey: "micActiveAt") as? NSNumber)?.int64Value ?? 0
       micRecoveryPending = true
       micRecoveryAt = last > 0 ? last : (savedAt > 0 ? savedAt : now())
       upload()
-      if last > 0 { defaults.set(last, forKey: "endAt") }
+      if last > 0 { defaults.set(last, forKey: "end:") }
       recoverMicAfterKill(force: true)
     }
   }

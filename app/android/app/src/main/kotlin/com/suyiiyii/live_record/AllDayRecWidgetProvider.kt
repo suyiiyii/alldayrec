@@ -406,7 +406,7 @@ class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
                 AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = msg, expectedGuard = guard)
             }
             WidgetTogglePlan.StopMic -> {
-                val stopped = runCatching { appCtx.startService(RecordingAccount.intent(appCtx).setAction("stop")); true }
+                val stopped = runCatching { appCtx.startService(RecordingAccount.intent(appCtx).setAction("stopMic")); true }
                     .onFailure { Log.w("live-record", "widget stop mic failed: ${it.message}") }
                     .getOrDefault(false)
                 if (!stopped) {

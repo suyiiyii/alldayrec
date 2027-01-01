@@ -278,6 +278,117 @@ class MainActivity : FlutterActivity() {
                 }
                 "discoverServers" -> discover(result)
                 "rememberMove" -> result.success(RecordingAccount.rememberMove(this, call.argument("from"), call.argument("to")))
+                "startMic" -> {
+                    val account = UploadTarget.from(call.argument("server"), call.argument("token"))
+                    if (account == null)
+                        return@setMethodCallHandler result.error("connectionRequired", null, null)
+                    if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                    if (!granted(Manifest.permission.RECORD_AUDIO))
+                        return@setMethodCallHandler result.error("permission", null, null)
+                    RecordingAccount.bind(
+                        this,
+                        account,
+                        call.argument("accountId"),
+                        allowGlancePoll = call.argument<Boolean>("pollTalk"),
+                        hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
+                    )
+                    Ownership.login(this, call.argument("ownershipBearer"))
+                    val i = RecordingAccount.intent(this).setAction("startMic")
+                    call.argument<String>("device")?.let { i.putExtra("device", it) }
+                    for (k in listOf("foreground", "background", "screenOff")) {
+                        call.argument<Int>(k)?.let { i.putExtra(k, it) }
+                    }
+                    i.putExtra("nonce", System.currentTimeMillis())
+                    startForegroundService(i)
+                    result.success(null)
+                }
+                "stopMic" -> {
+                    startService(RecordingAccount.intent(this).setAction("stopMic"))
+                    result.success(null)
+                }
+                "stopDevice" -> {
+                    val dev = call.argument<String>("device")
+                    if (dev.isNullOrBlank()) return@setMethodCallHandler result.error("invalid_params", null, null)
+                    startService(RecordingAccount.intent(this).setAction("stopDevice").putExtra("deviceName", dev))
+                    result.success(null)
+                }
+                "setDeviceEnabled" -> {
+                    val dev = call.argument<String>("device")
+                    val enabled = call.argument<Boolean>("enabled")
+                    if (dev.isNullOrBlank() || enabled == null)
+                        return@setMethodCallHandler result.error("invalid_params", null, null)
+                    val p = RecordingAccount.prefs(this)
+                    if (BoundDeviceStore.find(p, dev) == null)
+                        return@setMethodCallHandler result.error("permission_denied", null, null)
+                    if (enabled) {
+                        val account = UploadTarget.from(call.argument("server"), call.argument("token")) ?: p.uploadTarget()
+                        if (account == null)
+                            return@setMethodCallHandler result.error("connectionRequired", null, null)
+                        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                        val need = Ble.permissions.filterNot(::granted)
+                        if (need.isNotEmpty()) {
+                            requestPermissions(need.toTypedArray(), 2)
+                            return@setMethodCallHandler result.error("permission", null, null)
+                        }
+                        if (call.argument<String>("server") != null) {
+                            RecordingAccount.bind(
+                                this,
+                                account,
+                                call.argument("accountId"),
+                                allowGlancePoll = call.argument<Boolean>("pollTalk"),
+                                hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
+                            )
+                            Ownership.login(this, call.argument("ownershipBearer"))
+                        }
+                        BoundDeviceStore.setEnabled(p, dev, true)
+                        val i = RecordingAccount.intent(this).setAction("syncDevices")
+                        call.argument<String>("deviceName")?.let { i.putExtra("device", it) }
+                        for (k in listOf("foreground", "background", "screenOff")) {
+                            call.argument<Int>(k)?.let { i.putExtra(k, it) }
+                        }
+                        i.putExtra("nonce", System.currentTimeMillis())
+                        startForegroundService(i)
+                    } else {
+                        BoundDeviceStore.setEnabled(p, dev, false)
+                        startService(RecordingAccount.intent(this).setAction("stopDevice").putExtra("deviceName", dev))
+                    }
+                    result.success(null)
+                }
+                "syncDevices" -> {
+                    val account = UploadTarget.from(call.argument("server"), call.argument("token"))
+                    if (account == null)
+                        return@setMethodCallHandler result.error("connectionRequired", null, null)
+                    RecordingAccount.bind(
+                        this,
+                        account,
+                        call.argument("accountId"),
+                        allowGlancePoll = call.argument<Boolean>("pollTalk"),
+                        hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
+                    )
+                    Ownership.login(this, call.argument("ownershipBearer"))
+                    val p = RecordingAccount.prefs(this)
+                    val enabled = BoundDeviceStore.list(p).any { it.enabled }
+                    if (enabled) {
+                        val need = Ble.permissions.filterNot(::granted)
+                        if (need.isNotEmpty()) {
+                            requestPermissions(need.toTypedArray(), 2)
+                            return@setMethodCallHandler result.error("permission", null, null)
+                        }
+                    }
+                    if (!enabled && !RecorderService.anyActive()) {
+                        return@setMethodCallHandler result.success(null)
+                    }
+                    val i = RecordingAccount.intent(this).setAction("syncDevices")
+                    call.argument<String>("device")?.let { i.putExtra("device", it) }
+                    for (k in listOf("foreground", "background", "screenOff")) {
+                        call.argument<Int>(k)?.let { i.putExtra(k, it) }
+                    }
+                    i.putExtra("nonce", System.currentTimeMillis())
+                    startForegroundService(i)
+                    result.success(null)
+                }
                 "start" -> {
                     val account = UploadTarget.from(call.argument("server"), call.argument("token"))
                     if (account == null)
@@ -320,7 +431,7 @@ class MainActivity : FlutterActivity() {
                 "slices" -> {  // new lengths from the server: the running slicer cuts its next piece with them, a restart reads them
                     val fg = call.argument<Int>("foreground")!!; val bg = call.argument<Int>("background")!!; val off = call.argument<Int>("screenOff")!!
                     RecordingAccount.prefs(this).edit().putInt("foreground", fg).putInt("background", bg).putInt("screenOff", off).apply()
-                    RecorderService.slicer?.apply { fgS = fg; bgS = bg; offS = off }
+                    RecorderService.updateSlices(fg, bg, off)
                     result.success(null)
                 }
                 "captureUpload" -> {
@@ -342,7 +453,7 @@ class MainActivity : FlutterActivity() {
                     }
                     val haltedAt = prefs.getLong("haltedAt", 0L)
                     val cooldownMs = CaptureUploadStore.effective(prefs).refusedCooldownMs
-                    if (RecorderService.foregroundApp && RecorderService.slicer == null && RecorderService.uploader == null &&
+                    if (RecorderService.foregroundApp && !RecorderService.anyActive() && RecorderService.uploader == null &&
                         System.currentTimeMillis() - haltedAt >= cooldownMs && prefs.uploadTarget() != null)
                         try { startForegroundService(RecordingAccount.intent(this).setAction("upload")) } catch (e: Exception) { Log.w("live-record", "upload: $e") }
                     result.success(null)
@@ -367,9 +478,12 @@ class MainActivity : FlutterActivity() {
                     result.success(RecorderService.status(it, RecordingAccount.prefs(this)) + ("oldestQueued" to Uploader.oldestQueued(it)))
                 }
                 "progress" -> {  // the device page's 0.05 s poll from the tap to the fast transfer's end: status() lists the upload queue
-                    val b = RecorderService.bean; val step = b?.wifiStep
+                    val target = call.argument<String>("device")
+                    val b = if (!target.isNullOrBlank()) RecorderService.beanLinks[target] else RecorderService.bean
+                    val step = b?.wifiStep
                     result.success(mapOf("wifi" to (step != null && step["step"] != "done"), "wifiStep" to step, "wifiNote" to b?.wifiNote,
-                        "syncDone" to (b?.syncDoneKb ?: 0L), "syncTotal" to (b?.syncTotalKb ?: 0L), "sync" to b?.ledger))
+                        "syncDone" to (b?.syncDoneKb ?: 0L), "syncTotal" to (b?.syncTotalKb ?: 0L), "sync" to b?.ledger,
+                        "wifiBusyOther" to (b != null && BeanWifiMutex.isBusyFor(b.name))))
                 }
                 "open" -> {  // a link out of the server's pages, the privacy policy: the default browser; false: nothing opens it
                     result.success(try {
@@ -421,11 +535,24 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "deviceName" -> result.success(Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME) ?: Build.MODEL)  // the name in the system settings
-                "recorder" -> {  // the bound BLE recorder, what it last said, and how a firmware update goes
+                "recorder" -> {  // bound BLE recorders, what each last said, and how a firmware update goes
                     val p = RecordingAccount.prefs(this)
-                    result.success(mapOf("name" to p.getString("bleName", null), "model" to p.getString("bleModel", null),
-                        "fw" to p.getString("bleFw", null), "bootloader" to boot(p), "otaTransport" to otaTransport(p),
-                        "dfu" to Dfu.state, "kicked" to p.getBoolean("bleKicked", false)))
+                    val devices = BoundDeviceStore.list(p)
+                    val target = call.argument<String>("device")
+                    val dev = (if (!target.isNullOrBlank()) devices.firstOrNull { it.name == target } else null)
+                        ?: devices.firstOrNull { it.enabled }
+                        ?: devices.firstOrNull()
+                    result.success(mapOf(
+                        "name" to (dev?.name ?: p.getString("bleName", null)),
+                        "model" to (dev?.model ?: p.getString("bleModel", null)),
+                        "fw" to (dev?.fw ?: p.getString("bleFw", null)),
+                        "bootloader" to (dev?.validBootloader() ?: boot(p)),
+                        "otaTransport" to (dev?.validOtaTransport() ?: otaTransport(p)),
+                        "dfu" to Dfu.state,
+                        "kicked" to (dev?.kicked ?: p.getBoolean("bleKicked", false)),
+                        "devices" to devices.map { it.toMap() },
+                        "maxDevices" to BoundDeviceStore.MAX_DEVICES,
+                    ))
                 }
                 "permissions" -> result.success(mapOf(  // what adding a recorder asks for, and what is granted
                     "bluetooth" to Ble.permissions.all(::granted),
@@ -468,10 +595,13 @@ class MainActivity : FlutterActivity() {
                     val name = call.argument<String>("name")
                     val sec = (call.argument<Number>("seconds")?.toInt() ?: Ble.FIND_UNBOUND_DEFAULT_S).coerceIn(0, 60)
                     val p = RecordingAccount.prefs(this)
-                    val boundName = p.getString("bleName", null)
-                    val boundAddr = p.getString("bleAddress", null)
-                    val isBound = (addr == null && name == null) || (addr != null && addr == boundAddr) || (name != null && name == boundName)
-                    val activeLink = RecorderService.link
+                    val boundDevices = BoundDeviceStore.list(p)
+                    val matchedBound = boundDevices.firstOrNull {
+                        (name != null && it.name == name) || (addr != null && it.address == addr)
+                    } ?: if (addr == null && name == null) boundDevices.firstOrNull() else null
+                    val boundName = matchedBound?.name ?: p.getString("bleName", null)
+                    val isBound = matchedBound != null
+                    val activeLink = matchedBound?.let { RecorderService.bleLinks[it.name] } ?: RecorderService.link
                     val scan = nearby
                     val canFallback = addr != null && scan != null
                     val events = DeviceLog.channel()
@@ -501,6 +631,8 @@ class MainActivity : FlutterActivity() {
                     val scan = nearby
                     if (name == null || address == null || scan == null || call.argument<Boolean>("confirmed") != true)
                         return@setMethodCallHandler result.error("permission_denied", null, null)
+                    if (!BoundDeviceStore.canAdd(p, name))
+                        return@setMethodCallHandler result.error("deviceLimitReached", null, mapOf("max" to BoundDeviceStore.MAX_DEVICES))
                     Thread {
                         val attempt = runCatching {
                             check(p === RecordingAccount.prefs(this))
@@ -508,8 +640,11 @@ class MainActivity : FlutterActivity() {
                                 confirmErase = { ms -> confirmTransfer(name, ms) })
                         }
                         runOnUiThread {
+                            val err = attempt.exceptionOrNull()
                             if (attempt.isSuccess && p === RecordingAccount.prefs(this)) result.success(null)
-                            else if (attempt.exceptionOrNull() is TenantCertStore.Unavailable)
+                            else if (err is BoundDeviceStore.DeviceLimitException)
+                                result.error("deviceLimitReached", null, mapOf("max" to err.max))
+                            else if (err is TenantCertStore.Unavailable)
                                 result.error("linkError", getString(R.string.recorder_certificate_missing), null)
                             else result.error("permission_denied", null, null)
                         }
@@ -521,8 +656,8 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "deviceCommand" -> {
-                    val link = RecorderService.link
                     val device = call.argument<String>("device").orEmpty()
+                    val link = RecorderService.bleLinks[device] ?: RecorderService.link
                     val op = call.argument<Any>("op") as? Int
                     val payload = call.argument<ByteArray>("payload")
                     val expect = call.argument<Boolean>("expect") ?: true
@@ -530,7 +665,7 @@ class MainActivity : FlutterActivity() {
                     when {
                         op == null || op !in 0x30..0x7f -> result.error("opcode_forbidden", null, null)
                         payload == null || payload.size > 240 -> result.error("invalid_params", null, null)
-                        RecorderService.bean != null || !Ble.fullName(device) -> result.error("device_not_supported", null, null)
+                        Bean.isBean(device) || !Ble.fullName(device) -> result.error("device_not_supported", null, null)
                         link == null -> result.error("device_not_connected", null, null)
                         else -> Thread {
                             val (error, reply) = link.command(device, op, payload, expect, timeout)
@@ -539,8 +674,8 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "boardAction" -> {
-                    val link = RecorderService.link
                     val device = call.argument<String>("device").orEmpty()
+                    val link = RecorderService.bleLinks[device] ?: RecorderService.link
                     val action = call.argument<String>("action").orEmpty()
                     if (link == null) result.error("device_not_connected", null, null)
                     else Thread {
@@ -550,27 +685,28 @@ class MainActivity : FlutterActivity() {
                 }
                 "unbind", "local_remove" -> {
                     val p = RecordingAccount.prefs(this)
-                    val link = RecorderService.link
                     val session = RecordingAccount.epoch(this)
-                    val name = p.getString("bleName", null)
+                    val target = call.argument<String>("device")
+                    val bound = target?.let { BoundDeviceStore.find(p, it) }
+                    val link = target?.let { RecorderService.bleLinks[it] }
                     val clear = call.method == "unbind"
                     val verified = link?.managedClear == true
                     val expected = call.argument<String>("session")
-                    if (name == null || name != call.argument<String>("device") ||
+                    if (target == null || bound == null ||
                         clear && (expected == null || link?.matchesSession(expected) != true || !link.authorized()))
                         return@setMethodCallHandler result.error("permission_denied", null, null)
                     Thread {
                         val ok = !clear || link?.forgetAll(expected) == true
                         runOnUiThread {
-                            if (!ok || session != RecordingAccount.epoch(this) || name != p.getString("bleName", null))
+                            if (!ok || session != RecordingAccount.epoch(this) || BoundDeviceStore.find(p, target) == null)
                                 result.error(when { ok -> "cancelled"; link?.clearing == true -> "uncertain"; else -> "permission_denied" }, null, null)
                             else {
-                                RecorderService.removeRecorder(this)
-                                WidgetSourceGuard.setSource(p, "mic") {
-                                    remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleBootAddress")
-                                        .remove("bleOtaTransport").remove("bleOtaTransportAddress")
-                                        .remove("bleModel").remove("bleFw")
+                                RecorderService.removeRecorder(this, target)
+                                BoundDeviceStore.remove(p, target)
+                                if (BoundDeviceStore.list(p).isEmpty()) {
+                                    WidgetSourceGuard.setSource(p, "mic")
                                 }
+                                AllDayRecWidgetUpdater.syncNativeState(this, null)
                                 if (clear) result.success(if (verified) "verified" else "legacy") else result.success(true)
                             }
                         }
@@ -578,13 +714,21 @@ class MainActivity : FlutterActivity() {
                 }
                 "listen" -> {  // the recorder's sound played on this phone as it comes (Listen.kt), or not; off when the app leaves the front
                     val on = call.argument<Boolean>("on")!!
-                    val link = RecorderService.link
+                    val target = call.argument<String>("device")
+                    val link = if (!target.isNullOrBlank()) RecorderService.bleLinks[target] else RecorderService.link
                     if (link == null) { if (on) result.error("notStarted", null, null) else result.success(null) }
                     else try { link.listen(on); result.success(null) } catch (e: Exception) { result.error("listen", e.message, null) }
                 }
                 "beanWifi" -> {  // the bean's Wi-Fi fast transfer, by hand (#431): its session takes it before the next transfer
-                    val b = RecorderService.bean ?: return@setMethodCallHandler result.error("notStarted", null, null)
+                    val target = call.argument<String>("device")
+                    val b = (if (!target.isNullOrBlank()) RecorderService.beanLinks[target] else RecorderService.bean)
+                        ?: return@setMethodCallHandler result.error("notStarted", null, null)
                     if (!b.connected) return@setMethodCallHandler result.error("permission_denied", null, null)
+                    if (BeanWifiMutex.isBusyFor(b.name)) {
+                        DeviceLog.app(b.name, "bean_wifi_ask", "要 Wi-Fi 快传（手动）：另一台设备正在快传", "warn",
+                            mapOf("holder" to BeanWifiMutex.holder()))
+                        return@setMethodCallHandler result.success("busy")
+                    }
                     // Android 13+: joining a hotspot by name needs 附近的设备 (neverForLocation), asked at the tap; tap again once allowed
                     val need = buildList {
                         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
@@ -610,7 +754,8 @@ class MainActivity : FlutterActivity() {
                     result.success(if (recording) "recording" else if (vpn) "vpn" else "ok")
                 }
                 "beanControl" -> {
-                    val b = RecorderService.bean
+                    val target = call.argument<String>("device")
+                    val b = if (!target.isNullOrBlank()) RecorderService.beanLinks[target] else RecorderService.bean
                     val seconds = call.argument<Int>("seconds") ?: 0
                     val action = when (call.argument<String>("action")) {
                         "start" -> BeanSync.Action.START
@@ -624,8 +769,9 @@ class MainActivity : FlutterActivity() {
                         runOnUiThread { if (ok) result.success(null) else result.error("beanControlFailed", null, null) }
                     }) result.error("beanControlFailed", null, null)
                 }
-                "pause" -> {  // the connected recorder (an LR board or a bean) keeps nothing for s seconds (0: records again)
-                    if (RecorderService.pause(call.argument<Int>("s")!!)) result.success(null) else result.error("notConnected", null, null)
+                "pause" -> {  // a connected recorder (an LR board or a bean) keeps nothing for s seconds (0: records again)
+                    if (RecorderService.pause(call.argument<Int>("s")!!, call.argument<String>("device"))) result.success(null)
+                    else result.error("notConnected", null, null)
                 }
                 "glance" -> {  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too
                     val on = call.argument<Boolean>("on") == true
@@ -686,25 +832,37 @@ class MainActivity : FlutterActivity() {
                     pendingDeepLink = null
                     result.success(link)
                 }
-                "prepareDfu" -> if (RecorderService.link?.prepareDfu() == true) result.success(null)
+                "prepareDfu" -> {
+                    val target = call.argument<String>("device")
+                    val link = if (!target.isNullOrBlank()) RecorderService.bleLinks[target] else RecorderService.link
+                    if (link?.prepareDfu() == true) result.success(null)
                     else result.error("permission_denied", null, null)
+                }
                 "dfu" -> {  // a package from the server for `model`: only onto a recorder that said it is that model
                     val p = RecordingAccount.prefs(this)
-                    val addr = p.getString("bleAddress", null); val model = p.getString("bleModel", null)
-                    val devTransport = otaTransport(p)
+                    val targetName = call.argument<String>("device")
+                    val boundDev = (if (!targetName.isNullOrBlank()) BoundDeviceStore.find(p, targetName) else null)
+                        ?: BoundDeviceStore.list(p).firstOrNull { !it.isBean }
+                    val devName = boundDev?.name ?: p.getString("bleName", null)
+                    val addr = boundDev?.address?.takeIf { it.isNotBlank() } ?: p.getString("bleAddress", null)
+                    val model = boundDev?.model ?: p.getString("bleModel", null)
+                    val fw = boundDev?.fw ?: p.getString("bleFw", null)
+                    val devTransport = boundDev?.validOtaTransport() ?: otaTransport(p)
+                    val devBoot = boundDev?.validBootloader() ?: boot(p)
                     val pkgTransport = call.argument<String>("transport") ?: SmpDfu.TRANSPORT_LEGACY
                     Dfu.transportRefusal(pkgTransport, devTransport)?.let { mismatch ->
                         return@setMethodCallHandler result.error(mismatch["code"] as String, null, mismatch)
                     }
                     if (devTransport != SmpDfu.TRANSPORT_MCUMGR) {
-                        val block = Dfu.bootRefusal(boot(p), call.argument<Boolean>("unknownBootConfirmed") == true)
+                        val block = Dfu.bootRefusal(devBoot, call.argument<Boolean>("unknownBootConfirmed") == true)
                         if (block != null) return@setMethodCallHandler result.error(block, null, null)
                     }
                     val want = call.argument<String>("model"); val zip = call.argument<ByteArray>("zip")!!
                     val sha = java.security.MessageDigest.getInstance("SHA-256").digest(zip).joinToString("") { "%02x".format(it) }
                     val allowLowBattery = call.argument<Boolean>("allowLowBattery") == true
-                    val no = Dfu.refusal(want, model, addr, RecorderService.slicer != null, sha, call.argument<String>("sha256"),
-                                         call.argument<String>("version"), p.getString("bleFw", null),
+                    val isLinked = if (devName != null) RecorderService.bleLinks.containsKey(devName) else RecorderService.link != null
+                    val no = Dfu.refusal(want, model, addr, isLinked, sha, call.argument<String>("sha256"),
+                                         call.argument<String>("version"), fw,
                                          call.argument<Int>("battery"), call.argument<Int>("mv"), call.argument<String>("charge"),
                                          allowLowBattery, pkgTransport, devTransport)
                     if (no != null) {
@@ -727,21 +885,22 @@ class MainActivity : FlutterActivity() {
                             return@setMethodCallHandler
                         }
                         val session = RecordingAccount.epoch(this)
-                        if (!Ownership.takeDfu()) result.error("permission_denied", null, null)
+                        if (!Ownership.takeDfu(devName)) result.error("permission_denied", null, null)
                         else {
                             try {
                                 SmpDfu.launchWithOwnershipHandoff(
                                     setState = { Dfu.state = it },
                                     setBusy = { Dfu.busy = it },
                                     finishDfu = { Ownership.finishDfu() },
-                                    relink = { if (RecordingAccount.epoch(this) == session) RecorderService.relink(this) },
+                                    relink = { if (RecordingAccount.epoch(this) == session) RecorderService.relink(this, devName) },
                                 ) { cleanupOnce ->
                                     val events = DeviceLog.channel()
-                                    Dfu.log = DfuLog(Ble.tag(p.getString("bleName", null) ?: model!!), p.getString("bleFw", null),
+                                    val logName = devName ?: model!!
+                                    Dfu.log = DfuLog(Ble.tag(logName), fw,
                                                      call.argument<String>("version") ?: "?", parsed.bytes.size, sha, call.argument<Int>("battery"),
                                                      out = { d, t, l, f -> events.app(d, "dfu", t, l, f) },
                                                      allowLowBattery = allowLowBattery)
-                                    SmpDfu.start(this, addr!!, p.getString("bleName", null) ?: model!!, parsed, cleanupOnce)
+                                    SmpDfu.start(this, addr!!, logName, parsed, cleanupOnce)
                                 }
                                 result.success(null)
                             } catch (e: Throwable) {
@@ -762,22 +921,23 @@ class MainActivity : FlutterActivity() {
                             return@setMethodCallHandler
                         }
                         val session = RecordingAccount.epoch(this)
-                        if (!Ownership.takeDfu()) result.error("permission_denied", null, null)
+                        if (!Ownership.takeDfu(devName)) result.error("permission_denied", null, null)
                         else {  // refusal() and positive legacy ZIP validation passed
                             try {
                                 SmpDfu.launchWithOwnershipHandoff(
                                     setState = { Dfu.state = it },
                                     setBusy = { Dfu.busy = it },
                                     finishDfu = { Ownership.finishDfu() },
-                                    relink = { if (RecordingAccount.epoch(this) == session) RecorderService.relink(this) },
+                                    relink = { if (RecordingAccount.epoch(this) == session) RecorderService.relink(this, devName) },
                                 ) { _ ->
                                     val f = File(cacheDir, "$model.zip").apply { writeBytes(zip) }
                                     val events = DeviceLog.channel()
-                                    Dfu.log = DfuLog(Ble.tag(p.getString("bleName", null) ?: model!!), p.getString("bleFw", null),
+                                    val logName = devName ?: model!!
+                                    Dfu.log = DfuLog(Ble.tag(logName), fw,
                                                      call.argument<String>("version") ?: "?", zip.size, sha, call.argument<Int>("battery"),
                                                      out = { d, t, l, f -> events.app(d, "dfu", t, l, f) },
                                                      allowLowBattery = allowLowBattery)
-                                    Dfu.start(this, addr!!, p.getString("bleName", null) ?: model!!, f)
+                                    Dfu.start(this, addr!!, logName, f)
                                 }
                                 result.success(null)
                             } catch (e: Throwable) {

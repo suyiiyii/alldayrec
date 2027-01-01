@@ -78,8 +78,9 @@ internal class Ownership(
         // A one-shot handoff from an authorized LR link to OTA DFU. Main thread consumes it.
         @Volatile private var dfu: Ownership? = null
         private var waiting = false
-        @Synchronized fun takeDfu(): Boolean {
+        @Synchronized fun takeDfu(deviceName: String? = null): Boolean {
             if (!waiting || dfu?.active() != true) return false
+            if (deviceName != null && dfu?.name != deviceName) return false
             waiting = false
             return true
         }
@@ -91,7 +92,7 @@ internal class Ownership(
         }
 
         /** Only a bound recorder can switch recording to BLE. */
-        fun maySwitch(ctx: Context): Boolean = RecordingAccount.prefs(ctx).contains("bleName")
+        fun maySwitch(ctx: Context): Boolean = BoundDeviceStore.list(RecordingAccount.prefs(ctx)).isNotEmpty()
 
         @Volatile private var login: Login? = null
         private class Login(val prefs: SharedPreferences, val bearer: String)
@@ -142,6 +143,9 @@ internal class Ownership(
             confirmErase: (Long) -> Boolean = { false },
         ) {
             val p = RecordingAccount.prefs(ctx)
+            if (select && !BoundDeviceStore.canAdd(p, name)) {
+                throw BoundDeviceStore.DeviceLimitException()
+            }
             val dir = java.io.File(RecordingAccount.root(ctx), "chunks")
             val bean = Bean.isBean(name)
             val seen = if (scan != null) scan.unique(name, address) else Ownership.scan(ctx, name, address)
@@ -155,14 +159,9 @@ internal class Ownership(
                         BeanLink(ctx, p, dir, { 5 }, {}, {}, { _, _ -> }, name).trial(device, a)
                     } else {
                         if (!select) check(device.bondState == android.bluetooth.BluetoothDevice.BOND_BONDED)
-                        BleLink(ctx, p, dir, dir, { 5 }, {}, {}, { _, _ -> }).trial(device, a)
+                        BleLink(ctx, p, dir, dir, { 5 }, {}, {}, { _, _ -> }, targetName = name).trial(device, a)
                     }
                     if (select || bean && a.active()) {
-                        if (p.getString("bleName", null) != name) {
-                            p.edit().remove("bleBoot").remove("bleBootAddress")
-                                .remove("bleOtaTransport").remove("bleOtaTransportAddress")
-                                .remove("bleModel").remove("bleFw").apply()
-                        }
                         a.select()
                     }
                 } finally { a.close() }
@@ -171,15 +170,18 @@ internal class Ownership(
 
         fun migrate(p: SharedPreferences) {
             val pending = p.getBoolean("bindPending", false) || p.getBoolean("bindForce", false)
-            p.edit().apply {
-                remove("bindPending").remove("bindForce")
-                if (pending) {
+            if (pending) {
+                p.edit().apply {
+                    remove("bindPending").remove("bindForce")
                     remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleBootAddress")
                         .remove("bleOtaTransport").remove("bleOtaTransportAddress")
                         .remove("bleModel").remove("bleFw")
                     if (p.getString("source", null) == "ble") remove("source").putBoolean("active", false)
-                }
-            }.apply()
+                }.apply()
+            } else {
+                p.edit().remove("bindPending").remove("bindForce").apply()
+            }
+            BoundDeviceStore.ensureMigrated(p)
         }
     }
 
@@ -209,8 +211,7 @@ internal class Ownership(
 
     fun valid() = current() && left() > 0
 
-    fun active() = committed && valid() && prefs.getString("bleName", null) == name &&
-        (bean || prefs.getString("bleAddress", null) == address)
+    fun active() = committed && valid() && BoundDeviceStore.contains(prefs, name, if (bean) null else address)
 
     /** Pure offline direct path for third-party D3200 beans (no server lease). */
     fun openOffline() {
@@ -272,8 +273,8 @@ internal class Ownership(
 
     fun select() {
         check(valid() && committed)
-        prefs.edit().putString("bleName", name).putString("bleAddress", address)
-            .remove("bleKicked").apply()
+        val existing = BoundDeviceStore.find(prefs, name)
+        BoundDeviceStore.upsert(prefs, name, address, enabled = existing?.enabled ?: true)
     }
 
     fun prepareDfu(): Boolean = synchronized(Companion) {

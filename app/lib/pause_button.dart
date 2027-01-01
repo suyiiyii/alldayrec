@@ -7,12 +7,13 @@ import 'recorder.dart';
 /// Pause the connected recorder for 15 min or 1 h, or go on: a menu (status sheet) or two buttons (recorder page).
 class PauseButton extends StatelessWidget {
   final bool paused, labels;
+  final String? device;
   final void Function(PlatformException? error) onDone;  // the caller words it (platformText)
-  const PauseButton({super.key, required this.paused, required this.onDone, this.labels = false});
+  const PauseButton({super.key, required this.paused, required this.onDone, this.labels = false, this.device});
 
   Future<void> _pause(int s) async {
     try {
-      await Recorder.pause(s);
+      await Recorder.pause(s, device: device);
       onDone(null);
     } on PlatformException catch (e) {
       onDone(e);
@@ -46,10 +47,11 @@ class PauseButton extends StatelessWidget {
 class BeanControls extends StatefulWidget {
   final bool connected, recording, noStorage;
   final int pausedMin;
+  final String? device;
   final void Function(PlatformException? error) onDone;
 
   const BeanControls({super.key, required this.connected, required this.recording, required this.noStorage,
-      required this.pausedMin, required this.onDone});
+      required this.pausedMin, required this.onDone, this.device});
 
   @override
   State<BeanControls> createState() => _BeanControlsState();
@@ -63,7 +65,7 @@ class _BeanControlsState extends State<BeanControls> {
     setState(() => busy = true);
     PlatformException? error;
     try {
-      await Recorder.beanControl(action, seconds);
+      await Recorder.beanControl(action, seconds, device: widget.device);
     } on PlatformException catch (e) {
       error = e;
     } finally {

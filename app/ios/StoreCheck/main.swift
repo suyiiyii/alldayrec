@@ -1979,4 +1979,54 @@ do {
   print("smp vectors ok")
 }
 
+// Multi-device concurrency: cross-device live-first queue ordering, D3200 Wi-Fi hotspot mutex, and split MicKillRecovery launchPlan
+do {
+  let now: Int64 = 1_800_000_000_000
+  let q = [
+    URL(fileURLWithPath: "/q/\(now - 3_600_000)@D3200-AAAA.ogg"),
+    URL(fileURLWithPath: "/q/\(now - 1_800_000)_g6_16000.ogg"),
+    URL(fileURLWithPath: "/q/\(now - 10_000)_g6_16000.ogg"),
+    URL(fileURLWithPath: "/q/\(now - 8_000)@LR-P1-BBBB.ogg"),
+    URL(fileURLWithPath: "/q/\(now - 5_000)@D3200-AAAA.ogg"),
+  ]
+  let ordered = Store.prioritizeQueue(
+    q,
+    holdOf: { $0 == "D3200-AAAA" ? now - 15_000 : nil },
+    liveFromOf: { $0 == "LR-P1-BBBB" ? now - 20_000 : nil },
+    nowMs: now
+  ).map(\.lastPathComponent)
+  check(ordered, [
+    "\(now - 10_000)_g6_16000.ogg",
+    "\(now - 8_000)@LR-P1-BBBB.ogg",
+    "\(now - 5_000)@D3200-AAAA.ogg",
+    "\(now - 3_600_000)@D3200-AAAA.ogg",
+    "\(now - 1_800_000)_g6_16000.ogg",
+  ], "any device live pieces go ahead of any device backlog")
+
+  // BeanWifiMutex: single hotspot lock across concurrent D3200 beans
+  BeanWifiMutex.reset()
+  check(BeanWifiMutex.holder(), nil, "wifi mutex initially free")
+  check(BeanWifiMutex.tryAcquire("D3200-AAAA"), true, "first bean acquires wifi mutex")
+  check(BeanWifiMutex.isBusyFor("D3200-BBBB"), true, "second bean sees mutex busy")
+  check(BeanWifiMutex.tryAcquire("D3200-BBBB"), false, "second bean refused wifi mutex")
+  BeanWifiMutex.release("D3200-BBBB")
+  check(BeanWifiMutex.holder(), "D3200-AAAA", "non-owner cannot release wifi mutex")
+  BeanWifiMutex.release("D3200-AAAA")
+  check(BeanWifiMutex.tryAcquire("D3200-BBBB"), true, "second bean acquires after owner releases")
+  BeanWifiMutex.reset()
+
+  // Split MicKillRecovery.launchPlan: background BLE restoration decoupled from foreground mic recovery
+  let bgBoth = MicKillRecovery.launchPlan(micEnabled: true, enabledBleDevices: ["D3200-AAAA", "LR-P1-BBBB"], hasCredentials: true, foreground: false)
+  check(bgBoth.restoreBleDevices, ["D3200-AAAA", "LR-P1-BBBB"], "background launch restores all enabled BLE devices")
+  check(bgBoth.micAction, .deferUntilForeground, "background launch defers mic recovery until foreground")
+
+  let fgBoth = MicKillRecovery.launchPlan(micEnabled: true, enabledBleDevices: ["D3200-AAAA"], hasCredentials: true, foreground: true)
+  check(fgBoth.restoreBleDevices, ["D3200-AAAA"], "foreground launch restores enabled BLE devices")
+  check(fgBoth.micAction, .autoRecoverNow, "foreground launch auto-recovers mic concurrently")
+
+  let noCred = MicKillRecovery.launchPlan(micEnabled: true, enabledBleDevices: ["D3200-AAAA"], hasCredentials: false, foreground: true)
+  check(noCred.restoreBleDevices, [], "signed-out launch restores no BLE devices")
+  check(noCred.micAction, .clearStale, "signed-out launch clears stale mic state")
+}
+
 print("storecheck ok")

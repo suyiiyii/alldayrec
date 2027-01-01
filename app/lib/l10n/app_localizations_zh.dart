@@ -208,7 +208,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get removeRecorder => '移除这台设备';
 
   @override
-  String get removeRecorderSub => '这台手机不再连接它，改用手机麦克风';
+  String get removeRecorderSub => '这台手机不再连接它，不影响其他设备和手机麦克风';
 
   @override
   String removeRecorderTitle(Object name) {
@@ -217,10 +217,11 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get removeRecorderBody =>
-      '这台手机将不再连接它，改用手机麦克风。设备里的录音不会删除，同账号的其他手机不受影响。\n\n如需重新配对或交给他人，长按录音豆按键 10 秒（进入绿灯呼吸配对模式）。';
+      '这台手机将不再连接它，不影响其他设备和手机麦克风。设备里的录音不会删除，同账号的其他手机不受影响。\n\n如需重新配对或交给他人，长按录音豆按键 10 秒（进入绿灯呼吸配对模式）。';
 
   @override
-  String get removeBeanBody => '这台手机将不再连接这颗录音豆，改用手机麦克风。录音豆本身和里面未取回的录音都不会更改。';
+  String get removeBeanBody =>
+      '这台手机将不再连接这颗录音豆，不影响其他设备和手机麦克风。录音豆本身和里面未取回的录音都不会更改。';
 
   @override
   String get resetPairing => '重置设备蓝牙配对';
@@ -2229,4 +2230,44 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get errRepairNotFound => '附近已找不到待重新配对的录音设备，请靠近后重试';
+
+  @override
+  String deviceLimitReached(Object max) {
+    return '最多同时添加 $max 台录音设备，请先移除一台再添加';
+  }
+
+  @override
+  String deviceLimitBanner(Object count, Object max) {
+    return '已添加 $count/$max 台录音设备（已达上限）';
+  }
+
+  @override
+  String deviceListHeader(Object count, Object max) {
+    return '已添加的设备（$count/$max）';
+  }
+
+  @override
+  String get alreadyAdded => '已添加';
+
+  @override
+  String get deviceDisabled => '未启用';
+
+  @override
+  String get deviceEnableSwitch => '连接这台设备';
+
+  @override
+  String get beanWifiOtherBusy => '另一台录音设备正在 Wi‑Fi 快传，请等它传完再试';
+
+  @override
+  String multiSourcesRecording(Object count) {
+    return '$count 个来源同时录音中';
+  }
+
+  @override
+  String activeSourcesCount(Object count) {
+    return '$count 路';
+  }
+
+  @override
+  String get phoneMicToggleSub => '可与录音硬件同时开启，互不影响';
 }

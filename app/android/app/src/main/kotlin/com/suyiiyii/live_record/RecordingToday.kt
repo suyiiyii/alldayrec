@@ -8,45 +8,87 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Pure JVM-testable per-day recorded-duration ledger for Android (counterpart of iOS RecordingToday).
- *  Counts actual audio duration (including offline and silent recordings), persists uploaded/deleted
- *  pieces per local calendar day, and automatically resets to 0 on midnight day rollover. */
+ *  Counts actual audio duration (including offline and silent recordings), deduplicates overlapping
+ *  timestamps across concurrent recording devices via time-interval union, persists uploaded/deleted
+ *  intervals per local calendar day, and automatically resets to 0 on midnight day rollover. */
 class TodayLedger(
     private val dayFormatter: (Long) -> String = ::localDayKey,
     private val dayStartResolver: (Long) -> Long = ::localDayStartMs,
 ) {
-    private val liveSeconds = HashMap<String, Double>()
+    private val unpositionedLiveSeconds = HashMap<String, Double>()
+    private val liveIntervalsByName = HashMap<String, List<Triple<String, Long, Long>>>()
     private val seenLive = HashSet<String>()
-    private val deletedSeconds = HashMap<String, Double>()
+
+    /** Legacy duration-only totals (used for upgrade compat & unpositioned addLive/recordDeleted calls). */
+    private val legacyDeletedSeconds = HashMap<String, Double>()
+    /** Merged disjoint `[startMs, endMs)` intervals per day for uploaded/deleted timestamped pieces. */
+    private val deletedIntervals = HashMap<String, MutableList<LongArray>>()
     private val seenDeleted = HashSet<String>()
-    private val spansByName = HashMap<String, List<Pair<String, Double>>>()
+    private val unpositionedSpansByName = HashMap<String, List<Pair<String, Double>>>()
 
     @Synchronized
     fun restoreDeleted(saved: Map<String, Double>) {
-        deletedSeconds.clear()
+        legacyDeletedSeconds.clear()
         for ((k, v) in saved) {
-            if (k.length == 10 && v > 0.0) deletedSeconds[k] = v
+            if (k.length == 10 && v > 0.0 && deletedIntervals[k].isNullOrEmpty()) {
+                legacyDeletedSeconds[k] = v
+            }
         }
     }
 
     @Synchronized
-    fun snapshotDeleted(): Map<String, Double> = HashMap(deletedSeconds)
+    fun restoreDeletedIntervals(saved: Map<String, List<LongArray>>) {
+        deletedIntervals.clear()
+        for ((k, list) in saved) {
+            if (k.length == 10 && list.isNotEmpty()) {
+                val merged = mergeIntervals(list)
+                if (merged.isNotEmpty()) {
+                    deletedIntervals[k] = merged
+                    legacyDeletedSeconds.remove(k)
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun snapshotDeleted(): Map<String, Double> {
+        val out = HashMap<String, Double>()
+        for ((k, v) in legacyDeletedSeconds) if (v > 0.0) out[k] = v
+        for ((k, list) in deletedIntervals) {
+            val sec = intervalSeconds(list)
+            if (sec > 0.0) out[k] = (out[k] ?: 0.0) + sec
+        }
+        return out
+    }
+
+    @Synchronized
+    fun snapshotDeletedIntervals(): Map<String, List<LongArray>> {
+        val out = HashMap<String, List<LongArray>>()
+        for ((k, list) in deletedIntervals) {
+            if (list.isNotEmpty()) out[k] = list.map { longArrayOf(it[0], it[1]) }
+        }
+        return out
+    }
 
     /** Splits a recorded piece `[startMs, startMs + seconds*1000)` across local midnight boundaries
      *  so pieces straddling 00:00 contribute the exact portion belonging to each calendar day. */
-    private fun splitByDay(startMs: Long, seconds: Double): List<Pair<String, Double>> {
+    private fun splitIntervalsByDay(startMs: Long, seconds: Double): List<Triple<String, Long, Long>> {
         if (seconds <= 0.0 || startMs <= 0L) return emptyList()
-        val endMs = startMs + (seconds * 1000.0).toLong()
-        val out = ArrayList<Pair<String, Double>>(2)
+        val durMs = Math.round(seconds * 1000.0)
+        if (durMs <= 0L) return emptyList()
+        val endMs = startMs + durMs
+        val out = ArrayList<Triple<String, Long, Long>>(2)
         var cursor = startMs
         while (cursor < endMs) {
             val dayKey = dayFormatter(cursor)
             val nextMidnight = nextDayStartMs(cursor)
             val segEnd = minOf(endMs, nextMidnight)
             if (segEnd > cursor) {
-                out += dayKey to ((segEnd - cursor) / 1000.0)
+                out += Triple(dayKey, cursor, segEnd)
             }
             if (nextMidnight <= cursor) break
             cursor = segEnd
@@ -65,67 +107,93 @@ class TodayLedger(
     fun addLive(name: String, day: String, seconds: Double) {
         if (seconds <= 0.0 || name in seenLive || name in seenDeleted) return
         seenLive += name
-        val spans = listOf(day to seconds)
-        spansByName[name] = spans
-        liveSeconds[day] = (liveSeconds[day] ?: 0.0) + seconds
+        unpositionedSpansByName[name] = listOf(day to seconds)
+        unpositionedLiveSeconds[day] = (unpositionedLiveSeconds[day] ?: 0.0) + seconds
     }
 
     @Synchronized
     fun addLiveSpan(name: String, startMs: Long, seconds: Double) {
         if (seconds <= 0.0 || name in seenLive || name in seenDeleted) return
-        val spans = splitByDay(startMs, seconds)
+        val spans = splitIntervalsByDay(startMs, seconds)
         if (spans.isEmpty()) return
         seenLive += name
-        spansByName[name] = spans
-        for ((d, sec) in spans) {
-            liveSeconds[d] = (liveSeconds[d] ?: 0.0) + sec
-        }
+        liveIntervalsByName[name] = spans
     }
 
     @Synchronized
     fun recordDeleted(name: String, day: String, seconds: Double) {
         if (name in seenDeleted) return
-        val spans = spansByName[name] ?: if (seconds > 0.0) listOf(day to seconds) else emptyList()
-        applyDeletedLocked(name, spans, keepDay = day)
+        val liveIntervals = liveIntervalsByName.remove(name)
+        if (liveIntervals != null) {
+            seenLive.remove(name)
+            seenDeleted += name
+            for ((d, s, e) in liveIntervals) addDeletedIntervalLocked(d, s, e)
+            pruneOldDays(keepDay = liveIntervals.lastOrNull()?.first ?: day)
+            return
+        }
+        val spans = unpositionedSpansByName.remove(name) ?: if (seconds > 0.0) listOf(day to seconds) else emptyList()
+        if (seenLive.remove(name)) {
+            for ((d, sec) in spans) {
+                unpositionedLiveSeconds[d] = maxOf(0.0, (unpositionedLiveSeconds[d] ?: 0.0) - sec)
+            }
+        }
+        seenDeleted += name
+        for ((d, sec) in spans) {
+            if (sec > 0.0) legacyDeletedSeconds[d] = (legacyDeletedSeconds[d] ?: 0.0) + sec
+        }
+        pruneOldDays(keepDay = day)
     }
 
     @Synchronized
     fun recordDeletedSpan(name: String, startMs: Long, seconds: Double) {
         if (name in seenDeleted) return
-        val spans = spansByName[name] ?: splitByDay(startMs, seconds)
-        val keepDay = spans.lastOrNull()?.first ?: dayFormatter(startMs)
-        applyDeletedLocked(name, spans, keepDay = keepDay)
-    }
-
-    private fun applyDeletedLocked(name: String, spans: List<Pair<String, Double>>, keepDay: String) {
-        if (seenLive.remove(name)) {
-            for ((d, sec) in spans) {
-                liveSeconds[d] = maxOf(0.0, (liveSeconds[d] ?: 0.0) - sec)
+        val spans = liveIntervalsByName.remove(name) ?: splitIntervalsByDay(startMs, seconds)
+        seenLive.remove(name)
+        unpositionedSpansByName.remove(name)?.let { old ->
+            for ((d, sec) in old) {
+                unpositionedLiveSeconds[d] = maxOf(0.0, (unpositionedLiveSeconds[d] ?: 0.0) - sec)
             }
         }
         seenDeleted += name
-        for ((d, sec) in spans) {
-            if (sec > 0.0) deletedSeconds[d] = (deletedSeconds[d] ?: 0.0) + sec
+        for ((d, s, e) in spans) {
+            addDeletedIntervalLocked(d, s, e)
         }
+        val keepDay = spans.lastOrNull()?.first ?: dayFormatter(startMs)
         pruneOldDays(keepDay = keepDay)
     }
 
-    /** Returns recorded seconds for [day] = finalized pieces (live + uploaded/deleted) plus only
-     *  the currently open unflushed `.part` piece starting at [activePieceStartMs] (0 when idle or
-     *  immediately after rotation), clipped to midnight so overnight recordings roll over cleanly. */
+    private fun addDeletedIntervalLocked(day: String, startMs: Long, endMs: Long) {
+        if (endMs <= startMs) return
+        val list = deletedIntervals.getOrPut(day) { ArrayList() }
+        list += longArrayOf(startMs, endMs)
+        deletedIntervals[day] = mergeIntervals(list)
+    }
+
+    /** Returns recorded seconds for [day] = time-interval union of finalized pieces (uploaded/deleted + live queue)
+     *  plus the currently open unflushed `.part` piece starting at [activeStartMs] (0 when idle), plus any legacy
+     *  unpositioned seconds, clipped to midnight so overnight recordings roll over cleanly without double-counting
+     *  concurrent devices. */
     @Synchronized
     fun secondsForDay(day: String, activeStartMs: Long = 0L, nowMs: Long = 0L): Int {
-        var total = (liveSeconds[day] ?: 0.0) + (deletedSeconds[day] ?: 0.0)
+        val intervals = ArrayList<LongArray>()
+        deletedIntervals[day]?.let { intervals.addAll(it) }
+        for (spans in liveIntervalsByName.values) {
+            for ((d, s, e) in spans) {
+                if (d == day && e > s) intervals += longArrayOf(s, e)
+            }
+        }
         if (activeStartMs > 0L && nowMs > activeStartMs) {
             val todayKey = dayFormatter(nowMs)
             if (todayKey == day) {
                 val clippedStart = maxOf(activeStartMs, dayStartResolver(nowMs))
                 if (nowMs > clippedStart) {
-                    total += (nowMs - clippedStart) / 1000.0
+                    intervals += longArrayOf(clippedStart, nowMs)
                 }
             }
         }
-        return maxOf(0, Math.round(total).toInt())
+        val unionSec = intervalSeconds(mergeIntervals(intervals))
+        val unpositioned = (unpositionedLiveSeconds[day] ?: 0.0) + (legacyDeletedSeconds[day] ?: 0.0)
+        return maxOf(0, Math.round(unionSec + unpositioned).toInt())
     }
 
     @Synchronized
@@ -134,22 +202,53 @@ class TodayLedger(
 
     @Synchronized
     fun reset() {
-        liveSeconds.clear()
+        unpositionedLiveSeconds.clear()
+        liveIntervalsByName.clear()
         seenLive.clear()
-        deletedSeconds.clear()
+        legacyDeletedSeconds.clear()
+        deletedIntervals.clear()
         seenDeleted.clear()
-        spansByName.clear()
+        unpositionedSpansByName.clear()
     }
 
     private fun pruneOldDays(keepDay: String) {
-        if (deletedSeconds.size <= 3) return
-        val sorted = deletedSeconds.keys.sortedDescending()
-        for (old in sorted.drop(3)) {
-            if (old != keepDay) deletedSeconds.remove(old)
+        val allDays = (legacyDeletedSeconds.keys + deletedIntervals.keys).sortedDescending()
+        if (allDays.size <= 3) return
+        for (old in allDays.drop(3)) {
+            if (old != keepDay) {
+                legacyDeletedSeconds.remove(old)
+                deletedIntervals.remove(old)
+            }
         }
     }
 
     companion object {
+        fun mergeIntervals(raw: List<LongArray>): MutableList<LongArray> {
+            if (raw.isEmpty()) return ArrayList()
+            val valid = raw.filter { it.size >= 2 && it[1] > it[0] }
+                .sortedWith(compareBy<LongArray>({ it[0] }, { it[1] }))
+            if (valid.isEmpty()) return ArrayList()
+            val merged = ArrayList<LongArray>(valid.size)
+            var curStart = valid[0][0]
+            var curEnd = valid[0][1]
+            for (i in 1 until valid.size) {
+                val s = valid[i][0]
+                val e = valid[i][1]
+                if (s <= curEnd) {
+                    if (e > curEnd) curEnd = e
+                } else {
+                    merged += longArrayOf(curStart, curEnd)
+                    curStart = s
+                    curEnd = e
+                }
+            }
+            merged += longArrayOf(curStart, curEnd)
+            return merged
+        }
+
+        fun intervalSeconds(merged: List<LongArray>): Double =
+            merged.sumOf { (it[1] - it[0]) } / 1000.0
+
         fun localDayKey(epochMs: Long): String =
             SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(epochMs))
 
@@ -191,6 +290,7 @@ class TodayLedger(
 /** Process-wide Android today's recorded-duration tracker scoped to the active account queue. */
 object RecordingToday {
     private const val PREF_DELETED = "todayDeletedJson"
+    private const val PREF_DELETED_INTERVALS = "todayDeletedIntervalsJson"
     private val lock = Any()
     private val ledger = TodayLedger()
     private var activeDirPath: String? = null
@@ -281,6 +381,27 @@ object RecordingToday {
         ledger.reset()
         activeDirPath = path
         lastSyncedDirMs = 0L
+        val rawIntervals = runCatching { prefs.getString(PREF_DELETED_INTERVALS, null) }.getOrNull()
+        if (!rawIntervals.isNullOrBlank()) {
+            runCatching {
+                val obj = JSONObject(rawIntervals)
+                val map = HashMap<String, List<LongArray>>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val arr = obj.optJSONArray(k) ?: continue
+                    val list = ArrayList<LongArray>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val pair = arr.optJSONArray(i) ?: continue
+                        if (pair.length() >= 2) {
+                            list += longArrayOf(pair.optLong(0, 0L), pair.optLong(1, 0L))
+                        }
+                    }
+                    if (list.isNotEmpty()) map[k] = list
+                }
+                ledger.restoreDeletedIntervals(map)
+            }
+        }
         val raw = runCatching { prefs.getString(PREF_DELETED, null) }.getOrNull()
         if (!raw.isNullOrBlank()) {
             runCatching {
@@ -308,12 +429,23 @@ object RecordingToday {
     }
 
     private fun persistDeletedLocked(prefs: SharedPreferences) {
-        val obj = JSONObject()
+        val durObj = JSONObject()
         for ((k, v) in ledger.snapshotDeleted()) {
-            obj.put(k, v)
+            durObj.put(k, v)
+        }
+        val intObj = JSONObject()
+        for ((k, list) in ledger.snapshotDeletedIntervals()) {
+            val arr = JSONArray()
+            for (pair in list) {
+                arr.put(JSONArray().put(pair[0]).put(pair[1]))
+            }
+            intObj.put(k, arr)
         }
         runCatching {
-            prefs.edit()?.putString(PREF_DELETED, obj.toString())?.apply()
+            prefs.edit()
+                ?.putString(PREF_DELETED, durObj.toString())
+                ?.putString(PREF_DELETED_INTERVALS, intObj.toString())
+                ?.apply()
         }
     }
 }

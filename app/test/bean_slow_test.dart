@@ -132,7 +132,7 @@ void main() {
       locale: const Locale('zh'),
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
-      home: const Scaffold(body: RecorderPage(onSource: _noop)),
+      home: const Scaffold(body: RecorderDetailPage(deviceName: 'D3200-TEST', onSource: _noop)),
     ));
     await tester.pumpAndSettle();
 
@@ -355,7 +355,7 @@ void main() {
       locale: const Locale('zh'),
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
-      home: const Scaffold(body: RecorderPage(onSource: _noop)),
+      home: const Scaffold(body: RecorderDetailPage(deviceName: 'D3200-TEST', onSource: _noop)),
     ));
     await tester.pumpAndSettle();
 

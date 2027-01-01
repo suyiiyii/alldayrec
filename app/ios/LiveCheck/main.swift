@@ -1550,4 +1550,33 @@ do {
   check(subMin.neutralForPending.behindWarn, nil, "neutralForPending clears behindWarn")
 }
 
+// Multi-device TodayLedger time-interval union deduplication
+do {
+  let cal = GlanceDay()
+  let base: Int64 = 1_767_312_000_000
+  let dayKey = cal.key(base)
+  var ledger = TodayLedger()
+  // Phone mic [0, 10s), D3200 [5, 15s), LR [8, 12s) -> union is [0, 15s) = 15s (not 24s)
+  let beanSpan = "bean1" + "@" + "D3200-1.ogg"
+  let lrSpan = "lr1" + "@" + "LR-P1-2.ogg"
+  ledger.addLiveSpan(name: "mic1.ogg", startMs: base, seconds: 10.0, calendar: cal)
+  ledger.addLiveSpan(name: beanSpan, startMs: base + 5_000, seconds: 10.0, calendar: cal)
+  ledger.addLiveSpan(name: lrSpan, startMs: base + 8_000, seconds: 4.0, calendar: cal)
+  check(Int(ledger.seconds(day: dayKey).rounded()), 15, "concurrent overlapping pieces deduplicated by union")
+
+  // Deleting mic1 moves it to deletedIntervals while union with live bean1 stays 15s
+  ledger.deleteSpan(name: "mic1.ogg", startMs: base, seconds: 10.0, calendar: cal)
+  check(Int(ledger.seconds(day: dayKey).rounded()), 15, "union preserved across live + deleted intervals")
+
+  ledger.deleteSpan(name: beanSpan, startMs: base + 5_000, seconds: 10.0, calendar: cal)
+  ledger.deleteSpan(name: lrSpan, startMs: base + 8_000, seconds: 4.0, calendar: cal)
+  let persisted = ledger.persistedDeletedIntervals()
+  check(persisted[dayKey]?.count, 1, "overlapping deleted intervals merge to one")
+  check(persisted[dayKey]?.first, [base, base + 15_000], "merged deleted interval spans [0, 15s)")
+
+  var restored = TodayLedger()
+  restored.restore(deletedIntervals: persisted)
+  check(Int(restored.seconds(day: dayKey).rounded()), 15, "restored deleted intervals preserve union total")
+}
+
 print("livecheck ok")

@@ -60,6 +60,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         const val MAX_BATCH = 30        // pieces in one request
         const val BATCH_GAP_MS = 1500L  // starts further apart than this are not one stretch (only 1 s pieces get batched)
         const val HALT_MS = 30 * 60_000L  // a refused queue tries again after this on its own (haltedAt)
+        const val LIVE_RECENCY_MS = 300_000L  // pieces within 5 min without an older hold/liveFrom marker count as live
         /** The latest upload's answer said the live page is open (slice.watched): until a minute after it (elapsedRealtime). */
         @Volatile var watchedUntil = 0L
         /** The pieces waiting, oldest first: the directory is the queue. */
@@ -125,15 +126,36 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
             }
             return out
         }
+
+        /** Cross-device live-first queue prioritization: ANY device's live pieces (phone mic or any connected hardware)
+         *  always go ahead of ANY device's historical offline backlog (e.g. a bean's SD card catch-up or Wi-Fi fast
+         *  transfer backlog). Within each tier, chronological start order is preserved. */
+        fun prioritizeQueue(
+            q: List<File>,
+            holdOf: (String) -> Long?,
+            liveFromOf: (String) -> Long?,
+            nowMs: Long = System.currentTimeMillis(),
+        ): List<File> {
+            if (q.size <= 1) return q
+            val isLive = { f: File ->
+                val d = deviceOf(f)
+                val t = startMs(f)
+                if (d.isNotEmpty()) {
+                    val marker = holdOf(d) ?: liveFromOf(d)
+                    if (marker != null) t >= marker
+                    else t >= nowMs - LIVE_RECENCY_MS && t <= nowMs + 60_000L
+                } else {
+                    t >= nowMs - LIVE_RECENCY_MS && t <= nowMs + 60_000L
+                }
+            }
+            return q.filter(isLive) + q.filterNot(isLive)
+        }
     }
 
-    /** A recorder's pieces from its hold (a bean's: its live transfer) on go first: what is said now, ahead of a backlog
-     *  read off its card or left by an outage (11-20: after a Wi-Fi fast transfer the live page waited 4 min). */
-    private fun files(): List<File> {
-        val q = queue(dir)
-        val ahead = { f: File -> (hold(deviceOf(f)) ?: liveFrom(deviceOf(f)))?.let { startMs(f) >= it } ?: false }
-        return q.filter(ahead) + q.filterNot(ahead)
-    }
+    /** Any device's live pieces go first, ahead of any device's historical offline backlog (11-20: after a Wi-Fi
+     *  fast transfer the live page waited 4 min; multi-device: a bean's backlog never stalls phone mic or another bean's live). */
+    private fun files(): List<File> =
+        prioritizeQueue(queue(dir), ::hold, ::liveFrom)
 
     /** Where the server's finalization waits for a recorder's backlog (BleLink.holdAhead), null: it does not. */
     private fun hold(device: String) = prefs.getLong("hold:$device", -1).takeIf { device.isNotEmpty() && it >= 0 }
@@ -385,7 +407,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         watchedUntil = if (s.optBoolean("watched")) android.os.SystemClock.elapsedRealtime() + 60_000 else 0
         val fg = s.optInt("foreground"); val bg = s.optInt("background"); val off = s.optInt("screenOff")
         if (minOf(fg, bg, off) < 1) return
-        RecorderService.slicer?.apply { fgS = fg; bgS = bg; offS = off }
+        RecorderService.updateSlices(fg, bg, off)
         if (prefs.getInt("foreground", 0) == fg && prefs.getInt("background", 0) == bg && prefs.getInt("screenOff", 0) == off) return
         prefs.edit().putInt("foreground", fg).putInt("background", bg).putInt("screenOff", off).apply()  // on a change only: an answer a second
         Log.i("live-record", "slices from the server: fg=$fg bg=$bg off=$off")

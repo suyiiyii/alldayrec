@@ -124,7 +124,8 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   func start() {
     Ownership.migrate(prefs)
     _ = BeanLink.path  // start the monitor now: one started on the first read still reports [] unsatisfied
-    q.sync { central = CBCentralManager(delegate: self, queue: q, options: [CBCentralManagerOptionRestoreIdentifierKey: BeanLink.restoreId]) }
+    let rid = "\(BeanLink.restoreId).\(Ble.tag(name))"
+    q.sync { central = CBCentralManager(delegate: self, queue: q, options: [CBCentralManagerOptionRestoreIdentifierKey: rid]) }
     Thread.detachNewThread { self.loop() }
     DispatchQueue.main.async { [self] in
       back = UIApplication.shared.applicationState == .background
@@ -185,6 +186,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
 
   func stop() {
     on = false
+    wifiLeave()
     access?.close()
     slowWake.signal()
     DispatchQueue.main.async { [self] in observers.forEach { NotificationCenter.default.removeObserver($0) }; observers = [] }
@@ -213,10 +215,16 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     while on && autoreleasepool(invoking: pass) {}
   }
 
+  private func isBound() -> Bool { BoundDeviceStore.contains(prefs, name: name) }
+  private func storedBleId() -> UUID? {
+    guard let addr = BoundDeviceStore.find(prefs, name: name)?.address else { return nil }
+    return UUID(uuidString: addr)
+  }
+
   /// A scan and a session, or a wait for Bluetooth. false: unbound, the thread ends.
   private func pass() -> Bool {
     sync.wifiWait()
-    guard Bean.isBean(name), prefs.string(forKey: "bleName") == name else { endSlowWaitTask(); linkState = ["code": "unbound"]; return false }
+    guard Bean.isBean(name), isBound() else { endSlowWaitTask(); linkState = ["code": "unbound"]; return false }
     switch radio {
     case .poweredOn: break
     case .unknown, .resetting: endSlowWaitTask(); Thread.sleep(forTimeInterval: 0.2); return true  // the central's first word still to come
@@ -265,7 +273,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     q.sync { round = id; bareSaid = false }
     linkState = lastSeen.map { ["code": "away", "lastSeen": $0] } ?? ["code": "scanning", "name": name]
     found.clear()
-    let known = prefs.string(forKey: "bleId").flatMap(UUID.init(uuidString:))
+    let known = storedBleId()
     let held = q.sync { () -> Bool in
       guard let c = central else { return false }
       let held = known.map { id in c.retrieveConnectedPeripherals(withServices: [BeanLink.service]).contains { $0.identifier == id } } ?? false
@@ -276,9 +284,9 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     wifiDone()  // a fast transfer the app went to the background in is over: iOS wakes it for the bean
     endSlowWaitTask()  // find() has re-registered connect + scan with CoreBluetooth; slow wait protection is done
     var p: (CBPeripheral, String)?
-    while p == nil && on && poweredOn && prefs.string(forKey: "bleName") == name && mono() - t0 < budget { sync.wifiWait(); p = found.poll(1) }
+    while p == nil && on && poweredOn && isBound() && mono() - t0 < budget { sync.wifiWait(); p = found.poll(1) }
     // time up, or an app suspended past it woken by the request completing: what woke it comes in now
-    if p == nil && on && poweredOn && prefs.string(forKey: "bleName") == name { p = found.poll(1) }
+    if p == nil && on && poweredOn && isBound() { p = found.poll(1) }
     q.sync {
       if central?.state == .poweredOn {
         central?.stopScan()
@@ -287,7 +295,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
       waitFor = nil
     }
     let outcome = p != nil ? "found" : !on ? "cancelled" : !poweredOn ? "unavailable"
-      : prefs.string(forKey: "bleName") != name ? "unbound" : "timeout"
+      : !isBound() ? "unbound" : "timeout"
     if p != nil { phase = id }
     scanTiming(["phase": id, "reason": reason, "budgetMs": budget, "elapsedMs": mono() - t0, "outcome": outcome, "path": p?.1 ?? NSNull()])
     return on && poweredOn ? p : nil
@@ -300,7 +308,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
 
   private func isPeripheralHeld(cancelIfConnected: Bool = false) -> Bool? {
-    let known = prefs.string(forKey: "bleId").flatMap(UUID.init(uuidString:))
+    let known = storedBleId()
     return q.sync { () -> Bool? in
       guard let c = central, c.state == .poweredOn, let known else { return nil }
       let matched = c.retrieveConnectedPeripherals(withServices: [BeanLink.service]).filter { $0.identifier == known }
@@ -327,7 +335,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
       aborted = "no_bg_task"
     } else {
       while mono() - t0 < plan.delayMs {
-        if !on || prefs.string(forKey: "bleName") != name { aborted = "stopped"; break }
+        if !on || !isBound() { aborted = "stopped"; break }
         if !poweredOn { aborted = "bluetooth_off"; break }
         if wifiWanted { aborted = "wifi"; break }
         if Dfu.busy { aborted = "dfu"; break }
@@ -478,7 +486,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   func receive(_ ms: Int64) throws -> [UInt8]? {
     try checkAccess()
     // Bluetooth off: no disconnect callback comes; unbound: this phone no longer connects to it
-    guard on, trialAccess != nil || prefs.string(forKey: "bleName") == name else { throw BeanSync.Gone() }
+    guard on, trialAccess != nil || isBound() else { throw BeanSync.Gone() }
     if let w = wifi { return try w.receive(ms) }
     guard poweredOn else { throw BeanSync.Gone() }
     guard let note = notes.poll(Double(ms) / 1000) else { return nil }
@@ -533,13 +541,22 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8], config: BeanHotspotConfig) throws {
     try checkAccess()
+    guard BeanWifiMutex.tryAcquire(name) else {
+      let other = BeanWifiMutex.holder()
+      log("bean_wifi_busy", "另一台录音设备（\(other ?? "?")）正在 Wi-Fi 快传，先继续蓝牙传输", "warn", ["holder": other ?? NSNull()], nil)
+      throw Bean.Fail("another bean holds Wi-Fi fast transfer (\(other ?? "?"))", note: "beanWifiOtherBusy")
+    }
     q.sync { wifiHeard = false }
     let w = BeanWifi(device: name, ssid: ssid, password: password, hotspotConfig: config)
     w.onStep = { [weak self] step, n in self?.sync.wifiAt(["step": step, "try": n]) }
     wifi = w  // the BLE link goes meanwhile (the bean drops it): its end must not end the session
     do { try w.open(endpoint) } catch { wifiLeave(); throw error }
   }
-  func wifiLeave() { wifi?.close(); wifi = nil }
+  func wifiLeave() {
+    defer { BeanWifiMutex.release(name) }
+    wifi?.close()
+    wifi = nil
+  }
   func wifiReconnect() throws {
     try checkAccess()
     guard let w = wifi else { throw BeanSync.Gone("no Wi-Fi socket") }
@@ -548,7 +565,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   /// With the bean's BLE as iOS has it now: a link to it held (this app's or another's, a reconnect), its peripheral's state.
   func wifiState() -> [String: Any] {
     let ble = q.sync { () -> [String: Any] in
-      let known = prefs.string(forKey: "bleId").flatMap(UUID.init(uuidString:))
+      let known = storedBleId()
       let held = central.flatMap { c in c.state != .poweredOn ? nil : known.map { id in c.retrieveConnectedPeripherals(withServices: [BeanLink.service]).contains { $0.identifier == id } } }
       return ["ble_held": held ?? NSNull(), "ble_state": peripheral.map { $0.state.rawValue } ?? NSNull()]
     }
@@ -606,9 +623,9 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
 
   func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData a: [String: Any], rssi dbm: NSNumber) {
-    guard on, prefs.string(forKey: "bleName") == name else { return }
+    guard on, isBound() else { return }
     let mfr = (a[CBAdvertisementDataManufacturerDataKey] as? Data).map { [UInt8]($0) }
-    let n = mfr.flatMap(Bean.name), known = prefs.string(forKey: "bleId") == p.identifier.uuidString
+    let n = mfr.flatMap(Bean.name), known = storedBleId() == p.identifier
     if n == nil && !bareSaid {  // once a scan: does the name come only in the scan response (none in the background)?
       bareSaid = true
       DeviceLog.app(name, "bean_scan", "扫到录音豆的服务，广播里没有厂商数据（没有名字）：按上次的设备标识\(known ? "认出" : "没认出")",

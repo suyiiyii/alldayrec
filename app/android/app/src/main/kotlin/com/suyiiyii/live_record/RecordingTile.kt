@@ -34,7 +34,7 @@ class RecordingTile : TileService() {
             val board = RecorderService.link
             val ble = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
                 .getString("flutter.source", "mic") == "ble"
-            val active = tileRecording(ble, RecorderService.slicer != null && board == null && b == null,
+            val active = tileRecording(ble, RecorderService.slicer != null,
                 b?.connected ?: (board?.state?.get("code") == "connected"), b != null,
                 b?.hw?.get("recording") as? Boolean,
                 (b?.pausedUntil ?: board?.pausedUntil ?: 0L) > System.currentTimeMillis())

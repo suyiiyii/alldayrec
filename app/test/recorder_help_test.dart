@@ -38,8 +38,12 @@ void main() {
       if (call.method == 'listen') listens.add(call.arguments['on'] as bool);
       return null;
     });
+    final boundName = recorder['name'] as String?;
     await tester.pumpWidget(MaterialApp(key: UniqueKey(), locale: locale, localizationsDelegates: AppLocalizations.localizationsDelegates,
-        supportedLocales: AppLocalizations.supportedLocales, home: const Scaffold(body: RecorderPage(onSource: _noop))));
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: boundName == null
+            ? const Scaffold(body: RecorderPage(onSource: _noop))
+            : Scaffold(body: RecorderDetailPage(deviceName: boundName, onSource: _noop))));
     await tester.pump();
     await tester.pump();
   }

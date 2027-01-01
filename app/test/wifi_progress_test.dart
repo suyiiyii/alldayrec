@@ -102,7 +102,7 @@ void main() {
   bool on() => step != null && step!['step'] != 'done';
   bool waits(Map w) => const ['asked', 'reopen', 'back'].contains(w['step']);  // Bluetooth waited for (the fake's is down)
   Future<void> open(WidgetTester tester, {Map<String, Object?>? at = const {'step': 'transfer'}, Locale locale = const Locale('en'),
-      Widget page = const Scaffold(body: RecorderPage(onSource: _noop))}) async {
+      Widget page = const Scaffold(body: RecorderDetailPage(deviceName: 'D3200-TEST', onSource: _noop))}) async {
     SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'token': 'test', 'source': 'ble'});
     calls = [];
     step = at;
@@ -167,7 +167,7 @@ void main() {
   // #422 review N1: the bean not back at asked, reopen or back (Bluetooth down, nothing moves): the 2 s status only, the
   // home page's chip and the device page alike; the transfer again: 0.05 s
   testWidgets('waiting for Bluetooth: no 0.05 s reads', (tester) async {
-    for (final page in [const Home(), const Scaffold(body: RecorderPage(onSource: _noop))]) {
+    for (final page in [const Home(), const Scaffold(body: RecorderDetailPage(deviceName: 'D3200-TEST', onSource: _noop))]) {
       for (final w in <Map<String, Object?>>[{'step': 'asked'}, {'step': 'reopen', 'reopen': 1}, {'step': 'back', 'end': 'all', 's': 45, 'ms': 2000}]) {
         await open(tester, at: w, page: page);
         await tester.pump(const Duration(seconds: 4));
