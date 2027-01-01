@@ -22,18 +22,22 @@ static void ocrypto_sha256(uint8_t *r, const uint8_t *in, size_t n)
     assert(EVP_Digest(in, n, r, NULL, EVP_sha256(), NULL));
 }
 
-static int ocrypto_ed25519_verify(const uint8_t *sig, const uint8_t *m, size_t n, const uint8_t *pk)
+typedef struct { uint64_t b[112]; } ocrypto_ed25519_ctx;  // the board's is this big or so, and wiped over here as there
+static int ocrypto_ed25519_verify_ctx(ocrypto_ed25519_ctx *ctx, const uint8_t *sig, const uint8_t *m, size_t n, const uint8_t *pk)
 {
     EVP_PKEY *k = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, pk, 32);
     EVP_MD_CTX *c = EVP_MD_CTX_new();
     bool ok = k && EVP_DigestVerifyInit(c, NULL, NULL, NULL, k) == 1 && EVP_DigestVerify(c, sig, 64, m, n) == 1;
     EVP_MD_CTX_free(c);
     EVP_PKEY_free(k);
+    memset(ctx, 0xA5, sizeof(*ctx));
     return ok ? 0 : -1;
 }
 
 // --- the Zephyr API src/lr_auth.c uses, on one thread: queued work and the store thread run when the test says so
 #define CONFIG_LR_TENANT_AUTH 1
+#define CONFIG_BT_SMP_MIN_ENC_KEY_SIZE 16
+#define BUILD_ASSERT(x, ...) _Static_assert(x, #x)
 #define TRANSPORT_H  // src/transport.h: the two it takes are here
 #define K_MUTEX_DEFINE(name) bool name
 #define K_SEM_DEFINE(name, ...) int name
@@ -56,8 +60,8 @@ typedef long atomic_val_t;
 struct k_work;
 enum bt_security_err { BT_SECURITY_ERR_SUCCESS, BT_SECURITY_ERR_PAIR_NOT_ALLOWED = 6 };
 enum { BT_SECURITY_L1 = 1, BT_SECURITY_L2 };
-struct bt_conn { int security; };
-struct bt_conn_pairing_feat { int x; };
+struct bt_conn { int security; uint8_t key; };
+struct bt_conn_pairing_feat { uint8_t max_enc_key_size; };
 typedef struct { int x; } bt_addr_le_t;
 struct bt_gatt_attr {
     ssize_t (*write)(struct bt_conn *, const struct bt_gatt_attr *, const void *, uint16_t, uint16_t, uint8_t);
@@ -78,7 +82,8 @@ typedef ssize_t (*settings_read_cb)(void *arg, void *data, size_t len);
 static int64_t now_ms;
 static struct bt_conn phone;
 static bool linked;
-static int drops, unpairs;
+static int link_gen, refs;
+static int drops, unpairs, others_gone;
 static int64_t k_uptime_get(void) { return now_ms; }
 static unsigned int irq_lock(void) { return 0; }
 static void irq_unlock(unsigned int k) {}
@@ -90,9 +95,10 @@ static int k_sem_take(int *s, int t) { return *s ? *s = 0, 0 : (now_ms += t, -11
 static void k_work_reschedule(int64_t *w, int64_t ms) { *w = now_ms + ms; }
 static void k_work_cancel_delayable(int64_t *w) { *w = -1; }
 static struct bt_conn *get_current_connection(void) { return linked ? &phone : NULL; }
-static struct bt_conn *lr_conn_ref(atomic_val_t *gen) { return *gen = 0, get_current_connection(); }
-static void bt_conn_unref(struct bt_conn *c) {}
+static struct bt_conn *lr_conn_ref(atomic_val_t *gen) { return *gen = link_gen, refs += linked, get_current_connection(); }
+static void bt_conn_unref(struct bt_conn *c) { refs--; }
 static int bt_conn_get_security(struct bt_conn *c) { return c->security; }
+static uint8_t bt_conn_enc_key_size(struct bt_conn *c) { return c->security >= BT_SECURITY_L2 ? c->key : 0; }
 static const bt_addr_le_t *bt_conn_get_dst(struct bt_conn *c) { static bt_addr_le_t a; return &a; }
 static int bt_conn_disconnect(struct bt_conn *c, int why) { drops += linked; return 0; }  // disconnected() comes later
 static uint8_t lr_bt_id(void) { return 0; }
@@ -177,7 +183,7 @@ static int settings_load_subtree_direct(const char *key, int (*cb)(const char *,
 }
 int lr_store_blank(void) { return !flash_blank; }
 static int changed;
-void lr_owner_changed(void) { changed++; }
+void lr_owner_changed(void) { assert(!refs); changed++; }  // advertising needs the link's object back
 
 // a boot, up to whose it is: an erase due is left for lr_owner_settle()
 static struct lr_owner boot(void)
@@ -353,7 +359,7 @@ static void replay(int upto)
 
 static void frames(void)
 {
-    uint8_t f[20], b[241] = {0};
+    uint8_t f[20] = {0}, b[241] = {0};
     // HELLO
     rx = (struct lr_auth){.type = LR_AUTH_HELLO};
     assert(lr_auth_take(&rx, &m, false, (uint8_t[]){1, 1, 0, 0, 1, 0, 0}, 7) == -LR_AUTH_VERSION);
@@ -473,7 +479,7 @@ static void signatures(void)
     memset(m.cert + 33, 0, 32), m.cert[33] = 1;
     memset(m.cert + 113, 0, 64), m.cert[113] = 1;
     memcpy(s + 8, m.cert, LR_CERT_SIGNED);
-    assert(!ocrypto_ed25519_verify(m.cert + 113, s, sizeof(s), m.cert + 33));
+    assert(!ocrypto_ed25519_verify_ctx(&m.ctx, m.cert + 113, s, sizeof(s), m.cert + 33));
     prove_cert();
     assert(lr_auth_cert(&m, &blank) == LR_AUTH_BAD_SIG);
     // keys of order 1, 2, 4 and 8, and the same points and others not canonical, either sign
@@ -583,6 +589,7 @@ int lr_store_auth(uint32_t round, uint32_t what)
     return 0;
 }
 void lr_store_opened(void) { assert(lr_auth_conn()); opens++; }
+int lr_store_forget_others(struct bt_conn *c) { assert(!flash_blank && owner.state == LR_REBIND); return others_gone++; }
 
 static const struct bt_gatt_attr auth_attr = {lr_auth_write, NULL, BT_GATT_PERM_WRITE},
     secure_attr = {lr_auth_write, "secure", BT_GATT_PERM_WRITE_ENCRYPT | BT_GATT_PERM_WRITE_LESC},
@@ -594,6 +601,8 @@ const struct bt_gatt_attr *lr_store_auth_attr(void) { return &auth_attr; }
 static uint8_t got[64];  // the last message the board sent, whole
 static int got_type, got_len;
 static bool deaf, unsubscribed;  // no confirm comes; no indications taken
+static int at_result = -1;       // as RESULT goes out: 0 the encryption goes, 1 it goes and the stack says so, 2 revoked,
+                                 // 3 the pairing is told of only now
 static int bt_gatt_indicate(struct bt_conn *c, struct bt_gatt_indicate_params *p)
 {
     const uint8_t *f = p->data;
@@ -605,7 +614,15 @@ static int bt_gatt_indicate(struct bt_conn *c, struct bt_gatt_indicate_params *p
     memcpy(got + f[2], f + 6, p->len - 6);
     got_type = f[1], got_len = f[2] + p->len - 6;
     if (!deaf) {
-        assert(got_type != LR_AUTH_RESULT || !lr_auth_conn());  // open only once it is confirmed
+        assert(got_type != LR_AUTH_RESULT || (!lr_auth_conn() && c->security >= BT_SECURITY_L2 && c->key == 16));
+        if (got_type == LR_AUTH_RESULT && at_result >= 0) {
+            c->security = at_result == 3 ? lr_auth_bonded(c), BT_SECURITY_L2 : at_result < 2 ? BT_SECURITY_L1 : BT_SECURITY_L2;
+            if (at_result == 1) {
+                lr_auth_security(c, false);
+            } else if (at_result == 2) {
+                lr_auth_revoke();
+            }
+        }
         p->func(c, p, 0);
     }
     return 0;
@@ -645,19 +662,27 @@ static bool business(void)
     assert(gate->write_authorize(&phone, &auth_attr) && gate->write_authorize(&phone, &secure_attr));
     return all;
 }
-static bool may_pair_now(void) { return !pairing_gate->pairing_accept(&phone, NULL); }
+static bool may_pair_now(void)
+{
+    for (int k = 7; k < 16; k++) {  // a key made short by someone in between
+        assert(pairing_gate->pairing_accept(&phone, &(struct bt_conn_pairing_feat){k}));
+    }
+    return !pairing_gate->pairing_accept(&phone, &(struct bt_conn_pairing_feat){16});
+}
 
 static void link_up(int security)
 {
-    linked = true, phone.security = security, got_type = 0;
-    drops = unpairs = 0;
+    linked = true, phone.security = security, phone.key = 16, got_type = 0;
+    drops = unpairs = others_gone = 0;
     lr_auth_connected();
+    link_gen++;  // after, as transport.c does
     assert(!business() && !may_pair_now());  // encrypted from a bond or not
 }
 static void link_down(void)
 {
     lr_auth_disconnected(&phone);
     linked = false;
+    assert(!refs || owner.state == LR_WIPING);
     assert(!lr_auth_conn() && !may_pair_now());
 }
 
@@ -735,7 +760,7 @@ static void let_in(int who, bool pairs, int outcome)
     int was = opens;
     secure(who);
     assert(got_type == LR_AUTH_RESULT && !got[0] && got[1] == outcome && business() && opens == was + 1);
-    assert(!drops && !unpairs && owner.state == LR_BOUND && !memcmp(owner.anchor, certs[who] + 1, 64));
+    assert(!drops && !unpairs && others_gone == (outcome == 3) && !bonded && owner.state == LR_BOUND && !memcmp(owner.anchor, certs[who] + 1, 64));
 }
 
 static void key_and_link_end(void)  // in the middle of the erase
@@ -744,6 +769,13 @@ static void key_and_link_end(void)  // in the middle of the erase
     pass(300000);  // no timeout cuts it
     assert(!drops);
     link_down();
+}
+
+static void encryption_lost(void)
+{
+    phone.security = BT_SECURITY_L1;
+    lr_auth_security(&phone, false);
+    assert(drops == 1 && committed);
 }
 
 static void links(void)
@@ -781,14 +813,27 @@ static void links(void)
         link_down();
     }
 
-    // the link's encryption is gone by the time RESULT is confirmed: not let in
-    link_up(BT_SECURITY_L2);
-    hello();
-    prove_phone(0);
-    phone.security = BT_SECURITY_L1;
-    secure(0);
-    assert(got_type == LR_AUTH_RESULT && !business());
-    link_down();
+    // the link not encrypted, or with a short key, by the time the proof is looked at: no RESULT, and it is dropped
+    for (int key = 0; key < 16; key += 15) {
+        link_up(BT_SECURITY_L2);
+        hello();
+        prove_phone(0);
+        phone.security = key ? BT_SECURITY_L2 : BT_SECURITY_L1, phone.key = key;
+        secure(0);
+        assert(refused(LR_AUTH_PLAIN, 5) && drops == 1);
+        link_down();
+    }
+    // the same while RESULT waits for its confirm: not let in, and dropped; the round ended meanwhile: dropped too
+    for (int how = 0; how < 3; how++) {
+        link_up(BT_SECURITY_L2);
+        hello();
+        prove_phone(0);
+        at_result = how;
+        secure(0);
+        at_result = -1;
+        assert(!business() && drops >= 1 && !unpairs);
+        link_down();
+    }
 
     // paired, then the proof is another phone's: the pairing is undone
     link_up(BT_SECURITY_L1);
@@ -798,6 +843,7 @@ static void links(void)
     secure(1);
     assert(refused(LR_AUTH_BAD_SIG, 5) && unpairs == 1 && drops == 1);
     link_down();
+    uint8_t late_sig[64];
     // paired, then the link goes before the proof, or the pairing ends after the round did
     link_up(BT_SECURITY_L1);
     hello();
@@ -813,6 +859,31 @@ static void links(void)
     lr_auth_bonded(&phone);
     assert(unpairs == 1);
     link_down();
+    // the pairing of one link is not undone by another's end
+    link_up(BT_SECURITY_L1);
+    hello();
+    prove_phone(0);
+    pair();
+    drop(&phone, link_gen - 1);
+    assert(bonded && !unpairs);
+    drop(&phone, link_gen);
+    assert(!bonded && unpairs == 1);
+    link_down();
+    // the pairing told of only after PROVE_SECURE was taken, or after RESULT: kept with the phone
+    link_up(BT_SECURITY_L2);
+    hello();
+    prove_phone(0);
+    phone_signs(0, "LR2/SEC", 67, late_sig);
+    writes(&secure_attr, 5, late_sig, 0, 64, 64);
+    lr_auth_bonded(&phone);
+    at_result = 3;
+    run_store();
+    at_result = -1;
+    assert(business() && !bonded);
+    lr_auth_bonded(&phone);
+    lr_auth_revoke();
+    link_down();
+    assert(!unpairs);
     // PROVE_SECURE on the plain characteristic; a prepared or unanswered write; no indications taken; none confirmed
     link_up(BT_SECURITY_L1);
     hello();
@@ -918,10 +989,43 @@ static void links(void)
     prove_phone(2);
     pair();
     during_wipe = key_and_link_end;
+    int adverts = changed;
     secure(2);
     during_wipe = NULL;
     assert(flash_blank && owner.state == LR_BOUND && !memcmp(owner.anchor, certs[2] + 1, 64) && !unpairs && !linked);
+    assert(others_gone == 1 && !bonded && !refs && changed == adverts + 1);
     flash_blank = false;
+    // the encryption is gone before the proof is looked at: no erase begins
+    assert(!lr_owner_forget());
+    link_up(BT_SECURITY_L1);
+    hello();
+    prove_phone(0);
+    pair();
+    phone.key = 7;
+    secure(0);
+    assert(refused(LR_AUTH_PLAIN, 5) && unpairs == 1 && !others_gone && owner.state == LR_REBIND && !flash_blank);
+    link_down();
+    let_in(2, true, 2);
+    link_down();
+    // the encryption goes in the middle of the erase: it ends, the owner and the bond are kept, no RESULT, a drop
+    assert(!lr_owner_forget());
+    link_up(BT_SECURITY_L1);
+    hello();
+    prove_phone(0);
+    pair();
+    during_wipe = encryption_lost;
+    secure(0);
+    during_wipe = NULL;
+    assert(refused(LR_AUTH_PLAIN, 5) && drops >= 1 && !unpairs && owner.state == LR_BOUND && flash_blank);
+    link_down();
+    assert(!unpairs);
+    flash_blank = false;
+    let_in(0, false, 0);
+    link_down();
+    assert(!lr_owner_forget());
+    let_in(2, true, 3);
+    flash_blank = false;
+    link_down();
     let_in(2, false, 0);
     link_down();
     // the erase fails: ERROR, the mark stays, and the next boot ends it before anything else

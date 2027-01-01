@@ -10,7 +10,7 @@
  * before it gets anything but the battery, the device info and FIND (docs/PROTOCOLS.md 9.A-9.E, version 2).
  *
  *   AUTH 7c3e0006 write, indicate    HELLO ->, <- CHALLENGE, CERT_PROOF ->, <- READY, <- RESULT or ERROR
- *   AUTH_SECURE 7c3e0007 write       PROVE_SECURE ->, over an encrypted (LESC) link only: what makes a phone pair
+ *   AUTH_SECURE 7c3e0007 write       PROVE_SECURE ->, over an encrypted (LESC, 16 B key) link only: what makes a phone pair
  *
  * The RX thread puts a message together, the store thread answers it (Ed25519, NVS, the flash's erase). Pairing is
  * refused but between READY and PROVE_SECURE. Until RESULT is confirmed every attribute that needs encryption answers
@@ -56,11 +56,13 @@ int lr_owner_settle(void);
 void lr_auth_run(uint32_t round, uint32_t what);
 
 /* lr_store.c */
+#define LR_AUTH_SCRATCH 2048                       // at least, 8-aligned
 struct lr_auth_msgs *lr_store_msgs(void);
 int lr_store_auth(uint32_t round, uint32_t what);  // to the store thread; what: type | status << 8
 void lr_store_opened(void);                        // RESULT confirmed: LIVE may be subscribed already
 const struct bt_gatt_attr *lr_store_auth_attr(void);
 int lr_store_blank(void);
+int lr_store_forget_others(struct bt_conn *conn);  // every bond but this phone's: how many
 /* transport.c */
 void lr_owner_changed(void);  // advertise it
 #else

@@ -1037,7 +1037,7 @@ static void list(struct bt_conn *conn)
     notify(conn, CTRL_ATTR, end, sizeof(end));
 }
 
-static uint8_t chunk[CHUNK];  // FORMAT's f_mkfs buffer and the handshake's (lr_auth.h) too: the same thread
+static uint8_t __aligned(8) chunk[CHUNK];  // FORMAT's f_mkfs buffer and the handshake's (lr_auth.h) too: the same thread
 static uint8_t pkt[4 + 512];
 
 /* Bytes of file at off still in the ring (SD mutex held: the tail stays), up to n; 0: none there */
@@ -1286,6 +1286,13 @@ static void forget_bond(const struct bt_bond_info *info, void *arg)
     }
 }
 
+int lr_store_forget_others(struct bt_conn *conn)
+{
+    int n = 0;
+    bt_foreach_bond(lr_bt_id(), forget_bond, &(struct forget){conn, &n});
+    return n;
+}
+
 #if CONFIG_BT_ID_MAX > 1
 static K_SEM_DEFINE(unbind_sent, 0, 1);
 
@@ -1298,8 +1305,7 @@ static void unbind_complete(struct bt_conn *conn, void *data)
 static void forget_phones(struct bt_conn *conn, bool all)
 {
     if (!all) {
-        int n = 0;
-        bt_foreach_bond(lr_bt_id(), forget_bond, &(struct forget){conn, &n});
+        int n = lr_store_forget_others(conn);
         lr_log(LR_FORGET, 0, n, 0);
         reply(conn, 0x85, n, 0, 0);
         return;
@@ -1652,6 +1658,7 @@ static int format_card(uint32_t code, bool force)
 }
 
 #ifdef CONFIG_LR_TENANT_AUTH
+BUILD_ASSERT(CHUNK >= LR_AUTH_SCRATCH);
 struct lr_auth_msgs *lr_store_msgs(void)
 {
     return (struct lr_auth_msgs *) chunk;

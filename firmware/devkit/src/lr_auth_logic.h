@@ -9,7 +9,7 @@
 /* Who the recorder belongs to and who may use it (docs/PROTOCOLS.md 9.A-9.E, protocol version 2): a round's frames and
  * signatures, and the owner kept in the chip's own flash. Plain C: lr_auth.c has the Bluetooth, the clock and the
  * store; test/auth_check.c runs this against docs/test-vectors/tenant_cert_auth_v2.json and a power cut at every step.
- * The includer gives ocrypto_sha256() and ocrypto_ed25519_verify(), and these three: */
+ * The includer gives ocrypto_sha256() and ocrypto_ed25519_verify_ctx(), and these three: */
 struct lr_owner;
 int lr_auth_rand(void *d, uint32_t n);             /* cryptographic random bytes */
 int lr_owner_save(const struct lr_owner *o);       /* kept over a power cut, whole or not at all */
@@ -40,6 +40,7 @@ struct lr_owner {
 struct lr_auth_msgs {
     uint8_t cert[LR_CERT], sig[64];  /* CERT_PROOF; then PROVE_SECURE in sig */
     uint8_t challenge[34], ready[33], cert_hash[32];
+    ocrypto_ed25519_ctx ctx;         /* a check's own working memory: ~900 B the store thread's stack need not have */
 };
 
 struct lr_auth {
@@ -77,7 +78,10 @@ static inline int lr_auth_take(struct lr_auth *a, struct lr_auth_msgs *m, bool s
             return -LR_AUTH_BAD_FRAME;
         }
     } else {
-        memcpy((a->type == LR_AUTH_CERT_PROOF ? m->cert : m->sig) + a->have, f + 6, n);
+        uint16_t cert = a->type == LR_AUTH_CERT_PROOF ? LR_CERT : 0;  /* the message's bytes before sig */
+        for (uint16_t i = 0, at = a->have; i < n; i++, at++) {
+            *(at < cert ? &m->cert[at] : &m->sig[at - cert]) = f[6 + i];
+        }
     }
     a->have += n;
     a->busy = a->have == total;
@@ -124,7 +128,7 @@ static inline uint64_t lr_le64(const uint8_t *b)
 }
 
 /* sig over label || CHALLENGE [|| READY] || H(cert), by the certificate's phone */
-static inline bool lr_phone_signed(const struct lr_auth_msgs *m, const char *label, bool ready)
+static inline bool lr_phone_signed(struct lr_auth_msgs *m, const char *label, bool ready)
 {
     uint8_t s[9 + sizeof(m->challenge) + sizeof(m->ready) + sizeof(m->cert_hash)];
     size_t n = strlen(label);
@@ -136,7 +140,7 @@ static inline bool lr_phone_signed(const struct lr_auth_msgs *m, const char *lab
         n += sizeof(m->ready);
     }
     memcpy(s + n, m->cert_hash, sizeof(m->cert_hash));
-    return !ocrypto_ed25519_verify(m->sig, s, n + sizeof(m->cert_hash), m->cert + 65);
+    return !ocrypto_ed25519_verify_ctx(&m->ctx, m->sig, s, n + sizeof(m->cert_hash), m->cert + 65);
 }
 
 /* HELLO's answer. 0 or ERROR's status, as the next two */
@@ -157,7 +161,8 @@ static inline int lr_auth_cert(struct lr_auth_msgs *m, const struct lr_owner *o)
     memcpy(s + 8, c, LR_CERT_SIGNED);
     ocrypto_sha256(m->cert_hash, c, LR_CERT);
     if (c[0] != 1 || issued > UINT64_MAX - LR_TERM_S || lr_le64(c + 105) != issued + LR_TERM_S ||
-        lr_key_weak(c + 33) || lr_key_weak(c + 65) || ocrypto_ed25519_verify(c + LR_CERT_SIGNED, s, sizeof(s), c + 33) ||
+        lr_key_weak(c + 33) || lr_key_weak(c + 65) ||
+        ocrypto_ed25519_verify_ctx(&m->ctx, c + LR_CERT_SIGNED, s, sizeof(s), c + 33) ||
         !lr_phone_signed(m, "LR2/PROOF", false)) {
         return LR_AUTH_BAD_SIG;
     }
@@ -169,7 +174,7 @@ static inline int lr_auth_cert(struct lr_auth_msgs *m, const struct lr_owner *o)
     return lr_auth_rand(m->ready + 1, 32) ? LR_AUTH_STORAGE : 0;
 }
 
-static inline int lr_auth_prove(const struct lr_auth_msgs *m)
+static inline int lr_auth_prove(struct lr_auth_msgs *m)
 {
     return lr_phone_signed(m, "LR2/SEC", true) ? 0 : LR_AUTH_BAD_SIG;
 }

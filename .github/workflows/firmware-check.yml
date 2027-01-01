@@ -132,6 +132,7 @@ jobs:
             grep -qx CONFIG_SOC_DCDC_NRF52X=y "$c"
             if grep -q '^CONFIG_SOC_DCDC_NRF52X_HV=y' "$c"; then exit 1; fi
             grep -qx CONFIG_LR_NOR=y "$c"
+            grep -qx CONFIG_BT_SMP_MIN_ENC_KEY_SIZE=16 "$c"
             grep -qx CONFIG_LR_TENANT_AUTH=y "$c"  # docs/PROTOCOLS.md 9: a phone without its tenant's certificate gets nothing
             grep -qx CONFIG_LR_SPIM3_PM=y "$c"
             grep -qx CONFIG_LR_OFFLINE_VAD=y "$c"

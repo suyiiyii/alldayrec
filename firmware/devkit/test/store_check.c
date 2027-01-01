@@ -191,6 +191,8 @@ static uint32_t ring_buf_get(struct ring_buf *r, uint8_t *d, uint32_t n)
     return n;
 }
 #define __packed __attribute__((packed))
+#define __aligned(n) __attribute__((aligned(n)))
+#define BUILD_ASSERT(x, ...) _Static_assert(x, #x)
 #define K_SEM_DEFINE(name, ...) int name##_unused  // after "static"; card_sem above, live_sem below
 static int live_sem;
 #define K_MUTEX_DEFINE(name) struct k_mutex name  // after "static"
