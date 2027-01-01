@@ -120,8 +120,10 @@ class _ConsentState extends State<Consent> {
         Expanded(child: Text(text, style: t.textTheme.bodyLarge?.copyWith(height: 1.4))),
       ]),
     );
-    return Scaffold(body: SafeArea(child: Center(child: SingleChildScrollView(
-      padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+    // The button stays in view: on a 4.7-inch phone the English text alone fills the screen.
+    return Scaffold(body: SafeArea(child: Column(children: [
+      Expanded(child: Center(child: SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(28, 24, 28, 12),
       child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 420),
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           Icon(Icons.graphic_eq_rounded, color: cs.primary, size: 56),
@@ -135,7 +137,10 @@ class _ConsentState extends State<Consent> {
           point(Icons.mic_none_rounded, l.consentBackground),
           point(Icons.people_outline, l.consentPeople),
           point(Icons.notes_rounded, l.consentEngines),
-          const SizedBox(height: 20),
+        ])),
+      ))),
+      Padding(padding: const EdgeInsets.fromLTRB(28, 4, 28, 8), child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 420),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           FilledButton(
             key: const Key('consent_agree_button'),
             style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52),
@@ -144,7 +149,7 @@ class _ConsentState extends State<Consent> {
             child: Text(l.consentAgree),
           ),
           TextButton(onPressed: () => openPrivacyPolicy(context), child: Text(l.privacyPolicy)),
-        ])),
-    ))));
+        ]))),
+    ])));
   }
 }
