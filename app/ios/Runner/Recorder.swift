@@ -318,20 +318,14 @@ enum Recorder {
         n.identify(addr, seconds: sec, name: name) { err in
           result(err == nil ? nil : FlutterError(code: err!, message: nil, details: nil))
         }
-      case "bind", "verifySource", "release":
-        let p = defaults, add = call.method == "bind", scan = nearby
-        let transfer = call.method == "release"
-        let media = a["media"] as? String
-        guard let name = add ? a["name"] as? String : p.string(forKey: "bleName"),
-              let addr = add ? a["address"] as? String :
-                (p.string(forKey: "bleId") ?? (transfer || Bean.isBean(name) ? "" : nil)),
-              a["force"] as? Bool != true, !add || (scan != nil && a["confirmed"] as? Bool == true),
-              !transfer || (media != nil && a["device"] as? String == name)
+      case "bind":
+        let p = defaults
+        guard let name = a["name"] as? String, let addr = a["address"] as? String, let scan = nearby,
+              a["force"] as? Bool != true, a["confirmed"] as? Bool == true
         else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
-        if call.method == "verifySource", link?.authorized == true || bean?.connected == true { return result(nil) }
         Thread.detachNewThread {
           do {
-            try Ownership.perform(p, name, addr, scan: add ? scan : nil, media: transfer ? media : nil, select: add)
+            try Ownership.bind(p, name, addr, scan: scan)
             DispatchQueue.main.async {
               guard p === defaults else { return result(FlutterError(code: "cancelled", message: nil, details: nil)) }
               result(nil)
@@ -389,15 +383,13 @@ enum Recorder {
               !clear || (board?.authorized == true && expected.map { board?.matchesSession($0) == true } == true)
         else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
         Thread.detachNewThread {
-          let ok = !clear || board?.forgetAll(expected) == true
+          let failure = clear ? board.map { $0.forgetAll(expected) } ?? "permission_denied" : nil
           DispatchQueue.main.async {
-            guard ok, defaults === p, name == p.string(forKey: "bleName") else {
-              let failure = board?.clearing == true ? "uncertain" : "permission_denied"
-              return result(FlutterError(code: ok ? "cancelled" : failure, message: nil, details: nil))
+            guard failure == nil, defaults === p, name == p.string(forKey: "bleName") else {
+              return result(FlutterError(code: failure ?? "cancelled", message: nil, details: nil))
             }
             if link != nil || bean != nil { stop() }
             for k in ["bleName", "bleId", "bleModel", "bleFw", "bleOtaTransport"] { p.removeObject(forKey: k) }
-            Ownership.clearSelection()
             p.set("mic", forKey: "source")
             if clear { result(verified ? "verified" : "legacy") } else { result(true) }
           }
@@ -486,11 +478,10 @@ enum Recorder {
         result(nil)
       case "source":
         if let src = a["source"] as? String, (src == "mic" || src == "ble") {
-          if src == "ble" && !Ownership.maySwitch(defaults) {
+          if src == "ble" && defaults.string(forKey: "bleName") == nil {
             if a["restore"] as? Bool == true { return result(nil) }
             return result(FlutterError(code: "permission_denied", message: nil, details: nil))
           }
-          Ownership.clearSelection()
           defaults.set(src, forKey: "source")
           syncWidgetRecordingState(feedback: nil)
         }
@@ -801,7 +792,7 @@ enum Recorder {
   private static func start(_ a: [String: Any], restoring: Bool = false) -> String? {
     guard UploadTarget(a["server"] as? String, a["token"] as? String) != nil else { return "connectionRequired" }
     if !restoring { selectAccount(a, resumeQueue: false) }
-    if a["source"] as? String == "ble" && !Ownership.maySwitch(defaults) { return "permission_denied" }
+    if a["source"] as? String == "ble" && defaults.string(forKey: "bleName") == nil { return "permission_denied" }
     if slicer != nil || link != nil || bean != nil { return nil }
     for k in ["device", "source"] { defaults.set(a[k] as? String ?? "", forKey: k) }
     defaults.set(a["foreground"] as? Int ?? 1, forKey: "foreground")

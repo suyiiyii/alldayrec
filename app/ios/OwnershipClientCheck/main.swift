@@ -56,7 +56,13 @@ final class BeanLink {
 }
 final class BleLink {
   init(chunks: URL, undated: URL, mirrors: URL, sliceS: () -> Int, report: (String, Any) -> Void) {}
-  func trial(_ a: Ownership, find: Int?) throws { fatalError("unexpected LR connection") }
+  static var trials = 0
+  func trial(_ a: Ownership) throws {
+    Self.trials += 1
+    precondition(!a.managed && a.explicit)
+    try a.discover(false, false)
+    try a.commit()
+  }
 }
 
 let prefs = Recorder.queue.prefs, bean = "D3200-CAFE", lr = "LR-R2C-A1B2"
@@ -71,34 +77,49 @@ for invalid in [["address": "another"], ["busy": true], ["fullNameConfirmed": fa
   precondition((try? scan.unique(bean, "old")) == nil)
 }
 scan.rows = [row]
-try Ownership.perform(prefs, bean, "old", scan: scan)
-precondition(Ownership.maySwitch(prefs) && prefs.string(forKey: "bleId") == "fresh")
-let reconnect = try Ownership(prefs, bean, "next", 0)
-try reconnect.open()
+// The D3200 and recorders that ask for no proof: plain Bluetooth, and check.py sees that the server is asked nothing.
+prefs.set("1.0", forKey: "bleFw")
+try Ownership.bind(prefs, bean, "old", scan: scan)
+precondition(prefs.string(forKey: "bleId") == "fresh" && prefs.string(forKey: "bleFw") == "1.0" && prefs.object(forKey: "beanSince:" + bean) == nil)
+let reconnect = try Ownership(prefs, bean, "next")
 try reconnect.commit()
-precondition(reconnect.active)
 try reconnect.select()
-precondition(prefs.string(forKey: "bleId") == "next")
-reconnect.close(wait: true)
-
-let pending = try Ownership(prefs, lr, "old", 1)
-try pending.open()
-DispatchQueue.concurrentPerform(iterations: 4) { _ in pending.close(wait: true) }
-precondition(!pending.valid)
-for clear in [false, true] {
-  let link = try Ownership(prefs, lr, "old", 1)
-  try link.open()
-  try link.commit()
-  try link.select()
-  try link.next(clear: clear)
-  if clear { precondition(link.uncertain()) }
-  link.close(wait: true)
-}
-try Ownership.perform(prefs, bean, "", media: "cleared")
+precondition(reconnect.active && !reconnect.managed && reconnect.generation.isEmpty && prefs.string(forKey: "bleId") == "next")
+scan.rows = [["name": lr, "address": "new", "fullNameConfirmed": true, "busy": false, "state": 0]]
+try Ownership.bind(prefs, lr, "new", scan: scan)
+precondition(prefs.string(forKey: "bleName") == lr && prefs.string(forKey: "bleId") == "new" && prefs.object(forKey: "bleFw") == nil)
+precondition(BleLink.trials == 1 && !reconnect.active)
+let plain = try Ownership(prefs, lr, "new")
+try plain.open()
+precondition((try? plain.select()) == nil)
+try plain.discover(false, false)
+try plain.commit()
+precondition(plain.active && !plain.managed && plain.generation.isEmpty)
+plain.close()
+precondition(!plain.valid)
+scan.rows = [row]
+prefs.set("old", forKey: "bleId")
+try Ownership.bind(prefs, bean, "old", scan: scan)
+precondition(prefs.object(forKey: "beanSince:" + bean) as? Int64 == Recorder.now())  // added anew: what it recorded before is not this phone's
+// AUTH without the advertisement: refused this once, the certificate from then on.
+let unannounced = try Ownership(prefs, "LR-R2C-E5F6", "x")
+try unannounced.open()
+precondition((try? unannounced.discover(true, true)) == nil)
+precondition((try? Ownership(prefs, "LR-R2C-E5F6", "x").open()) == nil && Ble.failures == [.noCertificate])
+Ble.failures = []
 scan.rows = [["name": lr, "address": "new", "fullNameConfirmed": true, "busy": false, "state": 32]]
 precondition((try? scan.unique(lr, "old")) == nil)
 let rotated = try scan.unique(lr, "old", clear: true)
 precondition(rotated.address == "new" && rotated.flags == 32)
+
+// client-config: the v2 fields are all it needs, and v1 alone is no certificate server.
+func account(_ versions: Any?, _ more: [String: Any] = ["instance_id": "i", "tenant_uid": "t"]) -> String? {
+  let cap = more.merging(["certificate_endpoint": "/api/recorder-ownership/certificate"]) { $1 }.merging(versions.map { ["protocol_versions": $0] } ?? [:]) { $1 }
+  return (try? Ownership.account(["recorder_ownership": cap])).map { $0.instance + "/" + $0.tenant }
+}
+precondition(account([2]) == "i/t" && account([1, 2]) == "i/t")
+precondition(account([1]) == nil && account([Int]()) == nil && account(nil) == nil && account([2], ["instance_id": "i"]) == nil)
+precondition((try? Ownership.account([:])) == nil)
 
 // Tenant certificates (section 9 v2), in a server that cannot be reached: nothing below may need it.
 var items = [String: Data]()
@@ -116,14 +137,14 @@ func link(_ board: FakeBoard, explicit: Bool = false) throws -> Ownership {
   try a.open()
   board.connect()
   try a.discover(true, true)
-  precondition(a.managed && a.offline && !a.due)
-  try a.commit(a.prove(send: { type, frame, _ in board.write(type, frame) }, receive: { _ in
+  precondition(a.managed && (try? a.commit()) == nil)
+  _ = try a.prove(send: { type, frame, _ in board.write(type, frame) }, receive: { _ in
     guard let f = board.indication() else { throw OwnershipError.denied }
     return f
-  }, alive: { linked }))
+  }, alive: { linked })
+  try a.commit()
   try a.select()
-  precondition(a.active && a.floor == 0)
-  precondition((try? a.next(clear: false)) == nil && (try? a.next(clear: true)) == nil && a.active)
+  precondition(a.active)
   return a
 }
 let board = FakeBoard()
@@ -139,10 +160,9 @@ queue.target?.token = "renewed"
 precondition(again.active)
 let old = try Ownership(prefs, r2c, "peer", 1)  // it stopped saying so in its advertisement, or lost the characteristics
 try old.open()
-precondition(old.offline)
+precondition(old.managed)
 for (auth, secure) in [(false, false), (true, false), (false, true)] { precondition((try? old.discover(auth, secure)) == nil) }
 precondition((try? old.commit()) == nil && !old.active)
-precondition((try? Ownership.perform(prefs, r2c, "peer", media: "cleared")) == nil)
 
 prefs.set("i/u", forKey: "certTenant:" + server)
 precondition(!again.valid)  // another tenant signed in
