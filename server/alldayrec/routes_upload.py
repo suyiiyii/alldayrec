@@ -466,10 +466,18 @@ async def client_config(request: Request):
     opt-in client profiling (client_perf) is enabled for this tenant, and the views of /me this server's pages know
     (web_views). The lengths now (slices()), shortened while the live page is open, the same as /api/chunks answers:
     the app's poll never undoes them."""
-    from alldayrec import pairing, recorder_ownership
+    from alldayrec import pairing, recorder_ownership, server_identity
     result = {"slice": slices(), "client_perf": T().client_perf, "web_views": WEB_VIEWS, **client_extensions.config()}
+    for key in server_identity.RESERVED_CONFIG_KEYS:
+        result.pop(key, None)
     if pair := pairing.enabled(request):
         result.update(server_id=pair.server_id, server_name=pair.name)
+    try:
+        identity = await anyio.to_thread.run_sync(server_identity.client_config_identity, request, limiter=threads.DB)
+    except (sqlite3.DatabaseError, OSError, ValueError):
+        log.warning("server_identity storage unavailable during GET /api/client-config")
+    else:
+        result.update(identity)
     # Auth-layer generated capability block; tenant client-config.json can never inject or override it.
     result.pop("recorder_ownership", None)
     try:

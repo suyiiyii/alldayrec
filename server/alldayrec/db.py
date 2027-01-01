@@ -45,6 +45,12 @@ def ensure_recorder_uid(c: sqlite3.Connection) -> None:
               (json.dumps(f"ten_{secrets.token_hex(12)}"),))
 
 
+def ensure_queue_owner(c: sqlite3.Connection) -> None:
+    """Initialize a tenant's stable, random, non-reusable upload queue owner ID once."""
+    c.execute("INSERT OR IGNORE INTO kv(key,value) VALUES ('queue_owner',?)",
+              (json.dumps(f"qo_{secrets.token_hex(12)}"),))
+
+
 def init():
     """Prepare the current tenant store before starting any of its workers."""
     tenant.T().db.parent.mkdir(parents=True, exist_ok=True)
@@ -57,6 +63,7 @@ def init():
             c.execute("INSERT OR IGNORE INTO kv(key,value) VALUES ('audio_retention_days',?)",
                       (json.dumps(normalize_audio_retention(initial)),))
         ensure_recorder_uid(c)
+        ensure_queue_owner(c)
 
     # Derived state can be rebuilt on every start. Don't hold the migration's write
     # lock during clustering, or during the FTS downgrade path (requires autocommit).

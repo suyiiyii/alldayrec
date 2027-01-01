@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from alldayrec import addresses, core, discovery, tenant
+from alldayrec import addresses, core, discovery, server_identity, tenant
 
 TTL = 120
 router = APIRouter()
@@ -129,8 +129,11 @@ async def request_pair(request: Request, body: Phone):
     entry = Pending(body, peer, code, datetime.now(timezone.utc), time.monotonic() + TTL,
                     hashlib.sha256(secret.encode()).digest())
     state.pending[key] = entry
+    inst_id = server_identity.instance_id(request.app.state)
+    pub_key = server_identity.verify_public_key(request.app.state)
     return reply(201, request_id=key, poll_secret=secret, code=code, expires_in=TTL,
-                 expires_at=entry.expires_at(), server_id=state.server_id, server_name=state.name)
+                 expires_at=entry.expires_at(), server_id=state.server_id, server_name=state.name,
+                 instance_id=inst_id, server_verify_pub=pub_key)
 
 
 @router.get("/api/pair/status/{request_id}")
@@ -151,7 +154,11 @@ async def poll(request: Request, request_id: str):
         entry.status = "expired"
         return reply(status=entry.status)
     entry.status = "consumed"
-    return reply(status="approved", token=t.token, server_id=state.server_id, server_name=state.name)
+    inst_id = server_identity.instance_id(request.app.state)
+    pub_key = server_identity.verify_public_key(request.app.state)
+    owner_uid = tenant.call(t, server_identity.tenant_queue_owner)
+    return reply(status="approved", token=t.token, server_id=state.server_id, server_name=state.name,
+                 instance_id=inst_id, server_verify_pub=pub_key, queue_owner=owner_uid)
 
 
 @router.get("/api/pair/requests")
@@ -203,7 +210,9 @@ async def reject(request: Request, request_id: str):
 
 @router.post("/api/pair/verify")
 async def verify(request: Request, body: dict):
-    """Prove identity for a fresh nonce without receiving a bearer token."""
+    """Prove identity for a fresh nonce without receiving a bearer token.
+    Legacy clients use HMAC with tenant token; newer clients send mode='ed25519' and verify
+    the server's Ed25519 signature using the pinned server_verify_pub."""
     state, peer = direct(request)
     state.limit("verify", peer, 20)
     server_id = body.get("server_id")
@@ -212,6 +221,26 @@ async def verify(request: Request, body: dict):
     nonce = body.get("nonce")
     if not isinstance(nonce, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", nonce):
         raise HTTPException(400, "invalid_nonce")
+    mode = body.get("mode")
+    if mode == "ed25519":
+        inst = server_identity.instance_id(request.app.state)
+        req_inst = body.get("instance_id")
+        if req_inst is not None and (not isinstance(req_inst, str) or req_inst != inst):
+            raise HTTPException(404, "unknown_server")
+        ts = int(time.time())
+        inst, sig = server_identity.sign_verify_challenge(request.app.state, state.server_id, nonce, ts)
+        return reply(
+            v=2,
+            alg="ed25519",
+            server_id=state.server_id,
+            instance_id=inst,
+            name=state.name,
+            nonce=nonce,
+            ts=ts,
+            signature=sig,
+        )
+    if mode is not None:
+        raise HTTPException(400, "invalid_mode")
     keys = [t.token.encode() for t in tenant.snapshot(core.TENANTS) if t.token]
     key_id = body.get("key_id")
     if key_id is not None:
