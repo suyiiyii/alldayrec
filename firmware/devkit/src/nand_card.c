@@ -608,9 +608,33 @@ void unmount_sd_card(void)
     mounted = false;
 }
 
-int format_sd_card(uint32_t kb, void *work, uint32_t len)
+int format_sd_card(uint32_t kb, void *work, uint32_t len, bool force)
 {
-    return -EEXIST;  // FORMAT is for a card with no file system
+    if (!force) {
+        return -EEXIST;
+    }
+    // Logical format of the ring. Advance its durable deletion frontier only
+    // after flushing, then verify recovery from flash before reporting success.
+    if ((mounted && fs_unmount(&mount_point)) || mount_sd_card_reset()) {
+        return -EIO;
+    }
+    if (!kb || kb != lr_sd_sectors / 2) {
+        return -EINVAL;
+    }
+    while (nl_files()) {
+        uint32_t file, size;
+        bool moved;
+        nl_file(0, &file, &size);
+        if (nl_delete(file, &moved)) {
+            return -EIO;
+        }
+    }
+    uint32_t up = nl_up();
+    if (settings_save_one(UP_KEY, &up, sizeof(up)) || fs_unmount(&mount_point) ||
+        mount_sd_card_reset() || nl_files()) {
+        return -EIO;
+    }
+    return 0;
 }
 
 void sd_idle_clocks(void)

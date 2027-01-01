@@ -84,7 +84,7 @@ docker compose up -d --build
 
 ## Optional capabilities
 
-- **Hourly archiving.** Set `STORAGE=s3`, optionally with `STORE_IMPL=opendal`. Remove obsolete `SEAL_MODE`, `CONV_SLICE_S` and `CONV_OPUS_BITRATE` settings. Preserve old objects and their indexes.
+- **Hourly archiving & hybrid storage.** Set `STORAGE=dir` + `COLD_DIR` (mounted HDD/NAS with a `.alldayrec-cold` marker file) or `STORAGE=s3` (OpenDAL by default, `STORE_IMPL=legacy` retained for rollback), and optionally tune `LOCAL_KEEP_MIN` (default `10` minutes). Remove obsolete `SEAL_MODE`, `CONV_SLICE_S` and `CONV_OPUS_BITRATE` settings. Preserve old objects and their indexes.
 - **Standalone inference node**: run `alldayrec --infer` on another machine with spare CPU/GPU and set `INFER_URL` and `INFER_TOKEN` (optionally `INFER_CIRCUIT_BREAKER=1` for non-blocking failover) so the main server offloads ReDimNet2, YAMNet, and pyannote.
 - **L1 + S1 + L2 memory & Todo Gate**: enable `"curator": true`, `"episodes": true`, `"persona_v2": true`, or `"todo_gate": "on"` per tenant in `tenants.json` (single-tenant setups may also set `CURATOR_ENABLED=1` / `EPISODES_ENABLED=1` in `.env`); see [Configuration](../reference/configuration.md).
 

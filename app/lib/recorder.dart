@@ -115,7 +115,8 @@ class Recorder {
   // the BLE recorder: which one is bound, what it last said, how a firmware update goes (firmware.dart)
   static Future<Map> recorder() async => (await _ch.invokeMethod('recorder')) as Map;
   /// Unbinding: true when the recorder was connected and forgot every phone, false when only this phone forgot it.
-  static Future<bool> unbind() async => (await _ch.invokeMethod('unbind')) as bool;
+  static Future<bool> unbind({String? device, String? session}) async =>
+      (await _ch.invokeMethod('unbind', {'device': ?device, 'session': ?session})) as bool;
   static Future<Map> permissions() async => (await _ch.invokeMethod('permissions')) as Map;
   static Future<void> askPermission(String which) => _ch.invokeMethod('askPermission', {'which': which});
   /// Android: when Xiaomi's cleanup last force-stopped the app, told once; null when it has not since.
@@ -231,10 +232,15 @@ class Recorder {
   /// A bean's Wi-Fi fast transfer: on still (wifi), and its syncDone / syncTotal KB, without status()'s queue listing.
   static Future<Map> progress() async => (await _ch.invokeMethod('progress')) as Map;
   static Future<String?> beanWifi() => _ch.invokeMethod<String>('beanWifi');  // the bean's Wi-Fi fast transfer, once (#431): recording, vpn or ok; Android also permission (asked now: tap again once allowed)
-  /// The connected recorder's card with no file system (hw card 'blank') formatted; code: its hw card_kb. The board's
-  /// answer: 0 done, -17 it has a file system, -22 the card changed, -19 no card answers, -5 the format failed. Tens of
-  /// seconds; PlatformException notConnected: no link, or no answer.
-  static Future<int> formatCard(int code) async => (await _ch.invokeMethod('formatCard', {'code': code})) as int;
+  /// Session-bound operation. Only native inspection results and validated action
+  /// arguments go here, never a web request or an opaque control frame.
+  static Future<Map> boardAction(String device, String action, [Map fields = const {}]) async {
+    final result = await _ch.invokeMapMethod('boardAction', {...fields, 'device': device, 'action': action});
+    if (result == null) throw PlatformException(code: 'io_error');
+    if (result['error'] case String error) throw PlatformException(code: error);
+    return result;
+  }
+  static Future<void> retryUpload() => _ch.invokeMethod('retryUpload');
   static Future<void> listen(bool on) => _ch.invokeMethod('listen', {'on': on});  // the recorder's sound played on this phone
   /// A web page's <input type=file> (导入录音) on Android: the system's file picker; the chosen files' content:// URIs.
   /// Always answers: on a throw the WebView never releases the input, which stays dead until the page reloads.

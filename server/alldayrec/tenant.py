@@ -130,6 +130,7 @@ class Tenant:
     store_locks: dict = field(default_factory=dict)  # seal.lock: path -> the lock of its one seal or merge at a time
     store_retry: dict = field(default_factory=dict)  # seal.step: path -> (failures, when to try again) of a failed one
     store_prefix: str | None = None                  # store.S3.key: its objects' key prefix (kv s3_prefix), once read
+    cold_prefix: str | None = None                   # store_opendal.OpenDALDirStore.key: cold dir prefix (kv cold_prefix)
     tags: dict = field(default_factory=lambda: {"at": 0.0, "counts": {}})
     speakers: dict = field(default_factory=lambda: {"at": 0.0, "groups": None, "vec": {}})
     # Acquire after the SQLite write transaction when both are needed.

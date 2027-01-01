@@ -1413,7 +1413,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get beanWifiJoinTimeout =>
-      'The last Wi‑Fi fast transfer failed: the phone\'s question to join the bean\'s hotspot went unanswered for 2 minutes; back on Bluetooth';
+      'The last Wi‑Fi fast transfer failed: joining the bean\'s hotspot timed out. Back on Bluetooth';
 
   @override
   String beanWifiFailed(Object detail) {
@@ -1423,6 +1423,15 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get wifiStepAsked =>
       'Getting the Wi‑Fi fast transfer ready; stay in the app until it joins the bean\'s Wi‑Fi…';
+
+  @override
+  String get wifiStepAndroidPrompt =>
+      'Connecting to the bean’s Wi‑Fi. Stay in the app and tap Connect as soon as the system prompt appears.';
+
+  @override
+  String wifiStepAndroidReopen(Object n, Object total) {
+    return 'Reopening the hotspot ($n of $total). Tap Connect as soon as the system prompt appears.';
+  }
 
   @override
   String get wifiStepHotspot =>

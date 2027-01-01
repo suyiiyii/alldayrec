@@ -2388,6 +2388,123 @@ class BeanTest {
 
     /** The join fails (the person cancels Android's dialog, or it times out): back to BLE, which reads all of the file,
      *  none of its tries used, and turns the hotspot off. */
+    @Test fun wifiJoinSuccessAtAnyAgeKeepsTheFirstHotspot() {
+        for (ms in listOf(20_000L, 33_642L)) {
+            val dir = tmp.newFolder()
+            val bean = wifiBean()
+            bean.wifiAsk = true
+            bean.onJoin = { bean.now += ms }
+            val sync = wifiSync(bean, dir)
+            assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertEquals("all", sync.wifiStep?.get("end"))
+            assertEquals(listOf(120_000L), bean.joinTimeouts)
+            assertEquals(0, bean.starts)
+        }
+    }
+
+    @Test fun wifiLateFailureReopensWithANewNameOnlyAfterClosingTheOldOne() {
+        val dir = tmp.newFolder()
+        val bean = wifiBean()
+        bean.wifiAsk = true
+        bean.onJoin = {
+            if (bean.joins.size == 1) {
+                bean.now += 40_000
+                throw Bean.Fail("unavailable", "beanWifiUnavailable")
+            }
+        }
+        val sync = wifiSync(bean, dir)
+        assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertEquals("reopen", sync.wifiStep?.get("step"))
+        assertNull("no final failure during retry", sync.wifiNote)
+        assertTrue(bean.transfers.isEmpty())
+        assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertEquals(listOf(0x1A05, 0x1A02, 0x1A05), bean.sentCmds().filter { it == 0x1A05 || it == 0x1A02 })
+        assertNotEquals(bean.joins[0].first, bean.joins[1].first)
+        assertEquals("all", sync.wifiStep?.get("end"))
+        assertEquals((0L until 3000L).toList(), seqs(File(dir, "chunks")))
+        assertFalse("no recording command", 0x1882 in bean.sentCmds())
+    }
+
+    @Test fun wifiUnansweredDialogsExhaustOneTapThenBleReadsEveryUnit() {
+        val dir = tmp.newFolder()
+        val bean = wifiBean()
+        bean.config = BeanHotspotConfig(joinTimeoutMs = 45_000, maxRestarts = 2)
+        bean.wifiAsk = true
+        bean.onJoin = {
+            bean.config = BeanHotspotConfig()  // new settings only apply to the next tap
+            bean.now += bean.joinTimeouts.last()
+            throw Bean.Fail("timeout", "beanWifiJoinTimeout")
+        }
+        val sync = wifiSync(bean, dir)
+        for (step in listOf("reopen", "reopen", "back")) {
+            assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertEquals(step, sync.wifiStep?.get("step"))
+            assertEquals(2, sync.wifiStep?.get("maxRestarts"))
+            assertTrue(bean.transfers.isEmpty())
+        }
+        assertEquals("beanWifiJoinTimeout", sync.wifiNote?.get("code"))
+        assertEquals(listOf(45_000L, 45_000L, 45_000L), bean.joinTimeouts)
+        assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertEquals("done", sync.wifiStep?.get("step"))
+        assertEquals(3, bean.sentCmds().count { it == 0x1A02 })
+        assertEquals(3, bean.joins.size)
+        assertFalse(0x1882 in bean.sentCmds())
+        assertTrue(bean.deleted.isEmpty())
+        assertEquals((0L until 3000L).toList(), seqs(File(dir, "chunks")))
+    }
+
+    @Test fun wifiLateJoinsHaveTheirOwnLimitWithinTheTapBudget() {
+        for (budget in listOf(0, 3)) {
+            val bean = wifiBean()
+            if (budget == 0) bean.config = BeanHotspotConfig(maxJoinRestarts = 0)
+            bean.wifiAsk = true
+            bean.onJoin = { bean.now += 120_000; throw Bean.Fail("timeout", "beanWifiJoinTimeout") }
+            val sync = wifiSync(bean, tmp.newFolder())
+            repeat(budget) {
+                assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+                assertEquals("reopen", sync.wifiStep?.get("step"))
+                assertEquals(budget, sync.wifiStep?.get("maxRestarts"))
+            }
+            assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertEquals("back", sync.wifiStep?.get("step"))
+            assertEquals(budget + 1, bean.joins.size)
+        }
+    }
+
+    @Test fun wifiDoesNotReopenIfRecordingStartedWhileWaitingForBle() {
+        val bean = wifiBean()
+        bean.wifiAsk = true
+        bean.onJoin = { bean.now += 40_000; throw Bean.Fail("unavailable", "beanWifiUnavailable") }
+        val sync = wifiSync(bean, tmp.newFolder())
+        assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertEquals("reopen", sync.wifiStep?.get("step"))
+        bean.recording = true
+        bean.open = bean.now / 1000
+        bean.listed[bean.open] = 0
+        bean.onTransfer = { file, _, _ -> bean.header(file, 0xFFFFFFFFL) }
+        bean.script.clear()
+        assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertEquals("beanWifiRecording", sync.wifiNote?.get("code"))
+        assertEquals(1, bean.joins.size)
+        assertFalse(0x1882 in bean.sentCmds())
+        assertTrue(bean.recording)
+    }
+
+    @Test fun wifiOnlyRestartsJoinFailuresAtTheConfiguredAge() {
+        for ((age, reason, expected) in listOf(
+            Triple(39_999L, "beanWifiUnavailable", "back"), Triple(40_000L, "beanWifiNoJoin", "reopen"),
+            Triple(60_000L, "beanWifiNoSocket", "back"), Triple(60_000L, "beanWifiNoHotspot", "back")
+        )) {
+            val bean = wifiBean()
+            bean.config = BeanHotspotConfig(restartAfterMs = 40_000)
+            bean.wifiAsk = true
+            bean.onJoin = { bean.now += age; throw Bean.Fail(reason, reason) }
+            val sync = wifiSync(bean, tmp.newFolder())
+            assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertEquals(expected, sync.wifiStep?.get("step"))
+        }
+    }
+
     @Test fun wifiJoinRefusedBackToBle() {
         val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
@@ -3572,7 +3689,11 @@ class FakeBean(var now: Long) : BeanSync.Io {
     var kept = false to 0L  // the prefs (wifiOpen:, wifiAt:): kept across a BeanSync made anew
     override fun wifiKeep(open: Boolean, fastAt: Long) { kept = open to fastAt }
     override fun wifiKept() = kept
-    override fun wifiJoin(ssid: String, password: String, endpoint: ByteArray) {
+    var config = BeanHotspotConfig()
+    override fun hotspotConfig() = config
+    val joinTimeouts = mutableListOf<Long>()
+    override fun wifiJoin(ssid: String, password: String, endpoint: ByteArray, timeoutMs: Long) {
+        joinTimeouts += timeoutMs
         joins += Triple(ssid, password, endpoint)
         onJoin()
         joinFails?.let { throw it }

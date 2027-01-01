@@ -1,4 +1,5 @@
 // Presentation of native recorder hardware and pause status, and of what the native side says as codes.
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -106,7 +107,7 @@ String advText(AppLocalizations l, Map d) {
   ].join(' · ');
 }
 
-/// FORMAT's answer (Recorder.formatCard) in plain words: why the card was not formatted.
+/// FORMAT's answer (Recorder.boardAction) in plain words: why the card was not formatted.
 String formatFailText(AppLocalizations l, int err) => switch (err) {
       -17 => l.formatFailHasFs,
       -22 => l.formatFailChanged,
@@ -138,21 +139,21 @@ String progressText(num doneKb, num totalKb) => '${sizeText(doneKb, 2)} / ${size
 /// The steps of a bean's Wi-Fi fast transfer the device page counts: hotspot, join, socket, transfer, back to Bluetooth.
 const wifiSteps = 5;
 
-/// The hotspots a fast transfer opens anew at most after the bean stopped sending, since the tap, each after one that
-/// brought audio new to the phone (BeanSync.reopens).
+/// Default per-tap limit. Android sends the effective limit with the progress update.
 const wifiReopens = 8;
 
 /// A fast transfer's step (BeanSync.wifiStep) on the device page: what goes on, its number of [wifiSteps] (null: before
 /// the first), the bytes while it transfers and which hotspot anew it is on (null: the tap's own); null once it is over
 /// or none was asked for.
-({String text, int? n, String? bytes, String? reopen})? wifiStepSpec(AppLocalizations l, Map? w, num doneKb, num totalKb) {
+({String text, int? n, String? bytes, String? reopen})? wifiStepSpec(AppLocalizations l, Map? w, num doneKb, num totalKb, {bool android = false}) {
   final n = (w?['try'] as num?)?.toInt() ?? 1, r = (w?['reopen'] as num?)?.toInt() ?? 0;
+  final limit = (w?['maxRestarts'] as num?)?.toInt() ?? wifiReopens;
   final reopen = r > 0 ? l.wifiStepReopened(r) : null;
   return switch (w?['step']) {
-    'asked' => (text: l.wifiStepAsked, n: null, bytes: null, reopen: null),
-    'reopen' => (text: l.wifiStepReopen(r, wifiReopens), n: null, bytes: null, reopen: null),
-    'hotspot' => (text: l.wifiStepHotspot, n: 1, bytes: null, reopen: reopen),
-    'join' => (text: n > 1 ? l.wifiStepJoinAgain(n) : l.wifiStepJoin, n: 2, bytes: null, reopen: reopen),
+    'asked' => (text: android ? l.wifiStepAndroidPrompt : l.wifiStepAsked, n: null, bytes: null, reopen: null),
+    'reopen' => (text: android ? l.wifiStepAndroidReopen(r, limit) : l.wifiStepReopen(r, limit), n: null, bytes: null, reopen: null),
+    'hotspot' => (text: android ? l.wifiStepAndroidPrompt : l.wifiStepHotspot, n: 1, bytes: null, reopen: reopen),
+    'join' => (text: android ? l.wifiStepAndroidPrompt : n > 1 ? l.wifiStepJoinAgain(n) : l.wifiStepJoin, n: 2, bytes: null, reopen: reopen),
     'socket' => (text: n > 1 ? l.wifiStepSocketAgain(n) : l.wifiStepSocket, n: 3, bytes: null, reopen: reopen),
     'transfer' => (text: l.wifiStepTransfer, n: 4, bytes: progressText(doneKb, totalKb), reopen: reopen),
     'back' => (text: l.wifiStepBack, n: 5, bytes: null, reopen: reopen),
@@ -165,9 +166,10 @@ const wifiReopens = 8;
 String? wifiEndText(AppLocalizations l, Map? w) {
   final s = (w?['s'] as num?)?.toInt() ?? 0, took = ((w?['ms'] as num?)?.toInt() ?? 0) ~/ 1000;
   final audio = s < 60 ? l.seconds(s) : durationText(l, s), time = took < 60 ? l.seconds(took) : l.minutesSeconds(took ~/ 60, took % 60);
+  final limit = (w?['maxRestarts'] as num?)?.toInt() ?? wifiReopens;
   return switch (w?['end']) {
     'all' => l.wifiEndAll(audio, time),
-    'part' => (w?['reopen'] as num? ?? 0) >= wifiReopens ? l.wifiEndReopens(wifiReopens, audio, time) : l.wifiEndPart(audio, time),
+    'part' => limit > 0 && (w?['reopen'] as num? ?? 0) >= limit ? l.wifiEndReopens(limit, audio, time) : l.wifiEndPart(audio, time),
     'none' => l.wifiEndNone,
     'fail' => l.wifiEndFail,
     _ => null,
@@ -517,6 +519,7 @@ String beanWifiAskedText(AppLocalizations l, String? result) => switch (result) 
       'vpn' => l.beanWifiAskedVpn,
       'permission' => l.beanWifiPermission,
       'wifiOff' => l.beanWifiPhoneOff,
+      'ok' when defaultTargetPlatform == TargetPlatform.android => l.wifiStepAndroidPrompt,
       _ => l.beanWifiAsked,
     };
 

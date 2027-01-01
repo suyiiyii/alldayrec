@@ -289,10 +289,14 @@ class MainActivity : FlutterActivity() {
                     RecorderService.slicer?.apply { fgS = fg; bgS = bg; offS = off }
                     result.success(null)
                 }
-                "upload" -> {  // pieces left from a stop, a kill or a lost network: send them without recording; not while refused
+                "upload", "retryUpload" -> {  // pieces left from a stop, a kill or a lost network: send them without recording; not while refused
                     // and only in the foreground: that resets the day's 6 h of dataSync, from the background (with a battery
                     // exemption) every tick would start a service the system then refuses or times out again
                     val prefs = RecordingAccount.prefs(this)
+                    if (call.method == "retryUpload") {
+                        prefs.edit().remove("haltedAt").apply()
+                        RecorderService.uploader?.retryNow()
+                    }
                     val haltedAt = prefs.getLong("haltedAt", 0L)
                     if (RecorderService.foregroundApp && RecorderService.slicer == null && RecorderService.uploader == null &&
                         System.currentTimeMillis() - haltedAt >= Uploader.HALT_MS && prefs.uploadTarget() != null)
@@ -387,6 +391,7 @@ class MainActivity : FlutterActivity() {
                     "xiaomi" to (!DeviceLog.xiaomi || RecordingAccount.prefs(this).getBoolean("xiaomiDone", false))))
                 "askPermission" -> {
                     when (call.argument<String>("which")) {
+                        "settings" -> startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
                         "bluetooth" -> requestPermissions(Ble.permissions.toTypedArray(), 2)
                         "notifications" -> if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
                         // the link lives in the background all day: without this, the system stops it. A store build may not
@@ -477,7 +482,7 @@ class MainActivity : FlutterActivity() {
                     val expect = call.argument<Boolean>("expect") ?: true
                     val timeout = call.argument<Int>("timeout") ?: 10000
                     when {
-                        op == null || op !in 0x40..0x5f -> result.error("opcode_forbidden", null, null)
+                        op == null || op !in 0x30..0x7f -> result.error("opcode_forbidden", null, null)
                         payload == null || payload.size > 240 -> result.error("invalid_params", null, null)
                         RecorderService.bean != null || !Ble.fullName(device) -> result.error("device_not_supported", null, null)
                         link == null -> result.error("device_not_connected", null, null)
@@ -487,11 +492,15 @@ class MainActivity : FlutterActivity() {
                         }.start()
                     }
                 }
-                "formatCard" -> {  // the connected board's card with no file system formatted: its answer (Ble.formatCard)
+                "boardAction" -> {
                     val link = RecorderService.link
-                    val code = call.argument<Number>("code")?.toLong() ?: -1L
-                    if (link == null) result.error("notConnected", null, null)
-                    else Thread { val err = link.formatCard(code); runOnUiThread { if (err == null) result.error("notConnected", null, null) else result.success(err) } }.start()
+                    val device = call.argument<String>("device").orEmpty()
+                    val action = call.argument<String>("action").orEmpty()
+                    if (link == null) result.error("device_not_connected", null, null)
+                    else Thread {
+                        val response = link.boardAction(device, action, call.arguments as Map<*, *>)
+                        runOnUiThread { result.success(response) }
+                    }.start()
                 }
                 "unbind" -> {
                     // Capture ownership before crossing threads, even if a different account binds the same board.
@@ -501,13 +510,20 @@ class MainActivity : FlutterActivity() {
                     val events = DeviceLog.channel()
                     Thread {
                         val addr = p.getString("bleAddress", null); val name = p.getString("bleName", null)
+                        val device = call.argument<String>("device")
+                        val expected = call.argument<String>("session")
+                        if ((device != null && name != device) || session != RecordingAccount.epoch(this) ||
+                            (expected != null && link?.matchesSession(expected) != true)) {
+                            runOnUiThread { result.error("cancelled", null, null) }
+                            return@Thread
+                        }
                         // first: the link must not reconnect when the recorder drops it
                         WidgetSourceGuard.setSource(p, "mic") {
                             remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleModel").remove("bleFw").remove("bindPending")
                                 .remove("bindForce").remove("bleKicked")
                             name?.let { remove("hold:${Ble.tag(it)}").remove("wifiAt:${Ble.tag(it)}") }  // its backlog no longer comes from here, nor a fast transfer it was in
                         }
-                        val forgot = link?.forgetAll() ?: false
+                        val forgot = link?.forgetAll(expected) ?: false
                         name?.let { events.app(Ble.tag(it), "unbind", if (forgot) "解除绑定：录音设备忘掉了所有手机"
                             else if (Bean.isBean(it)) "解除绑定：这台手机不再连这颗录音豆（豆子那边什么也不改）" else "解除绑定：录音设备没连上，只有这台手机忘掉了它") }
                         if (session == RecordingAccount.epoch(this) && addr != null && BluetoothAdapter.checkBluetoothAddress(addr) && !Bean.isBean(name))

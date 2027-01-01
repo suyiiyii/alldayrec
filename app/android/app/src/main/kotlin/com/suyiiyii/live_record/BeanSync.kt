@@ -11,6 +11,15 @@ import java.util.Locale
 import java.util.TimeZone
 import kotlin.concurrent.thread
 
+/** Snapshot at the user's tap. Android scans inside its dialog, so age only matters after a failed join. */
+class BeanHotspotConfig(joinTimeoutMs: Long = 120_000, restartAfterMs: Long = 30_000,
+                        maxRestarts: Int = BeanSync.WIFI_REOPENS, maxJoinRestarts: Int = 3) {
+    val joinTimeoutMs = joinTimeoutMs.coerceIn(15_000L, 240_000L)
+    val restartAfterMs = restartAfterMs.coerceIn(5_000L, minOf(120_000L, this.joinTimeoutMs))
+    val maxRestarts = maxRestarts.coerceIn(0, 16)
+    val maxJoinRestarts = maxJoinRestarts.coerceIn(0, 8)
+}
+
 class BeanSync(private val tag: String, private val stateFile: File, private val chunks: File, private val io: Io) {
     interface Io {
         fun send(frame: ByteArray)
@@ -44,6 +53,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         fun heat(): Map<String, Any?> = emptyMap()
         /** The fast transfer was asked for (once: reading it clears it). */
         fun wifiAsked(): Boolean = false
+        fun hotspotConfig() = BeanHotspotConfig()
         /** The phone's Wi-Fi is on: off, no hotspot can be joined (#416). */
         fun wifiOn(): Boolean = true
         /** prefs pause:<tag>: when the person's pause ends (0: none), across a kill. */
@@ -55,7 +65,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         fun wifiKept(): Pair<Boolean, Long> = false to 0L
         /** Joins the bean's hotspot and opens its WebSocket (`endpoint`: the 1A/05 answer); send and receive go over it
          *  then, until wifiLeave() (FINISH, the hotspot left). */
-        fun wifiJoin(ssid: String, password: String, endpoint: ByteArray): Unit = throw Exception("no Wi-Fi")
+        fun wifiJoin(ssid: String, password: String, endpoint: ByteArray, timeoutMs: Long): Unit = throw Exception("no Wi-Fi")
         fun wifiLeave() {}
         /** reconnect_s (SU-722): the WebSocket closed and a new one on the same hotspot, within about 5 s, or it throws. */
         fun wifiReconnect(): Unit = throw Exception("no Wi-Fi")
@@ -253,7 +263,10 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
      *  when it ends failed, by BLE going or by the debug interface): bean_wifi_done, /state. Uploading, wifiDupes has
      *  the units sent again too (they are had by then); it stays as it is, for reopen and tries. */
     private var wifiAgain = 0; private var wifiNew = 0; private var wifiLost = 0L; private var wifiShort = 0L
-    private var wifiReopens = 0  // hotspots opened anew after a read stopped mid-file, since the last tap (wifiLoop())
+    private var wifiConfig = BeanHotspotConfig()
+    private var wifiReopens = 0  // shared by late joins and stalled reads since the tap
+    private var wifiJoinReopens = 0  // only the subset due to late joins
+    private var lastSsid: String? = null
     private var wifiGot = 0; private var wifiTook = 0L  // since the last tap, all its hotspots: units over Wi-Fi, ms they took (wifiEnd())
     private var wifiEnded = 0L
     val timeline = Bean.Timeline()  // since recording (the bean link) started (SU-722): /state, bean_wifi_socket
@@ -365,7 +378,8 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                 control(Action.RESUME)
             }
             if (io.wifiAsked()) {  // a transfer cannot be stopped but by the link going: Wi-Fi first in the next session
-                wifiReopens = 0; wifiGot = 0; wifiTook = 0
+                wifiConfig = io.hotspotConfig()
+                wifiReopens = 0; wifiJoinReopens = 0; wifiGot = 0; wifiTook = 0
                 if (recording) wifiRecording() else if (!io.wifiOn()) wifiPhoneOff() else {
                     wifiNext = true
                     if (xfer != null) { flush(); xfer = null; throw Again("Wi-Fi asked for: the transfer stops") }
@@ -561,7 +575,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                         said("蓝牙读$range")
                     } else {
                         debugRead = DebugRead(file, from, to, keep); wifiNext = true
-                        wifiReopens = 0; wifiGot = 0; wifiTook = 0
+                        wifiReopens = 0; wifiJoinReopens = 0; wifiGot = 0; wifiTook = 0
                         said("Wi-Fi 读$range" + if (recording) "；豆子在录音，Wi-Fi 快传要停录后才行" else "", if (recording) "warn" else null)
                     }
                 }
@@ -622,7 +636,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         if (recording) return wifiRecording()
         if (!io.wifiOn()) return wifiPhoneOff()  // turned off since the tap
         val battery = hw["battery"] as Int?
-        io.log("bean_wifi_start", "开始 Wi-Fi 快传（${if (wifiReopens > 0) "断流后重开热点，第 $wifiReopens 次" else "手动"}）：" +
+        io.log("bean_wifi_start", "开始 Wi-Fi 快传（${if (wifiReopens > 0) "重开热点，第 $wifiReopens 次" else "手动"}）：" +
             "电量 ${battery?.let { "$it%" } ?: "?"}，没在录音，积压 ${owed["backlog_s"] ?: 0} s",
             fields = mapOf("reason" to (if (wifiReopens > 0) "reopen" else "manual"), "reopens" to wifiReopens, "battery" to battery, "recording" to recording, "open" to listing.open,
                 "backlog_s" to (owed["backlog_s"] ?: 0), "files" to listing.files.size))
@@ -645,8 +659,15 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             return
         }
         wifiBattery = battery
-        val r = ByteArray(12).also(java.security.SecureRandom()::nextBytes)
-        val ssid = "LR-" + Bean.hex(r.copyOfRange(0, 4)); val password = Bean.hex(r.copyOfRange(4, 12))
+        val random = java.security.SecureRandom()
+        val r = ByteArray(12)
+        var ssid: String
+        do {
+            random.nextBytes(r)
+            ssid = "LR-" + Bean.hex(r.copyOfRange(0, 4))
+        } while (ssid == lastSsid)  // the bean ignores a repeated name
+        lastSsid = ssid
+        val password = Bean.hex(r.copyOfRange(4, 12))
         val t0 = io.monotonicNow()
         wifiAt(mapOf("step" to "hotspot"))
         val a = try { hotspot = true; ask(Bean.wifiOn(ssid, password), 0x1A05, 45_000) }
@@ -666,14 +687,15 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         }
         finally { hotspot = false }
         wifiOpen = true
-        val opened = io.monotonicNow() - t0
+        val openedAt = io.monotonicNow()
+        val opened = openedAt - t0
         val at = Bean.endpoint(a.payload) ?: run {
             io.log("bean_wifi_fail", "豆子没开热点（回了 ${Bean.hex(a.payload)}，状态 ${a.status}），接着用蓝牙", "warn",
                 mapOf("step" to "hotspot", "ms" to opened, "reply" to Bean.hex(a.payload), "status" to a.status))
             wifiNote = say("beanWifiNoHotspot"); wifiEnd("done", "fail")
             return
         }
-        timeline.opened(io.monotonicNow(), io.now())
+        timeline.opened(openedAt, io.now())
         val tl = timeline.fields(io.monotonicNow(), io.heat())  // the open's: here and at the join (Timeline.atJoin)
         io.log("bean_wifi_hotspot", "豆子开了热点 $ssid（$opened ms）：回复 ${Bean.hex(a.payload)}，地址 $at",
             fields = mapOf("ms" to opened, "reply" to Bean.hex(a.payload), "endpoint" to at, "ssid" to ssid) + tl)
@@ -685,15 +707,27 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         Bean.Timeline.atJoin = tl
         try {
             try {
-                io.wifiJoin(ssid, password, a.payload)
+                io.wifiJoin(ssid, password, a.payload, wifiConfig.joinTimeoutMs)
                 t1 = io.monotonicNow()
                 wifiAt(mapOf("step" to "transfer"))
                 reader = Bean.Reader(); inbox.clear()
                 why = wifiLoop()
             } catch (e: Again) { why = "豆子换了文件"; rollover = e.naturalRollover }
             catch (e: InterruptedException) { throw e }  // the app stops (BeanLink.stop)
-            catch (e: Exception) { why = e.message ?: "$e"; note = (e as? Bean.Fail)?.note ?: "beanWifiFailed" }  // as iOS: no class name
-            if (wifiUnits == 0) (note ?: WIFI_ENDS[why])?.let { wifiNote = say(it, "detail" to why) }
+            catch (e: Exception) {
+                why = e.message ?: "$e"
+                note = (e as? Bean.Fail)?.note ?: "beanWifiFailed"
+                val age = io.monotonicNow() - openedAt
+                if (debugRead == null && age >= wifiConfig.restartAfterMs &&
+                    wifiJoinReopens < wifiConfig.maxJoinRestarts && wifiReopens < wifiConfig.maxRestarts &&
+                    note in setOf("beanWifiUnavailable", "beanWifiJoinTimeout", "beanWifiNoJoin")) {
+                    wifiReopens++; wifiJoinReopens++
+                    wifiNext = true  // next BLE session closes this hotspot before asking for another
+                    io.log("bean_wifi_restart", "热点开了 $age ms 后入网失败，换新热点（第 $wifiReopens 次）", "warn",
+                        mapOf("age_ms" to age, "reason" to note, "reopens" to wifiReopens, "join_reopens" to wifiJoinReopens))
+                }
+            }
+            if (!wifiNext && wifiUnits == 0) (note ?: WIFI_ENDS[why])?.let { wifiNote = say(it, "detail" to why) }
             xfer?.let { complete(it, -1, "；Wi-Fi 快传结束") }
         } finally {  // complete() writes files and may throw (a full disk): the hotspot is left all the same
             overWifi = false; shrunk.clear()  // BLE's own rate from here
@@ -714,7 +748,12 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         if (wifiUnits > 0) { wifiGot += wifiUnits; wifiTook += ms }
         timeline.ended(if (wifiUnits == 0) "fail" else if (why == "都取到了") "all" else "part", why)
         // a new hotspot next (wifiLoop()): not over yet, the page goes on (the next session's wifiOff() leaves it)
-        if (wifiNext) wifiAt(mapOf("step" to "reopen")) else wifiEnd("back", if (wifiUnits == 0) "fail" else if (why == "都取到了") "all" else "part")
+        if (wifiNext) {
+            // While retrying a join, show how far this run of failures can go within the tap's total budget.
+            val limit = if (note == null) wifiConfig.maxRestarts
+                else minOf(wifiConfig.maxRestarts, wifiReopens + wifiConfig.maxJoinRestarts - wifiJoinReopens)
+            wifiAt(mapOf("step" to "reopen"), limit)
+        } else wifiEnd("back", if (wifiUnits == 0) "fail" else if (why == "都取到了") "all" else "part")
         throw Again("Wi-Fi transfer over: $why", rollover)
     }
 
@@ -812,7 +851,8 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             // the bean's (iOS 11-19..23, as on iOS: Bean.swift): neither the same socket nor a new one on the same hotspot
             // got it going again, a new hotspot did each time. So the hotspot off and a new one (the next session: 1A/02,
             // then wifi()), while each hotspot brings units new to the phone (none: it ends), up to WIFI_REOPENS since the last tap
-            val reopen = debugRead == null && wifiUnits > wifiDupes && wifiReopens < BeanDebug.reopens
+            val reopen = debugRead == null && wifiUnits > wifiDupes && wifiReopens < wifiConfig.maxRestarts &&
+                (!BeanDebug.on || wifiReopens < BeanDebug.reopens)
             if (reopen) { wifiReopens++; wifiNext = true }
             io.log("bean_wifi_stall", "Wi-Fi 上文件 ${x.file} 到单元 ${x.last} 后 $waited s 没收到单元（同热点重连已用 $wifiReconnected 次），" +
                 (if (reopen) "关掉热点，新开一个再要（第 $wifiReopens 次）" else "结束快传"), "warn",
@@ -861,7 +901,9 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     }
 
     /** The device page's step (wifiStep), with the hotspot anew it is at since the tap (reopen: 0 the tap's own). */
-    fun wifiAt(step: Map<String, Any?>) { wifiStep = step + ("reopen" to wifiReopens) }
+    fun wifiAt(step: Map<String, Any?>, limit: Int = wifiConfig.maxRestarts) {
+        wifiStep = step + mapOf("reopen" to wifiReopens, "maxRestarts" to limit)
+    }
 
     /** How the tap's fast transfer ended: all its hotspots' audio and time. One that got some ended all (nothing left) or
      *  part, whatever the last hotspot did. */
@@ -1660,7 +1702,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
 
     companion object {
         const val TRIES = 3
-        /** Hotspots opened anew after a stop since the tap, each after one that brought units new to the phone (wifiLoop()):
+        /** Hotspots opened anew after late joins or stalls since the tap:
          *  12-10 (iOS) every hotspot sent 3–8 min of audio and stopped, and TRIES of them left the rest to BLE */
         const val WIFI_REOPENS = 8
         const val DAY_TRIES = 10  // reads of a closed file that left it short before it waits a day (tried())

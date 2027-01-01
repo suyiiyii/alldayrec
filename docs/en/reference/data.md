@@ -41,8 +41,8 @@ Each piece with raw scores also records two flags. `diarization.pyannote_reviewe
 | Path | Content |
 |---|---|
 | `chunks/<device>/<date>/<HH>.<ext>` | One file per device per hour; each piece that arrives is appended to it as is, and its position and length in the file are recorded in the `pieces` table of `live.db`. The extension follows the upload's `Content-Type`: `ogg`, `webm`, `aac`, otherwise `bin` |
-| `chunks/<device>/<date>/<HH>.trim.<ext>` | A trimmed hour (`trim.py`): the pieces of the hour file near speech, copied as they are, in order; an object of the same name (`s3:`) when the hour was sealed |
-| `staging/chunks/<device>/<date>/<HH>.<ext>.<gen>` | Only with `STORAGE=s3`: late pieces of an hour already sealed, kept here until merged into its object. A row whose `pieces.path` starts with `s3:` is then in the object store (`<S3_PREFIX><tenant id>/<path>`): [Where recordings are kept](../explanation/architecture.md#where-recordings-are-kept) |
+| `chunks/<device>/<date>/<HH>.trim.<ext>` | A trimmed hour (`trim.py`): the pieces of the hour file near speech, copied as they are, in order; a cold copy of the same name (`s3:` or `cold:`) when the hour was sealed |
+| `staging/chunks/<device>/<date>/<HH>.<ext>.<gen>` | Only with `STORAGE=s3` or `STORAGE=dir`: late pieces of an hour already sealed, kept here until merged into cold storage. A row whose `pieces.path` starts with `s3:` (`<S3_PREFIX><tenant id>/<path>`) or `cold:` (`<COLD_DIR>/<tenant id>/<path>`, with `.g<gen>` after merges) lives in cold storage: [Where recordings are kept](../explanation/architecture.md#where-recordings-are-kept) |
 | `audio/conv/<conv_id>.opus` | Legacy conversation audio, possibly split across multiple objects. Still readable. |
 | `rejected/<device>/<start>.<ext>` | Uploads that failed to decode (the endpoint returned 400), kept as they are for inspection |
 
@@ -68,7 +68,7 @@ Each piece with raw scores also records two flags. `diarization.pyannote_reviewe
 | `pieces` | The index of uploaded pieces, which is also the processing queue; `samples` is how many samples (16 kHz) a piece decoded to at its upload, NULL for pieces from before v0.5.0 |
 | `conversation_audio` | Legacy audio index retained for playback and expiry |
 | `audio_retention_pending` | Unreferenced paths awaiting deletion, retried after failure |
-| `store_objects` | State machine for `STORAGE=s3` sealing and late-piece merges (size, SHA-256, ETag, staged bytes, crash-recovery intents) |
+| `store_objects` | State machine for `STORAGE=s3` / `STORAGE=dir` sealing and late-piece merges (active cold path, size, SHA-256, ETag, superseded files awaiting deletion, staged bytes, crash-recovery intents) |
 | `trims` | Hour files trimmed (`trim.py`): the original, the copy kept, its state, and every index row as it was before (for a restore from a backup) |
 | `cold_starts` | Recorder pieces whose piece right before was dropped by a trim: their start is faded in on reading |
 | `late_spans` | Exact late-audio intervals, processing state and retry counts (since v0.4.0) |

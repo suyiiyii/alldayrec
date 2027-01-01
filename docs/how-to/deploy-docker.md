@@ -84,7 +84,7 @@ docker compose up -d --build
 
 ## 进阶能力（按需开启）
 
-- **按小时归档**。设置 `STORAGE=s3`，可选 `STORE_IMPL=opendal`。旧的 `SEAL_MODE`、`CONV_SLICE_S` 和 `CONV_OPUS_BITRATE` 不再用于新录音，可以从环境中移除。保留历史对象及其索引。
+- **按小时归档与混合存储**。支持 `STORAGE=dir` + `COLD_DIR`（机械盘 / NAS 挂载目录，需先在目录内创建 `.alldayrec-cold` 标记文件）或 `STORAGE=s3`（默认 OpenDAL，保留 `STORE_IMPL=legacy` 回退），可用 `LOCAL_KEEP_MIN`（默认 `10` 分钟）控制搬运前本地保留时长。旧的 `SEAL_MODE`、`CONV_SLICE_S` 和 `CONV_OPUS_BITRATE` 不再用于新录音，可以从环境中移除。保留历史对象及其索引。
 - **独立推理节点**：在另一台有空闲 CPU/GPU 的机器上运行 `alldayrec --infer`，在 `.env` 填入 `INFER_URL` 与 `INFER_TOKEN`（可选 `INFER_CIRCUIT_BREAKER=1` 开启非阻塞熔断），主服务器即可卸载 ReDimNet2、YAMNet 与 pyannote 推理。
 - **L1 + S1 + L2 分层记忆与门控**：在 `tenants.json` 为租户开启 `"curator": true`、`"episodes": true`、`"persona_v2": true` 或 `"todo_gate": "on"`（单租户也可在 `.env` 设 `CURATOR_ENABLED=1` / `EPISODES_ENABLED=1`），详见[配置项](../reference/configuration.md)。
 

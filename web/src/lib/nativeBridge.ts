@@ -1,10 +1,13 @@
 import { call as apiCall } from "./api.ts";
 
 // Request/response channel for installed apps. Keep old AllDayRec messages independent.
-type Method = "scan_qr" | "share" | "notify" | "recorder_status" | "device_command";
+type Method = "scan_qr" | "share" | "notify" | "recorder_status" | "device_command"
+  | "recording_control" | "set_recording_source" | "upload_status" | "retry_upload"
+  | "open_permissions" | "open_device" | "open_connection" | "device_action";
 type Reply = { ok: true; result: Record<string, unknown> } | { ok: false; error: { code: string; message: string } };
 interface BridgeHost {
   AllDayRecBridge?: { postMessage(data: string): void };
+  __alldayrecGesture?: (raw: string) => void;
   __alldayrecBridgeClaim?: (id: string, data: string) => boolean;
   __alldayrecBridgeReply?: (id: string, reply: Reply) => void;
 }
@@ -38,6 +41,9 @@ export function installBridge(host: BridgeHost) {
         method === "capabilities" ? 3000 : 120000);
       pending.set(id, { raw, finish });
       try {
+        if (method === "recording_control" && (params as { source?: unknown }).source === "bean") {
+          host.__alldayrecGesture?.(raw);
+        }
         channel.postMessage(raw);
       } catch {
         finish({ ok: false, error: { code: "io_error", message: "Bridge unavailable" } });
@@ -45,14 +51,31 @@ export function installBridge(host: BridgeHost) {
     });
 
   let discovery: Promise<readonly string[]> | undefined;
-  function capabilities() {
+  let details: Record<string, unknown> | undefined;
+  function capabilities(refresh = false) {
+    if (refresh) discovery = details = undefined;
     return (discovery ??= request("capabilities", {}).then((r) => {
-      if (r.ok && Array.isArray(r.result.methods)) return r.result.methods.filter((v) => typeof v === "string");
+      if (r.ok && Array.isArray(r.result.methods)) {
+        const methods = r.result.methods.filter((v) => typeof v === "string");
+        const { raw_op_ranges: ranges } = r.result;
+        const allowed = !methods.includes("device_command") ? []
+          : ranges === undefined ? [[64, 95]]
+          : Array.isArray(ranges) ? ranges.filter((pair) =>
+              Array.isArray(pair) && pair.length === 2 && pair.every(Number.isInteger) &&
+              pair[0] >= 48 && pair[0] <= pair[1] && pair[1] <= 127) : [];
+        details = { recording_actions: [], device_actions: [], ...r.result, methods, raw_op_ranges: allowed };
+        return methods;
+      }
       discovery = undefined;
       return [];
     }));
   }
   async function call(method: Method, params: object = {}): Promise<Reply> {
+    // No await inside a bean click handler. Discovery must precede the tap.
+    if (method === "recording_control" && (params as { source?: unknown }).source === "bean") {
+      if (Array.isArray(details?.methods) && details.methods.includes(method)) return request(method, params);
+      return { ok: false, error: { code: "unsupported_method", message: "Discover capabilities before tapping" } };
+    }
     if (!(await capabilities()).includes(method)) {
       return { ok: false, error: { code: "unsupported_method", message: "Unavailable on this app" } };
     }
@@ -76,7 +99,7 @@ export function installBridge(host: BridgeHost) {
       return { ok: false, error: { code: "io_error", message: "Command unavailable" } };
     }
   }
-  return { capabilities, call, command };
+  return { capabilities, call, command, get details() { return details; } };
 }
 
 export const nativeBridge =

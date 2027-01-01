@@ -12,7 +12,7 @@ from contextlib import nullcontext
 
 import anyio
 
-from alldayrec import audio, db, seal
+from alldayrec import audio, db, seal, store
 from alldayrec.tenant import T
 
 log = logging.getLogger("live")
@@ -26,9 +26,7 @@ _PIECE_END = (f"start_ms + CASE WHEN samples > 0 THEN samples / {_SAMPLES_PER_MS
 
 
 def _key(path: str) -> str:
-    if path.startswith("staging/"):
-        return seal.unstaged(path)[0]
-    return path.removeprefix("s3:")
+    return seal.logical_path(path)
 
 
 def _eligibility(c, device, cutoff, *, zero, voices_since, protect_pending_voiceprints=False):
@@ -84,7 +82,7 @@ def _expire(path, cutoff, days, *, voices_since, protect_pending_voiceprints=Fal
             return None
         r = c.execute("SELECT * FROM store_objects WHERE path=?", (key,)).fetchone()
         if r is not None and (r["state"] == "sealing" or r["intent"] or
-                              (path.startswith("s3:") and r["late_bytes"])):
+                              (store.is_remote(path) and r["late_bytes"])):
             return None  # the merge needs the previous object, including until its intent is resolved
 
         checks = {}
@@ -119,7 +117,8 @@ def _expire(path, cutoff, days, *, voices_since, protect_pending_voiceprints=Fal
             if unreferenced:
                 c.execute("INSERT OR IGNORE INTO audio_retention_pending(path) VALUES (?)", (path,))
                 if r is not None and ((path == key and r["state"] in ("open", "local"))
-                                      or (path.startswith("s3:") and r["state"] == "sealed")):
+                                      or (store.is_remote(path) and r["state"] == "sealed"
+                                          and store.strip_remote(path) == (r["obj_path"] or r["path"]))):
                     c.execute("DELETE FROM store_objects WHERE path=?", (key,))
         return len(ca), len(gone), skipped, unreferenced, sum(not x[2] and x[4] <= cutoff for x in legacy)
 
@@ -177,7 +176,7 @@ def enforce_audio_retention(now_ms=None, *, retention_days=_UNSET, require_voice
             if T().closed:
                 break
             with seal.lock(_key(path)):
-                if not dry and path.startswith("s3:"):
+                if not dry and store.is_remote(path):
                     try:
                         seal.release_leftovers(_key(path))
                     except OSError as exc:

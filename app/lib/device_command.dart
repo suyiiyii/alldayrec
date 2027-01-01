@@ -31,6 +31,51 @@ Future<bool> confirmCommand(BuildContext context, String device, int op, Map arg
 class DeviceCommands {
   bool _busy = false;
 
+  // Validation and prompts precede commit. Only the closure invoking the
+  // native operation may reserve an id, in the same ledger as raw writes.
+  Future<Map> action(String owner, Object? id, String action, Future<bool> Function() trusted,
+      Future<Map> Function(Future<void> Function() commit) run) async {
+    final watch = Stopwatch()..start();
+    final acquired = !_busy;
+    if (acquired) _busy = true;
+    String? error;
+    final valid = id is String && _identifier.hasMatch(id);
+    _Ledger? ledger;
+    try {
+      if (!acquired) throw PlatformException(code: 'busy');
+      if (!valid) throw PlatformException(code: 'invalid_params');
+      if (owner.isEmpty || !await trusted()) throw PlatformException(code: 'untrusted_origin');
+      ledger = await _Ledger.open(owner, id);
+      final result = await run(() async {
+        await ledger!.remember('?$id');
+        if (!await trusted() || watch.elapsed >= const Duration(seconds: 120)) {
+          await ledger!.release();
+          throw PlatformException(code: 'cancelled');
+        }
+      });
+      await ledger.remember(id);
+      return result;
+    } catch (e) {
+      error = e is PlatformException ? e.code : e is TimeoutException ? 'timeout' : 'io_error';
+      if (error == 'cancelled') await ledger?.remember('!$id');
+      if (error == 'expired_before_write') {
+        await ledger?.release();
+        error = 'timeout';
+      }
+      if (error == 'notConnected') error = 'device_not_connected';
+      throw PlatformException(code: error, message: e is PlatformException ? e.message : null);
+    } finally {
+      if (acquired) _busy = false;
+      Recorder.commandLog({
+        'command_id': valid ? id : null, 'action': action, 'duration_ms': watch.elapsedMilliseconds,
+        'outcome': switch (error) {
+          null => 'ok', 'device_not_connected' => 'not_connected', 'device_not_supported' => 'not_supported',
+          'duplicate_command' => 'duplicate', 'timeout' || 'busy' || 'cancelled' => error, _ => 'error',
+        }, 'error': ?error,
+      }).ignore();
+    }
+  }
+
   Future<Map> execute(Map args, String owner, Future<bool> Function() trusted,
       Future<bool> Function(String, int, Map) confirm) async {
     final watch = Stopwatch()..start();
@@ -43,7 +88,7 @@ class DeviceCommands {
     if (acquired) _busy = true;
     try {
       if (!acquired) throw PlatformException(code: 'busy');
-      if (op is! int || op < 0x40 || op > 0x5f) throw PlatformException(code: 'opcode_forbidden');
+      if (op is! int || op < 0x30 || op > 0x7f) throw PlatformException(code: 'opcode_forbidden');
       final encoded = args.containsKey('payload_b64') ? args['payload_b64'] : '';
       final timeout = args['timeout_ms'] ?? 10000, expect = args['expect_reply'] ?? true;
       if (!validId || encoded is! String || encoded.length > 320 || timeout is! int || expect is! bool) {
@@ -53,14 +98,7 @@ class DeviceCommands {
       length = bytes.length;
       if (length > 240 || base64Encode(bytes) != encoded) throw PlatformException(code: 'invalid_params');
       if (owner.isEmpty || !await trusted()) throw PlatformException(code: 'untrusted_origin');
-      final prefs = await SharedPreferences.getInstance();
-      final key = 'lr_commands:$owner';
-      final ids = prefs.getStringList(key) ?? [];
-      // Prefixes cannot occur in a valid id. A cancelled prompt is not a sent command.
-      if (ids.contains('?$id')) {
-        throw PlatformException(code: 'duplicate_command', message: 'Command may have been sent. Check the device before trying again.');
-      }
-      if (ids.contains(id) || ids.contains('!$id')) throw PlatformException(code: 'duplicate_command');
+      final ledger = await _Ledger.open(owner, id);
       final state = await Recorder.status();
       final hw = state['hw'];
       final device = hw is Map ? hw['name'] : null;
@@ -75,15 +113,12 @@ class DeviceCommands {
       if (!await trusted()) throw PlatformException(code: 'untrusted_origin');
       final approved = silent || await confirm(device, op, args);
       if (!await trusted()) throw PlatformException(code: 'untrusted_origin');
-      Future<void> remember(String entry) async {
-        if (!await prefs.setStringList(key, [entry, ...ids.take(199)])) throw PlatformException(code: 'io_error');
-      }
       // Reserve before handing off to BLE, so losing the process between ATT
       // acknowledgement and a notification cannot cause a second write.
-      await remember(approved ? '?$id' : '!$id');
+      await ledger.remember(approved ? '?$id' : '!$id');
       if (!approved) throw PlatformException(code: 'cancelled');
       if (!await trusted()) {
-        await prefs.setStringList(key, ids);
+        await ledger.release();
         throw PlatformException(code: 'untrusted_origin');
       }
       final ms = timeout.clamp(1000, 30000);
@@ -96,7 +131,7 @@ class DeviceCommands {
         // while awaiting a notification can still mean the board acted.
         if (const {'busy', 'device_not_connected', 'device_not_supported', 'invalid_params',
             'expired_before_write', 'opcode_forbidden'}.contains(e.code)) {
-          await prefs.setStringList(key, ids);
+          await ledger.release();
         }
         throw PlatformException(code: switch (e.code) {
           'reply_disconnected' => 'device_not_connected', 'reply_oversize' => 'invalid_params',
@@ -107,7 +142,7 @@ class DeviceCommands {
       if (expect && (reply == null || reply.isEmpty || reply.first != (op | 0x80) || replyLength > 244)) {
         throw PlatformException(code: 'io_error');
       }
-      await remember(id);
+      await ledger.remember(id);
       return {'command_id': id, 'device': device, 'op': op, 'reply_b64': expect ? base64Encode(reply!) : null,
         'deduplicated': false, 'duration_ms': watch.elapsedMilliseconds};
     } catch (e) {
@@ -133,4 +168,28 @@ class DeviceCommands {
       }).ignore();
     }
   }
+}
+
+class _Ledger {
+  final SharedPreferences prefs;
+  final String key;
+  final List<String> ids;
+  _Ledger(this.prefs, this.key, this.ids);
+
+  static Future<_Ledger> open(String owner, String id) async {
+      final prefs = await SharedPreferences.getInstance();
+      final key = 'lr_commands:$owner';
+      final ids = prefs.getStringList(key) ?? [];
+      // Prefixes cannot occur in a valid id. A cancelled prompt is not a sent command.
+      if (ids.contains('?$id')) {
+        throw PlatformException(code: 'duplicate_command', message: 'Command may have been sent. Check the device before trying again.');
+      }
+      if (ids.contains(id) || ids.contains('!$id')) throw PlatformException(code: 'duplicate_command');
+    return _Ledger(prefs, key, ids);
+  }
+
+  Future<void> remember(String entry) async {
+    if (!await prefs.setStringList(key, [entry, ...ids.take(199)])) throw PlatformException(code: 'io_error');
+  }
+  Future<void> release() async { await prefs.setStringList(key, ids); }
 }

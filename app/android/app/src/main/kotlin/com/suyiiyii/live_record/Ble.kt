@@ -90,7 +90,11 @@ object Ble {
         if (adv != null) add("adv", adv, 3, 64)
     }
 
-    fun allowedCommand(op: Int, size: Int) = op in 0x40..0x5f && size in 0..240
+    fun formatFrame(kb: Long, force: Boolean): ByteArray =
+        ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN).put(9).putInt(kb.toInt()).array() +
+            (if (force) byteArrayOf(1) else byteArrayOf())
+
+    fun allowedCommand(op: Int, size: Int) = op in 0x30..0x7f && size in 0..240
 
     // Android's deviceName combines AD 0x08 (shortened) and 0x09 (complete).
     // Neither a cached name nor a matching address suffix proves the model is complete.
@@ -333,6 +337,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     @Volatile private var advertisement: ByteArray? = null
     @Volatile private var mtuBytes = 23
     @Volatile private var gatt: BluetoothGatt? = null
+    @Volatile private var sessionId = ""
 
     /** Turning Bluetooth off tears the link down without a callback (10-03: the link stayed "connected" with no data). */
     private val adapterState = object : BroadcastReceiver() {
@@ -404,6 +409,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     /** The first try connects directly (quick); after a drop autoConnect waits for the device without a timeout. */
     private fun connect(d: BluetoothDevice, auto: Boolean) {
         state = if (auto) say("away", "lastSeen" to lastSeen) else say("connecting")
+        sessionId = UUID.randomUUID().toString()
         gatt = d.connectGatt(ctx, auto, cb, BluetoothDevice.TRANSPORT_LE) ?: return retry(say("connectFailed")) { connect(d, true) }
     }
 
@@ -422,7 +428,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     private val commandBusy = java.util.concurrent.atomic.AtomicBoolean()
 
     fun command(device: String, op: Int, payload: ByteArray, expect: Boolean, timeout: Int): Pair<String?, ByteArray?> {
-        if (op !in 0x40..0x5f) return "opcode_forbidden" to null
+        if (op !in 0x30..0x7f) return "opcode_forbidden" to null
         if (!Ble.allowedCommand(op, payload.size)) return "invalid_params" to null
         if (!Ble.fullName(device)) return "device_not_supported" to null
         val bound = gatt ?: return "device_not_connected" to null
@@ -434,7 +440,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         fun left() = end - android.os.SystemClock.elapsedRealtime()
         val sent = CompletableFuture<String?>()
         try {
-            jobs.put { g ->
+            jobs.put { g, _ ->
                 try {
                     when {
                         g !== bound || !ready() -> sent.complete("device_not_connected")
@@ -640,7 +646,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                     lastStatus = now
                     Log.i("live-record", "ble status: battery ${hw["battery"]}% card ${hw["store"]} free ${hw["free_kb"]} KB")
                 }
-                jobs.poll()?.let { ack(); endRead(g, m); it(g) }
+                jobs.poll()?.let { ack(); endRead(g, m); it(g, m) }
                 if (!took && reading != null) Thread.sleep(10)  // a READ's DATA on its way
             }
         } catch (e: Gone) {
@@ -673,12 +679,14 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     /** Pause the recording for `s` seconds (0: go on now); the recorder keeps the time itself. */
     fun pause(s: Int) {
         if (gatt == null) throw Exception("not connected")
-        jobs.put { g ->
-            write(g, Ble.STORE, Ble.CTRL, le(ByteArray(5)).put(0x20).putInt(s).array())  // PAUSE
-            pausedUntil = if (s > 0) System.currentTimeMillis() + s * 1000L else 0L
-            events.app(mirrorName, if (s > 0) "pause" else "resume", if (s > 0) "暂停录音 ${if (s % 60 == 0) "${s / 60} 分钟" else "$s 秒"}" else "恢复录音")
-            Log.i("live-record", "ble pause $s s")
-        }
+        jobs.put { g, _ -> writePause(g, s) }
+    }
+
+    private fun writePause(g: BluetoothGatt, s: Int) {
+        write(g, Ble.STORE, Ble.CTRL, le(ByteArray(5)).put(0x20).putInt(s).array())  // PAUSE
+        pausedUntil = if (s > 0) System.currentTimeMillis() + s * 1000L else 0L
+        events.app(mirrorName, if (s > 0) "pause" else "resume", if (s > 0) "暂停录音 ${if (s % 60 == 0) "${s / 60} 分钟" else "$s 秒"}" else "恢复录音")
+        Log.i("live-record", "ble pause $s s")
     }
 
     /** Trigger or stop the Find-My-Recorder buzzer + dual-LED alert on the connected recorder (CTRL 0x22: 0 stop, 1..60 s).
@@ -691,25 +699,21 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             if (logNotConnected) Ble.logFind("bound", target, secInt, 0L, "notConnected", events)
             return "notConnected"
         }
-        val sec = secInt.toByte()
         val done = CompletableFuture<String?>()
-        jobs.put { g ->
-            try {
-                if (g.getService(Ble.STORE)?.getCharacteristic(Ble.FIND) == null) {
-                    done.complete("findUnsupported")
-                    return@put
-                }
-                write(g, Ble.STORE, Ble.CTRL, byteArrayOf(0x22, sec))
-                Log.i("live-record", "ble find $secInt s")
-                done.complete(null)
-            } catch (_: Exception) {
-                done.complete("findWriteFailed")
-            }
-        }
+        jobs.put { g, _ -> done.complete(writeFind(g, secInt)) }
         val outErr = try { done.get(8, TimeUnit.SECONDS) } catch (_: Exception) { "findTimeout" }
         Ble.logFind("bound", target, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr, events)
         return outErr
     }
+
+    private fun writeFind(g: BluetoothGatt, seconds: Int): String? = try {
+        if (g.getService(Ble.STORE)?.getCharacteristic(Ble.FIND) == null) "findUnsupported"
+        else {
+            write(g, Ble.STORE, Ble.CTRL, byteArrayOf(0x22, seconds.toByte()))
+            Log.i("live-record", "ble find $seconds s")
+            null
+        }
+    } catch (_: Exception) { "findWriteFailed" }
 
     @Volatile var listening: Listen? = null  // the recorder's sound played on this phone too (Listen.kt)
         private set
@@ -720,21 +724,25 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         if (!on) { val l = listening; listening = null; l?.stop(); return }
         if (listening != null) return
         listening = Listen()
-        jobs.put { g -> sync(g) }
+        jobs.put { g, _ -> sync(g) }
     }
 
     /** Unbinding: the recorder forgets every phone, this one too (FORGET all), and the link goes. False: not connected. */
-    fun forgetAll(): Boolean {
-        if (gatt == null) return false
+    fun matchesSession(id: String) = id == sessionId && gatt != null && on && state["code"] == "connected"
+
+    fun forgetAll(expected: String?): Boolean {
+        val bound = gatt ?: return false
+        if (expected != null && expected != sessionId) return false
+        val until = android.os.SystemClock.elapsedRealtime() + 5000
         val done = CompletableFuture<Boolean>()
-        jobs.put { g -> done.complete(try { write(g, Ble.STORE, Ble.CTRL, byteArrayOf(5, 1)); true } catch (e: Exception) { false }) }
+        jobs.put { g, _ -> done.complete(try { if (g !== bound || android.os.SystemClock.elapsedRealtime() >= until) false else { write(g, Ble.STORE, Ble.CTRL, byteArrayOf(5, 1)); true } } catch (e: Exception) { false }) }
         // 5 s: a session that runs no jobs (still taking the card) would hold the unbinding up for nothing
         return try { done.get(5, TimeUnit.SECONDS) } catch (e: Exception) { false }
     }
 
 
     /** What the app asks of the connected board, run on the session thread between status reads. */
-    private val jobs = LinkedBlockingQueue<(BluetoothGatt) -> Unit>()
+    private val jobs = LinkedBlockingQueue<(BluetoothGatt, Mirror) -> Unit>()
     @Volatile var syncNote: Map<String, Any?>? = null  // the last catch-up, for the app's recorder page
     @Volatile var syncDoneKb = 0L           // the catch-up under way: taken of total (0 of 0: none)
     @Volatile var syncTotalKb = 0L
@@ -743,22 +751,121 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
      *  records all the time. */
     val ledger get() = BeanSync.ledger(0, 0, 0, 0, false, false, null, true, false, syncDoneKb, syncTotalKb, (hw["backlog_eta_s"] as Number?)?.toLong())
 
-    /** A card with no file system (hw card "blank") formatted by the board (CTRL 0x09, its card_kb as the code): its
-     *  answer, 0 done (hw has the new size then), -17 it has a file system after all, -22 the card changed, -19 no card
-     *  answers, -5 the format failed; null: not connected, or no answer in 3 minutes (a 128 GB card takes tens of seconds). */
-    fun formatCard(code: Long): Int? {
-        if (gatt == null) return null
-        val done = CompletableFuture<Int?>()
-        jobs.put { g ->
+    // The session loop has ACKed and ended READ before each job. A queued job
+    // can neither follow a reconnect nor start after its caller has timed out.
+    fun boardAction(device: String, action: String, args: Map<*, *>): Map<String, Any> {
+        fun error(code: String) = mapOf("error" to code)
+        val bound = gatt ?: return error("device_not_connected")
+        val deadline = android.os.SystemClock.elapsedRealtime() + 15000
+        val done = CompletableFuture<Map<String, Any>>()
+        jobs.put { g, m ->
+            fun ready() = on && g === bound && gatt === g && state["code"] == "connected" &&
+                Ble.fullName(device) && hw["name"] == device && prefs.getString("bleName", null) == device
+            fun valid() = ready() && android.os.SystemClock.elapsedRealtime() < deadline
             try {
-                val err = reply(g, le(ByteArray(5)).put(9).putInt(code.toInt()).array(), 0x89, 180_000)?.get(5)?.toInt()
-                Log.i("live-record", "ble format card: ${err ?: "no answer"}")
-                if (err != null) events.app(mirrorName, "format", if (err == 0) "格式化存储卡：完成" else "格式化存储卡：没有完成（$err）")
-                status(g, prefs.getString("bleName", null) ?: g.device.name ?: g.device.address)  // the new size, the card's state
-                done.complete(err)
-            } finally { done.complete(null) }
+                if (!valid()) { done.complete(error("device_not_connected")); return@put }
+                val file = (args["file"] as? Number)?.toLong()
+                val value = (args["value"] as? Number)?.toInt() ?: 0
+                val session = sessionId
+                if (action != "inspect" && args["session"] != session) {
+                    done.complete(error("cancelled")); return@put
+                }
+                when (action) {
+                    "inspect", "delete", "reread_file", "format" -> {
+                        status(g, device)
+                        val kb = (hw["card_kb"] as? Number)?.toLong() ?: 0L
+                        val card = hw["card"] as? String ?: ""
+                        val entries = if (card == "blank") emptyMap() else if (noCard) null else list(g, m)
+                        if (file != null && file == open) {
+                            done.complete(error("busy")); return@put
+                        }
+                        if (file != null && entries?.containsKey(file) != true) {
+                            done.complete(error("invalid_params")); return@put
+                        }
+                        if (!valid()) { done.complete(error("expired_before_write")); return@put }
+                        if (action == "inspect") {
+                            val facts = mutableMapOf<String, Any>("session" to session, "kb" to kb, "card" to card)
+                            if (file != null) facts["size"] = entries!!.getValue(file)
+                            if (entries != null && (file != null || entries.size < Mirror.LIST_MAX)) {
+                                m.pending(entries, file, chunks, device)?.let { (count, bytes) ->
+                                    facts["count"] = count
+                                    facts["bytes"] = bytes
+                                }
+                            }
+                            done.complete(facts); return@put
+                        }
+                        if (kb != (args["kb"] as? Number)?.toLong() || card != args["card"]) {
+                            done.complete(error("cancelled")); return@put
+                        }
+                        when (action) {
+                            "delete" -> {
+                                if (file == null || entries?.get(file) != (args["size"] as? Number)?.toLong()) { done.complete(error("busy")); return@put }
+                                val r = reply(g, le(ByteArray(5)).put(4).putInt(file.toInt()).array(), 0x84)
+                                if (r == null || r.size != 6 || le(r).getInt(1) != file.toInt() || r[5].toInt() != 0) {
+                                    done.complete(error(if (r?.getOrNull(5)?.toInt() == -16) "busy" else "io_error")); return@put
+                                }
+                                m.drop(file)
+                                stalls.remove(file)
+                                list(g, m)
+                                unhold(m)
+                            }
+                            "reread_file" -> {
+                                if (file == null || !m.rewind(file)) { done.complete(error("busy")); return@put }
+                                stalls.remove(file)
+                                startRead(g, m, file)
+                            }
+                            "format" -> {
+                                val force = args["force"] == true
+                                if (kb <= 0 || card !in listOf("blank", "ok")) { done.complete(error("invalid_params")); return@put }
+                                val frame = Ble.formatFrame(kb, force)
+                                val answer = reply(g, frame, 0x89, 180_000)
+                                val err = answer?.takeIf { it.size == 6 }?.get(5)?.toInt()
+                                needList = true
+                                if (err == 0) {
+                                    prefs.edit().remove("hold:$mirrorName").apply()
+                                    live.clear()
+                                    m.formatted()
+                                    holeAt = -1; abandoned = -1; refollow = false
+                                    stalls.clear(); caught = 0; caughtSince = 0; ahead = -1
+                                    liveFloor = -1; open = -1; liveRead = true
+                                }
+                                status(g, device)
+                                if (err == 0) {
+                                    sync(g)
+                                    list(g, m); behind(m)
+                                }
+                                done.complete(if (err == null) error("timeout") else mapOf("status" to err)); return@put
+                            }
+                        }
+                    }
+                    "sync_now" -> { sync(g); list(g, m) }
+                    "fetch_logs" -> events.read(mirrorName, { write(g, Ble.STORE, Ble.CTRL, it) }, ctrl, data)
+                    "gain" -> {
+                        require(value in 0..80)
+                        write(g, Ble.STORE, Ble.CTRL, byteArrayOf(0x21, value.toByte()))
+                        status(g, device)
+                    }
+                    "pause" -> {
+                        require(value in 0..86400)
+                        writePause(g, value)
+                    }
+                    "find" -> {
+                        require(value in 0..60)
+                        val start = android.os.SystemClock.elapsedRealtime()
+                        val err = writeFind(g, value)
+                        Ble.logFind("bound", device, value, android.os.SystemClock.elapsedRealtime() - start, err, events)
+                        if (err != null) {
+                            done.complete(error(if (err == "findUnsupported") "device_not_supported" else "io_error"))
+                            return@put
+                        }
+                    }
+                    else -> done.complete(error("invalid_params"))
+                }
+                done.complete(emptyMap())
+            } finally { done.complete(error("io_error")) }
         }
-        return try { done.get(200, TimeUnit.SECONDS) } catch (e: Exception) { null }
+        return try { done.get(if (action == "format") 225L else 35L, TimeUnit.SECONDS) }
+            catch (_: Exception) { error("timeout") }
     }
 
     /** A CTRL command and its reply (op), other replies passed over; null: none in [waitMs]. */
@@ -851,7 +958,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     private var fastAt = -60_000L
 
     /** LIST: the card's files with their sizes into the mirror, and the file the stream goes on in. */
-    private fun list(g: BluetoothGatt, m: Mirror) {
+    private fun list(g: BluetoothGatt, m: Mirror): Map<Long, Long>? {
         val r = mutableMapOf<Long, Long>()
         ctrl.removeIf { it[0] == 0x81.toByte() || it[0] == 0x80.toByte() }
         write(g, Ble.STORE, Ble.CTRL, byteArrayOf(1))  // LIST
@@ -879,6 +986,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         needList = false
         listFull = r.size >= Mirror.LIST_MAX
         Log.i("live-record", "ble LIST: ${r.size} files, open %08X, missing ${m.missing().map { "%08X".format(it.first) }}".format(open))
+        return r.takeIf { err == 0 }
     }
 
     /** Bytes on the card the mirror lacks: the live file's while LIVE waits for it, and the backlog (older files). A
@@ -933,9 +1041,9 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     }
 
     private fun startRead(g: BluetoothGatt, m: Mirror, f: Long) {
+        val from = m.have(f)
         data.clear()
         ctrl.removeIf { it[0] == 0x82.toByte() }
-        val from = m.have(f)
         val now = android.os.SystemClock.elapsedRealtime()
         // a short interval for it (logged by onConnectionUpdated); the recorder puts its slow one back after the last READ
         if (now - fastAt > 60_000) { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH); fastAt = now }
@@ -1171,7 +1279,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             when (c.uuid) {
                 Ble.LIVE -> { live.put(value); listening?.feed(value) }
                 Ble.CTRL -> if (value.isNotEmpty()) {
-                    if ((value[0].toInt() and 255) in 0xc0..0xdf) {
+                    if ((value[0].toInt() and 255) in 0xb0..0xff) {
                         if (commandBusy.get() && g === gatt) extensions.offer(value)
                     } else ctrl.put(value)
                 }

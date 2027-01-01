@@ -2447,7 +2447,7 @@ abstract class AppLocalizations {
   /// No description provided for @beanWifiJoinTimeout.
   ///
   /// In zh, this message translates to:
-  /// **'上次 Wi‑Fi 快传没成：手机问要不要加入豆子的热点，2 分钟没人答复，已回到蓝牙'**
+  /// **'上次 Wi‑Fi 快传没成：连接录音豆热点超时，已回到蓝牙'**
   String get beanWifiJoinTimeout;
 
   /// No description provided for @beanWifiFailed.
@@ -2461,6 +2461,18 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'正在准备 Wi‑Fi 快传，加入热点前请先别离开 App…'**
   String get wifiStepAsked;
+
+  /// No description provided for @wifiStepAndroidPrompt.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在连接录音豆的 Wi‑Fi，请留在 App 里，系统弹窗一出现就点「连接」。'**
+  String get wifiStepAndroidPrompt;
+
+  /// No description provided for @wifiStepAndroidReopen.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在重开热点（第 {n}/{total} 次），系统弹窗一出现就点「连接」。'**
+  String wifiStepAndroidReopen(Object n, Object total);
 
   /// No description provided for @wifiStepHotspot.
   ///

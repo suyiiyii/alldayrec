@@ -194,6 +194,9 @@ enum Recorder {
         DeviceLog.app(DeviceLog.mine(), "app_error", "界面出错：\(a["type"] as? String ?? "?") \(a["stack"] as? String ?? "")", level: "error")
         result(nil)
       case "deviceName": result(UIDevice.current.name)  // "iPhone" since iOS 16 without the user-assigned-device-name entitlement
+      case "retryUpload":
+        if Uploader.pending(dir) > 0 { upload(); uploader?.wakeRetry() }
+        result(nil)
       case "upload": if Uploader.pending(dir) > 0 { upload() }; result(nil)
       case "discoverServers": discovery.start { rows in result(rows) }
       case "rememberMove": result(accounts.rememberMove(from: a["from"] as? String, to: a["to"] as? String))
@@ -215,6 +218,9 @@ enum Recorder {
         if ok && probe == nil { probe = CBCentralManager(delegate: nil, queue: nil, options: [CBCentralManagerOptionShowPowerAlertKey: false]) }
         result(["bluetooth": ok, "notifications": true, "battery": true, "bluetoothOn": probe.map { $0.state != .poweredOff } ?? true])
       case "askPermission":
+        if a["which"] as? String == "settings", let url = URL(string: UIApplication.openSettingsURLString) {
+          UIApplication.shared.open(url)
+        }
         if a["which"] as? String == "bluetooth" {
           if CBManager.authorization == .notDetermined { probe = CBCentralManager(delegate: nil, queue: nil) }  // iOS asks now
           else if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) }  // refused once: only Settings
@@ -277,7 +283,7 @@ enum Recorder {
         DeviceLog.app(DeviceLog.mine(), "device_command", "设备命令 \(fields["op"] ?? "-") · \(fields["outcome"] ?? "-")", fields: fields)
         result(nil)
       case "deviceCommand":
-        guard let op = a["op"] as? Int, (0x40...0x5F).contains(op) else {
+        guard let op = a["op"] as? Int, (0x30...0x7F).contains(op) else {
           return result(FlutterError(code: "opcode_forbidden", message: nil, details: nil))
         }
         guard let payload = (a["payload"] as? FlutterStandardTypedData)?.data, payload.count <= 240 else {
@@ -295,24 +301,29 @@ enum Recorder {
             else { result(reply.map { FlutterStandardTypedData(bytes: $0) }) }
           }
         }
-      case "formatCard":  // the connected board's card with no file system formatted: its answer (Ble.formatCard)
-        guard let l = link else { return result(FlutterError(code: "notConnected", message: nil, details: nil)) }
-        let code = (a["code"] as? NSNumber)?.int64Value ?? -1
+      case "boardAction":
+        guard let board = link else { return result(FlutterError(code: "device_not_connected", message: nil, details: nil)) }
+        let device = a["device"] as? String ?? "", action = a["action"] as? String ?? ""
         Thread.detachNewThread {
-          let err = l.formatCard(code)
-          DispatchQueue.main.async { result(err ?? FlutterError(code: "notConnected", message: nil, details: nil)) }
+          let response = board.boardAction(device, action, a)
+          DispatchQueue.main.async { result(response) }
         }
       case "unbind":  // the recorder forgets every phone (when connected); this iPhone's keys stay (no API: Settings)
         let defaults = Recorder.defaults, link = Recorder.link
         Thread.detachNewThread {
           let name = defaults.string(forKey: "bleName")
+          let expected = a["session"] as? String, device = a["device"] as? String
+          guard device == nil || name == device, expected.map({ link?.matchesSession($0) == true }) ?? true else {
+            DispatchQueue.main.async { result(FlutterError(code: "cancelled", message: nil, details: nil)) }
+            return
+          }
           // first: the link must not reconnect when the recorder drops it
           for k in ["bleName", "bleId", "bleModel", "bleFw", "bindPending", "bindForce", "bleKicked"] { defaults.removeObject(forKey: k) }
           defaults.set("mic", forKey: "source")
           if let name {  // its backlog no longer comes from here, nor a fast transfer it was in
             for k in ["hold", "wifiAt"] { defaults.removeObject(forKey: "\(k):\(Ble.tag(name))") }
           }
-          let forgot = link?.forgetAll() ?? false  // a bean is told nothing: only this phone forgets it
+          let forgot = link?.forgetAll(expected) ?? false  // a bean is told nothing: only this phone forgets it
           if let name {
             DeviceLog.app(Ble.tag(name), "unbind", forgot ? "解除绑定：录音设备忘掉了所有手机"
               : Bean.isBean(name) ? "解除绑定：这台手机不再连这颗录音豆（豆子那边什么也不改）" : "解除绑定：录音设备没连上，只有这台手机忘掉了它")

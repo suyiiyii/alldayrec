@@ -155,15 +155,17 @@ CREATE TABLE IF NOT EXISTS conversation_audio (  -- legacy per-conversation Opus
     PRIMARY KEY (conv_id, part));
 CREATE INDEX IF NOT EXISTS conversation_audio_range ON conversation_audio(device, start_ms, end_ms);
 CREATE INDEX IF NOT EXISTS conversation_audio_path ON conversation_audio(path);
-CREATE TABLE IF NOT EXISTS store_objects (    -- STORAGE=s3 (seal.py): each hour file (and import) on its way to an object;
-    path TEXT PRIMARY KEY,                          -- path: the local file, s3:path the object; its rows' start_ms
-    lo_ms INTEGER NOT NULL, hi_ms INTEGER NOT NULL,  -- in [lo, hi]. state: open (local), sealing, sealed (the object),
+CREATE TABLE IF NOT EXISTS store_objects (    -- STORAGE=s3|dir (seal.py): each hour file (and import) on its way to cold storage;
+    path TEXT PRIMARY KEY,                          -- path: the local file, s3:/cold:path the remote copy; its rows' start_ms
+    lo_ms INTEGER NOT NULL, hi_ms INTEGER NOT NULL,  -- in [lo, hi]. state: open (local), sealing, sealed (in cold store),
     state TEXT NOT NULL, seal_at INTEGER,           -- local (over one PUT: stays on disk); seal_at: when it may be sealed;
-    size INTEGER, sha256 TEXT, etag TEXT,           -- sealed: the object's (etag: a merge replaces only that version);
+    size INTEGER, sha256 TEXT, etag TEXT,           -- sealed: the object's (etag: S3 merge replaces only that version);
                                                     -- late pieces go to staging/<path w/o ext>.<gen>.<ext>,
     gen INTEGER NOT NULL DEFAULT 0,                 -- late_*: those staged since the last merge (received_ms, bytes);
     late_first INTEGER, late_last INTEGER, late_bytes INTEGER NOT NULL DEFAULT 0,  -- intent: what the upload under way
-    intent TEXT);                                   -- makes the object (size, sha256, the rows to move), till it is done
+    intent TEXT,                                    -- makes the object (size, sha256, target, the rows to move), till done
+    obj_path TEXT,                                  -- active remote key without prefix (NULL == path; .g<N> on cold-dir merge)
+    stale_objs TEXT);                               -- JSON list of superseded remote keys awaiting deletion after DB switch
 CREATE TABLE IF NOT EXISTS trims (            -- trim.py: an hour file cut down to its pieces near speech. path: the
     path TEXT PRIMARY KEY, copy TEXT NOT NULL,      -- original (s3: an object), its kept rows now in copy; state: writing
     state TEXT NOT NULL, at INTEGER NOT NULL,       -- (copy being made), abandoned (a copy being deleted), trimmed (at:
@@ -460,6 +462,10 @@ def _upgrade_columns(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE pieces ADD COLUMN env BLOB")
     if "samples" not in {r[1] for r in c.execute("PRAGMA table_info(pieces)")}:  # 11-16: sounds.py's exact coverage; older pieces have none
         c.execute("ALTER TABLE pieces ADD COLUMN samples INTEGER")
+    so_cols = {r[1] for r in c.execute("PRAGMA table_info(store_objects)")}
+    for col in ("obj_path", "stale_objs"):
+        if col not in so_cols:
+            c.execute(f"ALTER TABLE store_objects ADD COLUMN {col} TEXT")
     for col in ("kind", "dictation_share"):  # 10-24: 口述 (history rows imported as dictation) no longer a kind of its own
         if col in {r[1] for r in c.execute("PRAGMA table_info(conversations)")}:
             c.execute(f"ALTER TABLE conversations DROP COLUMN {col}")

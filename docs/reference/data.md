@@ -41,8 +41,8 @@ type: reference
 | 路径 | 内容 |
 |---|---|
 | `chunks/<设备名>/<日期>/<HH>.<扩展名>` | 每台设备每小时一个文件，收到的音频块原样追加在后面；每块在文件里的位置和长度记在 `live.db` 的 `pieces` 表里。扩展名按上传时的 `Content-Type`：`ogg`、`webm`、`aac`，其他是 `bin` |
-| `chunks/<设备名>/<日期>/<HH>.trim.<扩展名>` | 修剪过的小时（`trim.py`）：原小时文件里有人说话附近的块，按原样、按顺序拷过来；在对象存储里时是 `s3:` 开头的同名对象 |
-| `staging/chunks/<设备名>/<日期>/<HH>.<扩展名>.<代>` | 只在 `STORAGE=s3` 时有：已封存的小时又来的迟到块，合并进对象前先存在这里。这时 `pieces.path` 以 `s3:` 开头的块在对象存储里（`<S3_PREFIX><租户 id>/<路径>`），见[录音存在哪里](../explanation/architecture.md#录音存在哪里) |
+| `chunks/<设备名>/<日期>/<HH>.trim.<扩展名>` | 修剪过的小时（`trim.py`）：原小时文件里有人说话附近的块，按原样、按顺序拷过来；在冷存储里时是 `s3:` 或 `cold:` 开头的同名对象/文件 |
+| `staging/chunks/<设备名>/<日期>/<HH>.<扩展名>.<代>` | 只在 `STORAGE=s3` 或 `STORAGE=dir` 时有：已封存的小时又来的迟到块，合并进冷存储前先存在这里。这时 `pieces.path` 以 `s3:`（`<S3_PREFIX><租户 id>/<路径>`）或 `cold:`（`<COLD_DIR>/<租户 id>/<路径>`，合并后带 `.g<代>` 后缀）开头，见[录音存在哪里](../explanation/architecture.md#录音存在哪里) |
 | `audio/conv/<conv_id>.opus` | 历史对话封存文件，保留兼容读取，可能有多个分片 |
 | `rejected/<设备名>/<开始时刻>.<扩展名>` | 解码失败（接口返回 400）的上传，原样留着供检查 |
 
@@ -68,7 +68,7 @@ type: reference
 | `pieces` | 上传的音频块索引，也是处理队列；`samples` 是块上传时解出来的样本数（16 kHz），v0.5.0 之前的块没有（NULL） |
 | `conversation_audio` | 历史按对话封存的音频索引，保留回放和到期清理 |
 | `audio_retention_pending` | 等待清理的无引用文件或对象，失败后重试 |
-| `store_objects` | `STORAGE=s3` 下的对象封存与合并状态机记录（大小、SHA-256、ETag、待合并暂存字节与崩溃恢复意图） |
+| `store_objects` | `STORAGE=s3` / `STORAGE=dir` 下的冷存储封存与合并状态机记录（当前冷文件路径、大小、SHA-256、ETag、待删旧代号文件、待合并暂存字节与崩溃恢复意图） |
 | `trims` | 修剪过的小时文件（`trim.py`）：原件、保留下来的副本、状态，和修剪前的全部索引行（从备份恢复用） |
 | `cold_starts` | 紧挨着的前一块被修剪丢掉的录音豆块：读出来时开头渐入 |
 | `late_spans` | 迟到录音的精确区间、处理状态与重试次数（v0.4.0 起有） |

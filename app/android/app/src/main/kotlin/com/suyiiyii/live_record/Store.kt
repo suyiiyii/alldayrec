@@ -360,6 +360,25 @@ class Mirror(private val dir: File) {
 
     /** Closed files the mirror has whole (as the last LIST says: none cut by noMore() since), all turned into pieces,
      *  the pieces uploaded (gone from `out`): the card may delete them. */
+    // Count each queued piece once and only the uncut suffix on the board.
+    fun pending(entries: Map<Long, Long>, file: Long?, out: File, tag: String): Pair<Int, Long>? {
+        val names = file?.let { files[it]?.pieces.orEmpty().toSet() }
+        val queued = out.listFiles()?.filter {
+            it.name.endsWith("@$tag.ogg") && (names == null || it.nameWithoutExtension in names)
+        } ?: return null
+        var count = queued.size
+        var bytes = queued.sumOf { it.length() }
+        for ((id, size) in entries) {
+            if (file != null && id != file) continue
+            val s = files[id]
+            if (s?.unsure == true || s?.foreign == true) return null
+            val left = size - (s?.cut ?: 0L)
+            if (left < 0) return null
+            if (left > 0) { count++; bytes += left }
+        }
+        return count to bytes
+    }
+
     fun done(out: File): List<Long> = files.filter { (f, s) ->
         s.closed && s.finished && s.size <= have(f) && !s.unsure && !s.foreign && s.pieces.none { File(out, "$it.ogg").exists() || File(out, "$it.part").exists() }
     }.keys.toList()
@@ -373,9 +392,34 @@ class Mirror(private val dir: File) {
     }
 
     /** A file the card has deleted: gone from the mirror too (its 'T' records stay for the rest of the boot). */
-    fun drop(f: Long) {
-        bin(f).delete()
+    fun drop(f: Long, persist: Boolean = true) {
+        val path = bin(f)
+        check(path.delete() || !path.exists()) { "could not discard recorder file" }
         files.remove(f)
+        served.remove(f)
+        if (persist) save()
+    }
+
+    // Only a closed file from the last LIST may be rewound. Keep its length
+    // so a disconnect halfway through READ leaves a resumable backlog.
+    fun rewind(f: Long): Boolean {
+        val old = files[f] ?: return false
+        if (!old.closed || old.size < 0) return false
+        drop(f, persist = false)
+        files[f] = F(closed = true, size = old.size)
+        save()
+        return true
+    }
+
+    fun formatted() {
+        // A crash can leave a BIN ahead of state.txt. Never touch the upload directory.
+        val ids = files.keys.toMutableSet()
+        for (name in checkNotNull(dir.list())) {
+            if (name.length == 12 && name.endsWith(".BIN")) name.take(8).toLongOrNull(16)?.let { ids.add(it) }
+        }
+        for (id in ids) drop(id, persist = false)
+        syncs.clear()
+        had = 0; before = 0
         save()
     }
 

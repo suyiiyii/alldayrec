@@ -24,9 +24,9 @@ void unmount_sd_card(void);
 extern bool lr_sd_blank, lr_sd_foreign;
 extern uint32_t lr_sd_sectors;
 /* A card with no file system formatted, FAT32 up to 32 GB, exFAT above (FORMAT, lr_store.c), if it is still kb KB;
- * work a buffer for f_mkfs: 0, -EEXIST it mounts or is foreign (never formatted), -ENODEV it no longer answers,
+ * work a buffer for f_mkfs: 0, -EEXIST it mounts without force or is foreign, -ENODEV it no longer answers,
  * -EINVAL another size, -EIO the format failed. Unmounted after; SD mutex held. */
-int format_sd_card(uint32_t kb, void *work, uint32_t len);
+int format_sd_card(uint32_t kb, void *work, uint32_t len, bool force);
 /* The card's four SPI lines let go (high impedance), on a board that switches the card's supply: before its supply goes
  * off for good (System OFF, lr_power.c) */
 void sd_lines_release(void);

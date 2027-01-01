@@ -318,6 +318,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// One connection. iOS hands back the same CBPeripheral after a drop, so a session tells its own connection from the
   /// next one by this.
   private final class Conn {
+    let sessionId = UUID().uuidString
     let p: CBPeripheral
     init(_ p: CBPeripheral) { self.p = p }
   }
@@ -492,7 +493,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private final class Op { let sem = DispatchSemaphore(value: 0); var result: Result<Data, Error> = .failure(Gone()) }
   @Shared private var pending: Op?
   private let ctrl = Inbox<[UInt8]>(), data = Inbox<[UInt8]>(), live = Inbox<[UInt8]>()
-  private let jobs = Inbox<(Conn) throws -> Void>()  // what the app asks of the connected board
+  private let jobs = Inbox<(Conn, Mirror) throws -> Void>()  // what the app asks of the connected board
 
   private func abort() { if let o = pending { pending = nil; o.result = .failure(Gone()); o.sem.signal() } }
 
@@ -561,7 +562,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       live.put(b)
       listening?.feed(b)
     case Ble.ctrl:
-      if let code = v.first, (0xC0...0xDF).contains(code) {
+      if let code = v.first, (0xB0...0xFF).contains(code) {
         if commandBusy && conn?.p === p { extensions.put([UInt8](v)) }
       } else if !v.isEmpty { ctrl.put([UInt8](v)) }
     case Ble.data: data.put([UInt8](v))
@@ -704,7 +705,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             lastStatus = Date()
             Ble.log("status: battery \(hw["battery"] ?? "-")% card \(hw["store"] ?? "-") free \(hw["free_kb"] ?? "-") KB")
           }
-          if let job = jobs.poll() { try ack(); try endRead(p, m); try job(p) }
+          if let job = jobs.poll() { try ack(); try endRead(p, m); try job(p, m) }
           if !took && reading != nil { Thread.sleep(forTimeInterval: 0.01) }  // a READ's DATA on its way
         }
       }
@@ -773,12 +774,14 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// Pause the recording for `s` seconds (0: go on now); the recorder keeps the time itself.
   func pause(_ s: Int) throws {
     guard peripheral?.state == .connected else { throw Fail(description: "not connected") }
-    jobs.put { [self] p in
-      try write(p, Ble.ctrl, [0x20] + Store.le(UInt32(s)))  // PAUSE
-      pausedUntil = s > 0 ? Recorder.now() + Int64(s) * 1000 : 0
-      DeviceLog.app(tag ?? "", s > 0 ? "pause" : "resume", s > 0 ? "暂停录音 \(s % 60 == 0 ? "\(s / 60) 分钟" : "\(s) 秒")" : "恢复录音")
-      Ble.log("pause \(s) s")
-    }
+    jobs.put { [self] p, _ in try writePause(p, s) }
+  }
+
+  private func writePause(_ p: Conn, _ s: Int) throws {
+    try write(p, Ble.ctrl, [0x20] + Store.le(UInt32(s)))  // PAUSE
+    pausedUntil = s > 0 ? Recorder.now() + Int64(s) * 1000 : 0
+    DeviceLog.app(tag ?? "", s > 0 ? "pause" : "resume", s > 0 ? "暂停录音 \(s % 60 == 0 ? "\(s / 60) 分钟" : "\(s) 秒")" : "恢复录音")
+    Ble.log("pause \(s) s")
   }
 
   /// Trigger or stop the Find-My-Recorder buzzer + dual-LED alert on the connected recorder (CTRL 0x22: 0 stop, 1..60 s).
@@ -793,22 +796,26 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
     let done = DispatchSemaphore(value: 0)
     var err: String? = "findTimeout"
-    jobs.put { [self] p in
+    jobs.put { [self] p, _ in
       defer { done.signal() }
-      let hasFind = p.p.services?.first(where: { $0.uuid == Ble.store })?.characteristics?.contains(where: { $0.uuid == Ble.find }) == true
-      if !hasFind { err = "findUnsupported"; return }
-      do {
-        try write(p, Ble.ctrl, [0x22, sec])
-        Ble.log("find \(sec) s")
-        err = nil
-      } catch {
-        err = "findWriteFailed"
-      }
+      err = writeFind(p, sec)
     }
     let outErr = done.wait(timeout: .now() + 8) == .success ? err : "findTimeout"
     let ms = max(0, Int(-t0.timeIntervalSinceNow * 1000))
     Ble.logFind(path: "bound", target: target, seconds: Int(sec), ms: ms, error: outErr)
     return outErr
+  }
+
+  private func writeFind(_ p: Conn, _ sec: UInt8) -> String? {
+    let hasFind = p.p.services?.first(where: { $0.uuid == Ble.store })?.characteristics?.contains(where: { $0.uuid == Ble.find }) == true
+    if !hasFind { return "findUnsupported" }
+    do {
+      try write(p, Ble.ctrl, [0x22, sec])
+      Ble.log("find \(sec) s")
+      return nil
+    } catch {
+      return "findWriteFailed"
+    }
   }
 
   /// Listening on this phone, or not. On, the session puts the phone's clock into the stream now: the lines go by the
@@ -822,17 +829,21 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
     if listening != nil { return }
     listening = try Listen()
-    jobs.put { [self] p in _ = try sync(p) }
+    jobs.put { [self] p, _ in _ = try sync(p) }
   }
 
   /// Unbinding: the recorder forgets every phone, this one too (FORGET all), and the link goes. False: not connected.
   /// This iPhone's own keys stay (no API): the person forgets the recorder in Settings › Bluetooth.
-  func forgetAll() -> Bool {
-    guard peripheral?.state == .connected else { return false }
+  func matchesSession(_ id: String) -> Bool { conn?.sessionId == id && peripheral?.state == .connected }
+
+  func forgetAll(_ expected: String?) -> Bool {
+    guard peripheral?.state == .connected, let bound = conn, expected == nil || expected == bound.sessionId else { return false }
+    let until = DispatchTime.now() + 20
     let done = DispatchSemaphore(value: 0)
     var ok = false
-    jobs.put { [self] p in
+    jobs.put { [self] p, _ in
       defer { done.signal() }
+      guard p === bound, DispatchTime.now() < until else { return }
       ok = (try? write(p, Ble.ctrl, [5, 1])) != nil
     }
     return done.wait(timeout: .now() + 20) == .success && ok
@@ -845,7 +856,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   // Called off the main thread. Serialize the write with card operations, but let
   // the session continue sending ACKs while this caller waits for the notification.
   func command(_ device: String, _ op: Int, _ payload: Data, _ expect: Bool, _ timeout: Int) -> (String?, Data?) {
-    guard (0x40...0x5F).contains(op) else { return ("opcode_forbidden", nil) }
+    guard (0x30...0x7F).contains(op) else { return ("opcode_forbidden", nil) }
     guard Store.allowedCommand(op, payload.count) else { return ("invalid_params", nil) }
     guard Ble.isFull(device) else { return ("device_not_supported", nil) }
     guard let bound = conn else { return ("device_not_connected", nil) }
@@ -858,7 +869,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     defer { commandBusy = false; commandLock.unlock() }
     let deadline = DispatchTime.now() + .milliseconds(min(30000, max(1000, timeout)))
     let sent = Inbox<String>()
-    jobs.put { [self] p in
+    jobs.put { [self] p, _ in
       guard p === bound, ready() else { sent.put("device_not_connected"); return }
       guard DispatchTime.now() < deadline else { sent.put("expired_before_write"); return }
       guard payload.count + 1 <= q.sync(execute: { p.p.maximumWriteValueLength(for: .withoutResponse) }) else {
@@ -884,21 +895,111 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     return (ready() ? "timeout" : "reply_disconnected", nil)
   }
 
-  /// A card with no file system (hw card "blank") formatted by the board (CTRL 0x09, its card_kb as the code): its
-  /// answer, 0 done (hw has the new size then), -17 it has a file system after all, -22 the card changed, -19 no card
-  /// answers, -5 the format failed; nil: not connected, or no answer in 3 minutes (a 128 GB card takes tens of seconds).
-  func formatCard(_ code: Int64) -> Int? {
-    guard peripheral?.state == .connected else { return nil }
-    let done = DispatchSemaphore(value: 0)
-    var err: Int?
-    jobs.put { [self] p in
-      defer { done.signal() }
-      err = try reply(p, [9] + Store.le(UInt32(truncatingIfNeeded: code)), 0x89, wait: 180).map { Int(Int8(bitPattern: $0[5])) }
-      Ble.log("format card: \(err.map { "\($0)" } ?? "no answer")")
-      if let e = err { DeviceLog.app(tag ?? "", "format", e == 0 ? "格式化存储卡：完成" : "格式化存储卡：没有完成（\(e)）") }
-      _ = try status(p, prefs.string(forKey: "bleName") ?? p.p.identifier.uuidString)  // the new size, the card's state
+  // Run on the link loop, after ACK and endRead. Inspect and execute
+  // independently so the user never holds up sync while reading a prompt.
+  func boardAction(_ device: String, _ action: String, _ args: [String: Any]) -> [String: Any] {
+    guard let bound = conn else { return ["error": "device_not_connected"] }
+    let deadline = DispatchTime.now() + 15
+    let done = Inbox<[String: Any]>()
+    jobs.put { [self] p, m in
+      func ready() -> Bool {
+        p === bound && self.alive(p) && self.state["code"] as? String == "connected" &&
+          Ble.isFull(device) && self.tag == device && self.prefs.string(forKey: "bleName") == device &&
+          DispatchTime.now() < deadline
+      }
+      guard ready() else { done.put(["error": "device_not_connected"]); return }
+      let session = bound.sessionId
+      guard action == "inspect" || args["session"] as? String == session else { done.put(["error": "cancelled"]); return }
+      let file = (args["file"] as? NSNumber)?.int64Value
+      let value = args["value"] as? Int ?? 0
+      do {
+        switch action {
+        case "inspect", "delete", "reread_file", "format":
+          _ = try status(p, device)
+          let kb = hw["card_kb"] as? Int64 ?? 0
+          let card = hw["card"] as? String ?? ""
+          let entries: [Int64: Int64]? = card == "blank" ? [:] : noCard ? nil : try list(p, m)
+          if let file {
+            if file == open { done.put(["error": "busy"]); return }
+            guard entries?[file] != nil else { done.put(["error": "invalid_params"]); return }
+          }
+          guard ready() else { done.put(["error": "expired_before_write"]); return }
+          if action == "inspect" {
+            var facts: [String: Any] = ["session": session, "kb": kb, "card": card]
+            if let file { facts["size"] = entries?[file] }
+            if let entries, file != nil || entries.count < Mirror.listMax {
+              if let (count, bytes) = m.pending(entries, file, chunks, device) {
+                facts["count"] = count
+                facts["bytes"] = bytes
+              }
+            }
+            done.put(facts); return
+          }
+          guard kb == (args["kb"] as? NSNumber)?.int64Value, card == args["card"] as? String else {
+            done.put(["error": "cancelled"]); return
+          }
+          if action == "format" {
+            guard kb > 0, kb <= UInt32.max, ["ok", "blank"].contains(card) else { done.put(["error": "invalid_params"]); return }
+            let frame = Store.formatFrame(UInt32(kb), force: args["force"] as? Bool == true)
+            let answer = try reply(p, frame, 0x89, wait: 180)
+            needList = true
+            let err = answer.flatMap { $0.count == 6 ? Int(Int8(bitPattern: $0[5])) : nil }
+            if err == 0 {
+              prefs.removeObject(forKey: "hold:\(device)")
+              live.clear()
+              try m.formatted()
+              holeAt = -1; abandoned = -1; refollow = false
+              stalls = [:]; caught = 0; caughtSince = nil; ahead = -1
+              liveFloor = -1; open = -1; liveRead = true
+            }
+            _ = try status(p, device)
+            guard let err else { done.put(["error": "timeout"]); return }
+            if err == 0 {
+              _ = try sync(p)
+              try list(p, m); _ = behind(m)
+            }
+            done.put(["status": err]); return
+          }
+          guard let file, let number = UInt32(exactly: file) else { done.put(["error": "invalid_params"]); return }
+          if action == "delete" {
+            guard file != open, entries?[file] == (args["size"] as? NSNumber)?.int64Value else { done.put(["error": "busy"]); return }
+            guard let r = try reply(p, [4] + Store.le(number), 0x84), r.count == 6, Ble.u32(r, 1) == file else {
+              done.put(["error": "io_error"]); return
+            }
+            guard r[5] == 0 else { done.put(["error": r[5] == 240 ? "busy" : "io_error"]); return }
+            try m.drop(file)
+            stalls[file] = nil
+            try list(p, m)
+            try unhold(m)
+          } else {
+            guard try m.rewind(file) else { done.put(["error": "busy"]); return }
+            stalls[file] = nil
+            try startRead(p, m, file)
+          }
+        case "sync_now": _ = try sync(p); try list(p, m)
+        case "fetch_logs": readLog(p)
+        case "gain" where (0...80).contains(value):
+          try write(p, Ble.ctrl, [0x21, UInt8(value)])
+          _ = try status(p, device)
+        case "pause" where (0...86400).contains(value):
+          try writePause(p, value)
+        case "find" where (0...60).contains(value):
+          let start = Date()
+          let err = writeFind(p, UInt8(value))
+          Ble.logFind(path: "bound", target: device, seconds: value, ms: max(0, Int(-start.timeIntervalSinceNow * 1000)), error: err)
+          if let err {
+            done.put(["error": err == "findUnsupported" ? "device_not_supported" : "io_error"])
+            return
+          }
+        default: done.put(["error": "invalid_params"]); return
+        }
+        done.put([:])
+      } catch {
+        done.put(["error": "io_error"])
+        throw error
+      }
     }
-    return done.wait(timeout: .now() + 200) == .success ? err : nil
+    return done.poll(action == "format" ? 225 : 35) ?? ["error": "timeout"]
   }
 
   /// A CTRL command and its reply (op), other replies passed over; nil: none in `wait` seconds.
@@ -944,7 +1045,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   @Shared private var coverFailed = false
 
   /// LIST: the card's files with their sizes into the mirror, and the file the stream goes on in.
-  private func list(_ p: Conn, _ m: Mirror) throws {
+  @discardableResult private func list(_ p: Conn, _ m: Mirror) throws -> [Int64: Int64]? {
     var r: [Int64: Int64] = [:]
     ctrl.clear { $0.first == 0x81 || $0.first == 0x80 }
     try write(p, Ble.ctrl, [1])  // LIST
@@ -973,6 +1074,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     needList = false
     listFull = r.count >= Mirror.listMax
     Ble.log("LIST: \(r.count) files, open \(String(open, radix: 16)), missing \(m.missing().map { String($0.0, radix: 16) })")
+    return err == 0 ? r : nil
   }
 
   /// Bytes on the card the mirror lacks: the live file's while LIVE waits for it, and the backlog (older files). A
@@ -1223,7 +1325,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       let other = m.served.contains(f)  // some of it the server had already: not sent again
       DeviceLog.app(tag ?? "", "delete", "删录音设备上的文件 \(String(f, radix: 16))（\(m.have(f) / 1024) KB，已全部上传\(other ? "，有的服务端原来就有" : "")）：" + (err == 0 ? "删了" : "卡上已经没有"),
                     fields: ["file": f, "size": m.have(f), "err": Int(err), "coverage": other])
-      m.drop(f)  // gone (-2: not on this card)
+      try m.drop(f)  // gone (-2: not on this card)
     }
     if !refused.isEmpty {  // once each time what is refused changes, not each minute (a card that fails refuses every file)
       DeviceLog.appChanged(tag ?? "", "delete_refused", "录音设备没删成 \(refused.count) 个已全部上传的文件（\(why)）：\(refused.map { String($0, radix: 16) }.joined(separator: "、"))",

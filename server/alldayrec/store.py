@@ -1,9 +1,9 @@
 """Where recordings are kept: the one interface every read and write of audio bytes goes through (audio.py).
 
 A path is relative to the tenant's recordings dir (a pieces row's path: chunks/<device>/<date>/<HH>.<ext>). STORAGE=local
-(the default) keeps every file there, as always. STORAGE=s3: the hour being recorded stays a local file and is then
-sealed into an object of an S3-compatible store (seal.py); a pieces row whose path starts with s3: is in that object,
-read by range. Each tenant's objects are under S3_PREFIX<tenant id>/.
+(the default when no cold store is configured) keeps every file there, as always. STORAGE=s3 or STORAGE=dir (with
+COLD_DIR): the hour being recorded stays a local file and is then sealed into an S3-compatible object store or a mounted
+cold directory (seal.py); a pieces row whose path starts with s3: or cold: is read from that cold store by range.
 """
 import contextlib
 import datetime as dt
@@ -28,12 +28,54 @@ from alldayrec.tenant import T
 
 log = logging.getLogger("live")
 COPY_BYTES = 1024 * 1024
-STORAGE = os.environ.get("STORAGE", "local")  # local | s3
-STORE_IMPL = os.environ.get("STORE_IMPL", "legacy")  # legacy | opendal
+
+
+def _default_storage(env=None) -> str:
+    e = os.environ if env is None else env
+    raw = e.get("STORAGE", "").strip()
+    if raw:
+        return raw
+    return "dir" if e.get("COLD_DIR", "").strip() else "local"
+
+
+STORAGE = _default_storage()  # local | s3 | dir
+STORAGES = ("local", "s3", "dir")
+STORE_IMPL = os.environ.get("STORE_IMPL", "opendal")  # opendal | legacy
 STORE_IMPLS = ("legacy", "opendal")
-OPENDAL_NEEDS = ("STORE_IMPL=opendal needs opendal, the [storage] extra: pip install 'alldayrec[storage]', "
-                 "uvx --from 'alldayrec[storage]' alldayrec, or in a checkout uv sync --extra storage")
+COLD_MARKER = ".alldayrec-cold"
+COLD_DIR_UNSUPPORTED = (
+    "STORAGE=dir requires POSIX dir_fd support (Linux/macOS) to guarantee mount-handle safety "
+    "and atomic no-overwrite writes; on Windows, use STORAGE=s3 (OpenDAL) or STORAGE=local"
+)
+REMOTE_PREFIXES = ("s3:", "cold:")
+OPENDAL_NEEDS = ("STORE_IMPL=opendal and STORAGE=dir need opendal==0.48.0: "
+                 "pip install alldayrec, or in a checkout uv sync --locked")
 PUT_MAX = 5 * 1024 ** 3  # one PUT's limit (S3, and so most of its kind): no multipart, so no larger object
+
+
+def supports_cold_dir() -> bool:
+    return (
+        sys.platform != "win32"
+        and os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    )
+
+
+def is_remote(path: str) -> bool:
+    return path.startswith(REMOTE_PREFIXES)
+
+
+def strip_remote(path: str) -> str:
+    for p in REMOTE_PREFIXES:
+        if path.startswith(p):
+            return path[len(p):]
+    return path
+
+
+def remote_prefix() -> str:
+    return "cold:" if STORAGE == "dir" else "s3:"
 
 
 class Storage(Protocol):
@@ -203,23 +245,31 @@ def kind(e: BaseException) -> str:
     return {Conflict: "conflict", NoETag: "no_etag", Unreachable: "unreachable", MissingObject: "unreachable"}.get(type(e), "other")
 
 
-def _object_key(prefix: str, path: str) -> str:
-    """The tenant's key of path: under the prefix its store took at its first use (kv s3_prefix: S3_PREFIX<tenant
-    id>/ then), so a tenant moved into another process (tenants.sh merge) keeps reading its own objects."""
-    if T().store_prefix is None:
-        v = db.kv("s3_prefix")
+def _object_key(prefix: str, path: str, *, kv_key: str = "s3_prefix") -> str:
+    """The tenant's key of path: under the prefix its store took at its first use (kv s3_prefix / cold_prefix), so a
+    tenant moved into another process (tenants.sh merge) keeps reading its own objects."""
+    attr = "store_prefix" if kv_key == "s3_prefix" else "cold_prefix"
+    cached = getattr(T(), attr, None)
+    if cached is None:
+        v = db.kv(kv_key)
         if v is None:
             v = f"{prefix}{T().id}/"
-            db.put_kv("s3_prefix", v)
+            db.put_kv(kv_key, v)
         elif v != f"{prefix}{T().id}/":
-            log.warning("store: tenant %s keeps its objects under %s (its first S3_PREFIX), not %s", T().id, v, f"{prefix}{T().id}/")
-        T().store_prefix = v
-    return T().store_prefix + path.removeprefix("s3:")
+            log.warning("store: tenant %s keeps its objects under %s (its first %s), not %s", T().id, v, kv_key, f"{prefix}{T().id}/")
+        setattr(T(), attr, v)
+        cached = v
+    return cached + strip_remote(path)
 
 
 class S3:
     """An S3-compatible object store (MinIO, R2, OSS, TOS...): path-style URLs, SigV4 (sigv4.py) over httpx2. The
     tenant's objects are keys S3_PREFIX<tenant id>/<path>, the s3: of a row's path dropped."""
+
+    supports_etag = True
+
+    def check_ready(self):
+        return None
 
     def __init__(self, endpoint: str, bucket: str, access_key: str, secret_key: str, region: str = "us-east-1", prefix: str = "",
                  transport=None):
@@ -324,19 +374,42 @@ def file_sha(f: BinaryIO, size: int) -> str:
 
 
 _s3: Any = None
+_cold: Any = None
 
 
 def check():
-    """Startup check for STORE_IMPL: fail fast on an unknown value or when opendal is selected without [storage]."""
+    """Startup check for STORAGE / STORE_IMPL / COLD_DIR: fail fast on invalid config, conflicting S3 + COLD_DIR,
+    missing opendal, or an unmounted cold directory (missing .alldayrec-cold marker)."""
+    if STORAGE not in STORAGES:
+        raise SystemExit(f"STORAGE must be one of {', '.join(STORAGES)}, not {STORAGE!r}")
     if STORE_IMPL not in STORE_IMPLS:
         raise SystemExit(f"STORE_IMPL must be one of {', '.join(STORE_IMPLS)}, not {STORE_IMPL!r}")
-    if STORE_IMPL == "opendal" and not importlib.util.find_spec("opendal"):
-        raise SystemExit(OPENDAL_NEEDS)
+    cold_dir = os.environ.get("COLD_DIR", "").strip()
+    if STORAGE == "s3":
+        if cold_dir:
+            raise SystemExit("STORAGE=s3 and COLD_DIR are mutually exclusive: choose either S3 or a cold directory")
+        if STORE_IMPL == "opendal" and not importlib.util.find_spec("opendal"):
+            raise SystemExit(OPENDAL_NEEDS)
+    elif STORAGE == "dir":
+        if not supports_cold_dir():
+            raise SystemExit(COLD_DIR_UNSUPPORTED)
+        if STORE_IMPL == "legacy":
+            raise SystemExit("STORAGE=dir requires STORE_IMPL=opendal (STORE_IMPL=legacy only supports S3)")
+        if not importlib.util.find_spec("opendal"):
+            raise SystemExit(OPENDAL_NEEDS)
+        if not cold_dir:
+            raise SystemExit("STORAGE=dir requires COLD_DIR")
+        root = Path(cold_dir)
+        if not root.is_dir():
+            raise SystemExit(f"COLD_DIR does not exist or is not a directory: {cold_dir}")
+        marker = root / COLD_MARKER
+        if not marker.is_file():
+            raise SystemExit(f"COLD_DIR {cold_dir} is missing mount marker {COLD_MARKER}; mount the drive and create it before starting")
 
 
 def s3():
     """The object store of STORAGE=s3, from S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY, S3_SECRET_KEY, S3_REGION, S3_PREFIX.
-    Selected by STORE_IMPL: legacy (S3, default) or opendal (OpenDALStore)."""
+    Selected by STORE_IMPL: opendal (OpenDALStore, default) or legacy (S3)."""
     global _s3
     if _s3 is None:
         if STORE_IMPL not in STORE_IMPLS:
@@ -356,6 +429,32 @@ def s3():
     return _s3
 
 
+def cold():
+    """The cold directory store of STORAGE=dir, from COLD_DIR (POSIX dir_fd only: Linux/macOS)."""
+    global _cold
+    if _cold is None:
+        if not supports_cold_dir():
+            raise RuntimeError(COLD_DIR_UNSUPPORTED)
+        if STORE_IMPL == "legacy":
+            raise ValueError("STORAGE=dir requires STORE_IMPL=opendal (STORE_IMPL=legacy only supports S3)")
+        cold_dir = os.environ.get("COLD_DIR", "").strip()
+        if not cold_dir:
+            raise ValueError("STORAGE=dir requires COLD_DIR")
+        try:
+            from alldayrec.store_opendal import OpenDALDirStore
+        except ModuleNotFoundError as exc:
+            if exc.name == "opendal":
+                raise RuntimeError(OPENDAL_NEEDS) from None
+            raise
+        _cold = OpenDALDirStore(cold_dir)
+    return _cold
+
+
+def remote():
+    """Active cold storage backend for the current STORAGE mode (dir -> cold(), s3 -> s3())."""
+    return cold() if STORAGE == "dir" else s3()
+
+
 def local() -> Local:
     """The tenant's recordings dir."""
     return Local(T().recordings)
@@ -363,4 +462,8 @@ def local() -> Local:
 
 def of(path: str) -> Storage:
     """The storage a pieces row's path is in."""
-    return s3() if path.startswith("s3:") else local()
+    if path.startswith("s3:"):
+        return s3()
+    if path.startswith("cold:"):
+        return cold()
+    return local()
