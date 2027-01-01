@@ -115,7 +115,7 @@ final class Ownership {
       }
       if a.action == "claim" { continue }
       if select || (Bean.isBean(name) && media == nil && a.active) {
-        if p.string(forKey: "bleName") != name { p.removeObject(forKey: "bleModel"); p.removeObject(forKey: "bleFw") }
+        if p.string(forKey: "bleName") != name { for k in ["bleModel", "bleFw", "bleOtaTransport"] { p.removeObject(forKey: k) } }
         try a.select()
       }
       if find == nil && media == nil && a.active {
@@ -128,7 +128,7 @@ final class Ownership {
 
   static func migrate(_ p: UserDefaults) {
     if p.bool(forKey: "bindPending") || p.bool(forKey: "bindForce") {
-      for k in ["bleName", "bleId", "bleModel", "bleFw"] { p.removeObject(forKey: k) }
+      for k in ["bleName", "bleId", "bleModel", "bleFw", "bleOtaTransport"] { p.removeObject(forKey: k) }
       if p.string(forKey: "source") == "ble" { p.removeObject(forKey: "source"); p.set(false, forKey: "active") }
     }
     p.removeObject(forKey: "bindPending")

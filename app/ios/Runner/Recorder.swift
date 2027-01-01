@@ -228,7 +228,7 @@ enum Recorder {
         result(nil)
       case "recorder":  // the bound BLE recorder, what it last said, and how a firmware update goes
         result(["name": defaults.string(forKey: "bleName") ?? NSNull(), "model": defaults.string(forKey: "bleModel") ?? NSNull(),
-                "fw": defaults.string(forKey: "bleFw") ?? NSNull(), "dfu": Dfu.state ?? NSNull(), "kicked": defaults.bool(forKey: "bleKicked")] as [String: Any])
+                "fw": defaults.string(forKey: "bleFw") ?? NSNull(), "otaTransport": defaults.string(forKey: "bleOtaTransport") ?? NSNull(), "dfu": Dfu.state ?? NSNull(), "kicked": defaults.bool(forKey: "bleKicked")] as [String: Any])
       case "permissions":  // what adding a recorder asks for: on iOS only Bluetooth (no notification, no battery setting)
         let ok = CBManager.authorization == .allowedAlways
         if ok && probe == nil { probe = CBCentralManager(delegate: nil, queue: nil, options: [CBCentralManagerOptionShowPowerAlertKey: false]) }
@@ -360,7 +360,7 @@ enum Recorder {
               return result(FlutterError(code: ok ? "cancelled" : failure, message: nil, details: nil))
             }
             if link != nil || bean != nil { stop() }
-            for k in ["bleName", "bleId", "bleModel", "bleFw"] { p.removeObject(forKey: k) }
+            for k in ["bleName", "bleId", "bleModel", "bleFw", "bleOtaTransport"] { p.removeObject(forKey: k) }
             Ownership.clearSelection()
             p.set("mic", forKey: "source")
             if clear { result(verified ? "verified" : "legacy") } else { result(true) }
@@ -464,12 +464,13 @@ enum Recorder {
       case "prepareDfu":
         guard link?.prepareDfu() == true else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
         result(nil)
-      case "dfu":  // a package from the server for `model`: only onto a recorder that said it is that model (DfuRun.swift)
+      case "dfu":  // a package from the server for `model`: only onto a recorder that said it is that model (DfuRun.swift, SmpRun.swift)
         let zip = (a["zip"] as? FlutterStandardTypedData)?.data ?? Data(), id = defaults.string(forKey: "bleId")
         let allowLowBattery = a["allowLowBattery"] as? Bool == true
         if let no = Dfu.refusal(want: a["model"] as? String, model: defaults.string(forKey: "bleModel"), id: id,
                                 linked: slicer != nil || link != nil || bean != nil, sha256: Dfu.sha256(zip), expected: a["sha256"] as? String,
                                 version: a["version"] as? String, running: defaults.string(forKey: "bleFw"),
+                                transport: a["transport"] as? String, otaTransport: defaults.string(forKey: "bleOtaTransport"),
                                 battery: a["battery"] as? Int, mv: a["mv"] as? Int, charge: a["charge"] as? String,
                                 allowLowBattery: allowLowBattery) {
           return result(FlutterError(code: no["code"] as! String, message: nil, details: no))
@@ -478,11 +479,18 @@ enum Recorder {
         Dfu.log = DfuLog(device: Ble.tag(defaults.string(forKey: "bleName") ?? id!), from: defaults.string(forKey: "bleFw"),
                          to: a["version"] as? String ?? "?", bytes: zip.count, sha256: a["sha256"] as? String ?? "",
                          battery: a["battery"] as? Int, allowLowBattery: allowLowBattery)
-        do { try Dfu.start(UUID(uuidString: id!)!, zip); result(nil) }  // refusal() checked the identifier
-        catch {
+        do {
+          let to = UUID(uuidString: id!)!  // refusal() checked the identifier, and that the recorder takes this transport
+          if a["transport"] as? String == Dfu.smp {
+            try Dfu.startSmp(to, zip, model: a["model"] as? String, version: a["version"] as? String, hash: a["mcubootHash"] as? String)
+          } else {
+            try Dfu.start(to, zip)
+          }
+          result(nil)
+        } catch {
           Ownership.finishDfu()
           Dfu.log?.fail(nil, "固件包打不开：\(error)")
-          result(FlutterError(code: "zip", message: "\(error)", details: nil))
+          result(FlutterError(code: error as? SmpError == .transport ? "transportMismatch" : "zip", message: "\(error)", details: nil))
         }
       case "debug": result(debug(a))  // the debug interface (app/lib/debug_server.dart, SU-710)
       default: result(FlutterMethodNotImplemented)

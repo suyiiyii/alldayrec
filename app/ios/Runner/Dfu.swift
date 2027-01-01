@@ -1,9 +1,13 @@
 // Firmware updates over Bluetooth, the iOS side of the Android app's Dfu.kt: what the recorder page shows, the checks
 // before an update starts, and what it leaves in the device log. The update itself is DfuRun.swift (Nordic's DFU
-// library, which the Linux check in CI cannot build). Foundation only, so app/ios/StoreCheck runs the checks.
+// library, which the Linux check in CI cannot build) or, on a recorder with MCUboot, SmpDfu.swift and SmpRun.swift.
+// Foundation only, so app/ios/StoreCheck runs the checks.
 import Foundation
 
 enum Dfu {
+  /// How a recorder takes its updates, by the services it has (Ble.swift), and what a package is made for (docs/PROTOCOLS.md §10.5).
+  static let legacy = "legacy_dfu", smp = "mcumgr_smp"
+
   static var state: [String: Any]?  // a code the recorder page words; on the main thread, as the method channel reads it
   @Shared static var busy = false  // from start until done, aborted or failed: the app keeps the recorder link down
   static var endedAt: Int64?  // wall ms when the last update ended (for brief Live Activity terminal state); main thread
@@ -33,17 +37,20 @@ enum Dfu {
   }
 
   /// Why the package may not go onto the bound recorder (a code with its values, the method channel's error), as Dfu.refusal in Dfu.kt: the model the
-  /// recorder said it is must be the package's, its revision as last read (`running`) not the package's `version`
+  /// recorder said it is must be the package's, the way it takes updates (`otaTransport`) the package's `transport` (nil,
+  /// from an older server or a recorder last read by an older app: legacy), its revision as last read (`running`) not the package's `version`
   /// (the same build sent again, a page that offered it from a stale revision), its battery above the OTA safety floor
   /// unless charging or explicitly overridden (`allowLowBattery`), and the bytes must be the ones the server listed. Nil: go on.
   static func refusal(want: String?, model: String?, id: String?, linked: Bool, sha256: String, expected: String?,
-                      version: String?, running: String?,
+                      version: String?, running: String?, transport: String? = nil, otaTransport: String? = nil,
                       battery: Int? = nil, mv: Int? = nil, charge: String? = nil,
                       allowLowBattery: Bool = false) -> [String: Any]? {
     if busy { return ["code": "updating"] }
     if linked { return ["code": "linked"] }
     guard let model, id.flatMap(UUID.init(uuidString:)) != nil else { return ["code": "noModel"] }
     if want != model { return ["code": "model", "want": want ?? "?", "model": model] }
+    let made = transport ?? legacy, takes = otaTransport ?? legacy
+    if made != takes { return ["code": "transportMismatch", "want": made, "transport": takes] }
     if let version, version == running { return ["code": "same", "version": version] }
     if !allowLowBattery, let low = lowBatteryRefusal(battery: battery, mv: mv, charge: charge) { return low }
     if sha256 != expected { return ["code": "sha256"] }
