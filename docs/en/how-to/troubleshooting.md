@@ -59,6 +59,13 @@ By default nginx accepts request bodies of up to 1 MB only. Raise `client_max_bo
 
 Yes. The server decodes the audio for playback and live listening on the web page to WAV before the browser gets it (`/api/audio`, `/api/listen`), because Safari before 18.4 can't decode the recordings' Ogg Opus format.
 
+## My LR recorder won't connect or ring
+
+- **No certificate on a new phone?** Sign in to the original account over HTTPS while online. Check the phone clock and retry. Older LR firmware and the Anker D3200 can pair offline without a certificate.
+- **Can't ring a nearby recorder?** On the Add recorder page, only unbound LR recorders can ring for 5 seconds without pairing. For your connected recorder, use its controls on the Recorder page.
+- **Unexpected erase prompt?** Cancel. Check the account and server signing key. Holding the button for 10 seconds alone does not erase audio. Confirming a different account or root key and completing authentication does.
+- **HTTP 503 while getting a certificate?** Check storage access and restore the matching database and root keys from the [same backup](./backup.md). Do not generate a replacement key to clear this error.
+
 ## The card says "Not formatted"
 
 The recorder can reach the card, but it holds no FAT32 or exFAT file system the recorder can use, nor any sign of one (see "Not readable" below): a new blank card, say, or one formatted as ext4 or NTFS on a computer. Until it is formatted, recording goes to live upload only, so nothing is recorded while the phone is away.
