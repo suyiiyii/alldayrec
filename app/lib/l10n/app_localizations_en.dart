@@ -251,7 +251,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get kickedHelp =>
-      'Pairing is no longer valid. Automatic reconnection has stopped. Check ownership and add the device again.';
+      'Pairing is no longer valid and automatic reconnection has stopped. Keep the recorder nearby and add it again.';
 
   @override
   String kickedIosForget(Object name) {
@@ -323,7 +323,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get unbindSub =>
-      'Clear all phone pairings on the board. Keep recordings and ownership.';
+      'Clear phone pairings on the recorder while keeping its recordings';
 
   @override
   String get listenWaiting => 'Waiting for the recorder\'s sound and clock…';
@@ -628,58 +628,40 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get pairConfirmV2 =>
+      'Check the recorder name. Once bound, this recorder belongs to your current account and other accounts cannot connect to it. If it is later bound to another account, you will be asked to confirm before old recordings on the device are erased.';
+
+  @override
   String get pairConfirm =>
-      'Check the recorder name. If authorized, this will claim it. Pairing keeps other phones unless the pairing table is full.';
+      'Check the recorder name. This phone will pair and connect over standard Bluetooth.';
 
   @override
   String get beanConfirm =>
-      'Check the bean name. This claims it if authorized and leaves vendor pairing unchanged.';
+      'Check the bean name. This phone will connect directly over Bluetooth to record, without changing its vendor pairing.';
 
   @override
   String get sameName => 'Duplicate name. Separate the devices and scan again.';
 
   @override
   String get ownershipDenied =>
-      'Cannot verify permission. Check the account, recorder ownership and server version.';
+      'Cannot connect to this recorder. Make sure it belongs to your current account, or unbind it first and try again.';
 
   @override
   String get localRemove => 'Remove from this phone';
 
   @override
   String get localBody =>
-      'Stop reconnecting. Keep pairing, ownership, recordings and pending uploads.';
+      'Stop reconnecting. Keep pairings, recordings on the device, and pending uploads on this phone.';
 
   @override
-  String get clearPending => 'Board clear pending verification';
+  String get clearPending =>
+      'The recorder has not confirmed clearing pairings yet. Move closer and try again.';
 
   @override
-  String get clearConfirmed => 'Pairings cleared on board (compatibility mode)';
+  String get clearConfirmed => 'Pairings cleared on the recorder';
 
   @override
-  String get managedClear => 'Board confirmed pairing removal';
-
-  @override
-  String get transferDevice => 'Transfer recorder';
-
-  @override
-  String get transferQueue => 'Upload queue on this phone';
-
-  @override
-  String get transferBacklog => 'Still on the recorder';
-
-  @override
-  String get transferUnknown =>
-      'The pending count is unknown. Check your recordings first.';
-
-  @override
-  String get transferBody =>
-      'Unpairing does not erase audio. Sync first or give up unsynced audio by continuing. Stop recording and verify no remaining audio, new writes or old pairings in the trusted admin tool. Select the verified media action.';
-
-  @override
-  String get mediaCleared => 'Verified empty';
-
-  @override
-  String get mediaReplaced => 'Verified replacement';
+  String get managedClear => 'Pairings cleared on the recorder';
 
   @override
   String get allow => 'Allow';
@@ -1875,7 +1857,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get findRecordersHelp =>
-      'Lists nearby LR recorders. Tap Ring to beep and flash red/green, or set an alias to tell devices apart.';
+      'Lists nearby LR recorders. Connected or unbound units can be rung to beep and flash red/green; devices bound to another account cannot be rung externally. Set aliases to tell units apart.';
+
+  @override
+  String get findBoundOther => 'Bound to another device; cannot ring';
+
+  @override
+  String get findBoundDisconnected =>
+      'Not connected; connect on this phone to ring';
 
   @override
   String get findRing => 'Ring';

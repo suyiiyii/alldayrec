@@ -20,7 +20,7 @@ class TenantCertAuthTest {
     private fun JSONObject.bytes(k: String) = getString(k).hex()
     private fun phone(id: String) = phones.getJSONObject(id)
     private fun key(id: String) = Ed25519Sign.KeyPair.newKeyPairFromSeed(
-        RecorderAuth.hash(("LR2/test/phone/" + phone(id).getString("device")).toByteArray()))
+        sha256(("LR2/test/phone/" + phone(id).getString("device")).toByteArray()))
     private fun credential(id: String, raw: ByteArray = phone(id).bytes("cert"), at: Long = issued) =
         TenantCertAuth.verify(tenants.getJSONObject(phone(id).getString("tenant")).getString("tenant_id"), key(id), raw, at)
 
@@ -80,12 +80,12 @@ class TenantCertAuthTest {
             assertArrayEquals(phone(id).bytes("cert"), cert)
             val verify = Ed25519Verify(phone(id).bytes("phone_pub"))
             val validProof = runCatching {
-                verify.verify(proof.copyOfRange(177, 241), "LR2/PROOF".toByteArray() + challenge + RecorderAuth.hash(cert))
+                verify.verify(proof.copyOfRange(177, 241), "LR2/PROOF".toByteArray() + challenge + sha256(cert))
             }.isSuccess
             val ready = bodies[4]
             val secure = bodies[5]
             val validSecure = ready != null && secure != null && runCatching {
-                verify.verify(secure, "LR2/SEC".toByteArray() + challenge + ready + RecorderAuth.hash(cert))
+                verify.verify(secure, "LR2/SEC".toByteArray() + challenge + ready + sha256(cert))
             }.isSuccess
             val owner = phone(id).getString("tenant")
             val same = !trace.isNull("anchor") && credential(id).anchor == credential(
@@ -149,7 +149,7 @@ class TenantCertAuthTest {
         }, { incoming.next() }, { false })
         val verify = Ed25519Verify(key("A1").publicKey)
         fun verifyFor(id: String) = verify.verify(signature,
-            "LR2/SEC".toByteArray() + challenge + ready + RecorderAuth.hash(phone(id).bytes("cert")))
+            "LR2/SEC".toByteArray() + challenge + ready + sha256(phone(id).bytes("cert")))
         verifyFor("A1")
         assertThrows(Exception::class.java) { verifyFor("A1_prime") }
     }

@@ -10,8 +10,35 @@ import 'recorder.dart';
 import 'recorder_status.dart';
 import 'settings.dart';
 
+/// True for our own LR-* hardware recorders (excludes third-party D3200-* beans and arbitrary BLE names).
+bool isOwnRecorderName(String? name) =>
+    name != null && RegExp(r'^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*$').hasMatch(name);
+
 bool canBindNearby(Map device) => device['ambiguous'] != true && device['fullNameConfirmed'] == true &&
     RegExp(r'^(LR-[A-Z0-9]+(?:-[A-Z0-9]+)*|D3200)-[0-9A-F]{4}$').hasMatch(device['name']);
+
+/// Whether a nearby scan row can be rung without pairing from the add-recorder page:
+/// only our own LR-* recorders that are reachable, idle, and neither BOUND (0x01) nor CLAIMED (0x40).
+bool canRingNearbyUnbound(Map d) {
+  final name = d['name'] as String? ?? '';
+  final address = d['address'] as String? ?? '';
+  if (!isOwnRecorderName(name) || address.isEmpty) return false;
+  final state = (d['state'] as int?) ?? -1;
+  final gone = d['gone'] == true;
+  final busy = d['busy'] == true || (state >= 0 && (state & 2) != 0);
+  return !gone && !busy && d['ambiguous'] != true && state >= 0 && (state & 0x41) == 0;
+}
+
+/// Device category that determines the plain-language confirmation copy shown before binding.
+enum BindConfirmKind { v2Recorder, legacyRecorder, bean }
+
+BindConfirmKind bindConfirmKind(Map d) {
+  final name = d['name'] as String? ?? '';
+  if (name.startsWith('D3200-')) return BindConfirmKind.bean;
+  final state = (d['state'] as int?) ?? -1;
+  if (state >= 0 && (state & 0x20) != 0) return BindConfirmKind.v2Recorder;
+  return BindConfirmKind.legacyRecorder;
+}
 
 /// The add-recorder page's rows after a scan (Recorder.nearby: the ones seen in the last 5 s, strongest first). A row
 /// keeps its place while the page is open, so the one under a finger is the one it pressed: one already listed is
@@ -63,6 +90,8 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
   Map perms = {};
   List<Map> found = [];
   Map<String, String> aliases = {};
+  final Set<String> ringing = {};
+  final Map<String, DateTime> ringingUntil = {};
   Timer? timer;
   bool scanning = false;
 
@@ -92,17 +121,45 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
       await Recorder.scan(true);
     }
     final f = await Recorder.nearby();
+    final now = DateTime.now();
+    ringingUntil.removeWhere((_, until) => !until.isAfter(now));
     if (mounted) setState(() { perms = p; found = mergeNearby(found, f); });
   }
 
   bool binding = false;
 
+  Future<void> _ring(Map d) async {
+    if (!canRingNearbyUnbound(d)) return;
+    final name = d['name'] as String;
+    final address = d['address'] as String;
+    final now = DateTime.now();
+    if (ringing.contains(address) || ringingUntil[address]?.isAfter(now) == true) return;
+    setState(() => ringing.add(address));
+    try {
+      await Recorder.find(address: address, name: name, seconds: 5);
+      if (!mounted) return;
+      setState(() => ringingUntil[address] = DateTime.now().add(const Duration(seconds: 5)));
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(platformText(context, e)), behavior: SnackBarBehavior.floating));
+    } finally {
+      if (mounted) setState(() => ringing.remove(address));
+    }
+  }
+
   Future<void> _bind(Map d) async {
     if (binding || !canBindNearby(d)) return;
     final l = AppLocalizations.of(context);
+    final body = switch (bindConfirmKind(d)) {
+      BindConfirmKind.v2Recorder => l.pairConfirmV2,
+      BindConfirmKind.legacyRecorder => l.pairConfirm,
+      BindConfirmKind.bean => l.beanConfirm,
+    };
     final ok = await showDialog<bool>(context: context, builder: (c) => AlertDialog(
       title: Text(l.bindTitle(d['name'])),
-      content: Text((d['name'] as String).startsWith('D3200-') ? l.beanConfirm : l.pairConfirm),
+      content: Text(body),
       actions: [
         TextButton(onPressed: () => Navigator.pop(c, false), child: Text(l.cancel)),
         FilledButton(onPressed: () => Navigator.pop(c, true), child: Text(l.bind)),
@@ -172,32 +229,83 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
 
   Widget _row(Map d, ColorScheme cs, AppLocalizations l) {
     final name = d['name'] as String;
+    final address = d['address'] as String? ?? '';
     final alias = aliases[name];
     final state = d['state'] as int, rssi = d['rssi'] as int;
     // busy: not connectable (connected to another phone), told by the advertisement itself; the state byte comes in
     // the scan response, which a busy recorder seldom gets across
-    final busy = d['busy'] == true || (state >= 0 && state & 2 != 0), bound = state >= 0 && state & 1 != 0;
+    final busy = d['busy'] == true || (state >= 0 && state & 2 != 0), bound = state >= 0 && state & 0x41 != 0;
     final near = [l.signalFar, l.signalMid, l.signalNear][signalLevel(rssi)];
-    final (String what, Widget? action) = d['ambiguous'] == true
+    final compactStyle = ButtonStyle(
+      padding: WidgetStateProperty.all(const EdgeInsets.symmetric(horizontal: 10)),
+      visualDensity: VisualDensity.compact,
+    );
+    final (String what, Widget? bindAction) = d['ambiguous'] == true
         ? (l.sameName, null)
         : d['gone']
         ? (l.signalLost, null)
         : busy
             ? (l.busyOtherPhone, null)
             : bound
-                ? (l.boundOtherPhone, TextButton(onPressed: binding ? null : () => _bind(d), child: Text(l.bind)))
+                ? (l.boundOtherPhone, TextButton(style: compactStyle, onPressed: binding ? null : () => _bind(d), child: Text(l.bind)))
                 : (beanText(l, d).isNotEmpty ? '' : state < 0 ? l.oldFirmware : l.notBound,  // a bean: its vendor binding state
-                    FilledButton(onPressed: binding ? null : () => _bind(d), child: Text(l.bind)));
+                    FilledButton(style: compactStyle, onPressed: binding ? null : () => _bind(d), child: Text(l.bind)));
+    final showRing = canRingNearbyUnbound(d);
+    final now = DateTime.now();
+    final until = ringingUntil[address];
+    final rem = until != null && until.isAfter(now) ? until.difference(now).inSeconds + 1 : 0;
+    final ringBusy = ringing.contains(address);
+    final showBind = canBindNearby(d) && bindAction != null;
+    final subtitle = d['gone']
+        ? what
+        : [if (alias != null) name, what, near, advText(l, d), beanText(l, d)].where((s) => s.isNotEmpty).join(' · ');
+
     return Card.outlined(
-      child: ListTile(
-        enabled: !d['gone'],
-        leading: Icon(Icons.mic_external_on_rounded, color: d['gone'] || busy || bound ? cs.outline : cs.primary),
-        title: Row(children: [
-          Flexible(child: Text(RecorderAliases.display(aliases, name))),
-          if (d['nearest']) Padding(padding: const EdgeInsets.only(left: 8), child: Badge(label: Text(l.nearest), backgroundColor: cs.primary)),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+        child: Row(children: [
+          Icon(Icons.mic_external_on_rounded, color: d['gone'] || busy || bound ? cs.outline : cs.primary),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    RecorderAliases.display(aliases, name),
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(color: d['gone'] ? cs.outline : null),
+                  ),
+                  if (d['nearest'] == true) Badge(label: Text(l.nearest), backgroundColor: cs.primary),
+                ],
+              ),
+              if (subtitle.isNotEmpty) ...[
+                const SizedBox(height: 2),
+                Text(subtitle, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+              ],
+            ]),
+          ),
+          if (showRing) ...[
+            const SizedBox(width: 8),
+            if (ringBusy)
+              const SizedBox(
+                width: 28,
+                height: 28,
+                child: Padding(padding: EdgeInsets.all(4), child: CircularProgressIndicator(strokeWidth: 2)),
+              )
+            else
+              OutlinedButton(
+                style: compactStyle,
+                onPressed: rem > 0 ? null : () => _ring(d),
+                child: Text(rem > 0 ? l.findRinging(rem) : l.findRing),
+              ),
+          ],
+          if (showBind) ...[
+            const SizedBox(width: 6),
+            bindAction,
+          ],
         ]),
-        subtitle: Text(d['gone'] ? what : [if (alias != null) name, what, near, advText(l, d), beanText(l, d)].where((s) => s.isNotEmpty).join(' · ')),
-        trailing: canBindNearby(d) ? action : null,
       ),
     );
   }

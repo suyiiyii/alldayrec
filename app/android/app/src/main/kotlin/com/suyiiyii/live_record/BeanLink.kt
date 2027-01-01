@@ -252,7 +252,6 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     private fun checkAccess() {
         val a = access ?: throw Gone()
         if (!on || !a.valid() || a.committed && !a.active()) throw Gone()
-        if (a.committed && a.due) try { a.next(false); a.commit() } catch (_: Exception) { error("permission_denied") }
     }
     internal fun trial(d: BluetoothDevice, a: Ownership) = connect(d, a)
     /** Wi-Fi fast transfer asked for (MainActivity's beanWifi, the device page): BeanSync's next pass takes it */
@@ -314,7 +313,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         }.apply()
         override fun wifiKept() = prefs.getBoolean("wifiOpen:$name", false) to prefs.getLong("wifiAt:$name", 0)
         override fun refused() = prefs.getStringSet("refused:$name", null).orEmpty().map(String::toLong).toSet()
-        override fun coverage(since: Long, until: Long) = uploads?.coverage(name, since, until)?.let { maxOf(access?.floor ?: 0L, it.first) to it.second }
+        override fun coverage(since: Long, until: Long) = uploads?.coverage(name, since, until)
         override fun end(at: Long) { prefs.edit().putLong("end:$name", at).commit() }  // Uploader.ends() sends it
         override fun piece() = onPiece(1)
         /** A Bluetooth headset shares the phone's radio (SCO: a headset in call mode), as may a call or a recording
@@ -541,7 +540,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     private fun connect(found: BluetoothDevice, candidate: Ownership? = null) {
         val a = candidate ?: try {
             val seen = Ownership.scan(ctx, name, found.address)
-            Ownership(ctx, prefs, name, seen.address, seen.flags).also { it.open(oldBond = prefs.contains("beanSince:$name")) }
+            Ownership(ctx, prefs, name, seen.address, seen.flags).also { it.openOffline() }
         } catch (_: Exception) { error("permission_denied") }
         if (!on || !a.valid()) { a.close(); throw Gone() }
         access = a
@@ -582,8 +581,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
             capture = File(ctx.getExternalFilesDir("bean-capture") ?: ctx.filesDir, "on").takeIf { it.exists() }
                 ?.let { File(it.parentFile, "${System.currentTimeMillis()}-$name.jsonl").bufferedWriter() }
             captured = 0
-            val since = if (a.generation.isEmpty()) prefs.getLong("beanSince:$name", 0)
-                else prefs.getLong("floor:" + a.generation, System.currentTimeMillis())
+            val since = prefs.getLong("beanSince:$name", 0)
             sync.session(since, "$steps（MTU $mtu）") {
                 try { a.commit() } catch (_: Exception) { error("permission_denied") }
                 if (candidate != null) false else {

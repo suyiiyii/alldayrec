@@ -466,7 +466,7 @@ class MainActivity : FlutterActivity() {
                 "find" -> {
                     val addr = call.argument<String>("address")
                     val name = call.argument<String>("name")
-                    val sec = (call.argument<Number>("seconds")?.toInt() ?: 5).coerceIn(0, 60)
+                    val sec = (call.argument<Number>("seconds")?.toInt() ?: Ble.FIND_UNBOUND_DEFAULT_S).coerceIn(0, 60)
                     val p = RecordingAccount.prefs(this)
                     val boundName = p.getString("bleName", null)
                     val boundAddr = p.getString("bleAddress", null)
@@ -494,30 +494,22 @@ class MainActivity : FlutterActivity() {
                         }
                     }.start()
                 }
-                "bind", "verifySource", "release" -> {
+                "bind" -> {
                     val p = RecordingAccount.prefs(this)
-                    val add = call.method == "bind"
-                    val name = if (add) call.argument<String>("name") else p.getString("bleName", null)
-                    val address = if (add) call.argument<String>("address") else p.getString("bleAddress", null)
-                        ?: "".takeIf { call.method == "release" || Bean.isBean(name) }
-                    val media = call.argument<String>("media")
+                    val name = call.argument<String>("name")
+                    val address = call.argument<String>("address")
                     val scan = nearby
-                    if (name == null || address == null || call.argument<Boolean>("force") == true ||
-                        (add && (scan == null || call.argument<Boolean>("confirmed") != true)) ||
-                        (call.method == "release" && (name != call.argument<String>("device") || media == null)))
+                    if (name == null || address == null || scan == null || call.argument<Boolean>("confirmed") != true)
                         return@setMethodCallHandler result.error("permission_denied", null, null)
-                    if (call.method == "verifySource" && (RecorderService.link?.authorized() == true || RecorderService.bean?.connected == true))
-                        return@setMethodCallHandler result.success(null)
                     Thread {
                         val attempt = runCatching {
                             check(p === RecordingAccount.prefs(this))
-                            Ownership.perform(this, name, address, scan = if (add) scan else null,
-                                media = if (call.method == "release") media else null, select = add,
+                            Ownership.perform(this, name, address, scan = scan, select = true,
                                 confirmErase = { ms -> confirmTransfer(name, ms) })
                         }
                         runOnUiThread {
                             if (attempt.isSuccess && p === RecordingAccount.prefs(this)) result.success(null)
-                            else if (add && attempt.exceptionOrNull() is TenantCertStore.Unavailable)
+                            else if (attempt.exceptionOrNull() is TenantCertStore.Unavailable)
                                 result.error("linkError", getString(R.string.recorder_certificate_missing), null)
                             else result.error("permission_denied", null, null)
                         }
@@ -573,7 +565,6 @@ class MainActivity : FlutterActivity() {
                             if (!ok || session != RecordingAccount.epoch(this) || name != p.getString("bleName", null))
                                 result.error(when { ok -> "cancelled"; link?.clearing == true -> "uncertain"; else -> "permission_denied" }, null, null)
                             else {
-                                Ownership.clearSelection()
                                 RecorderService.removeRecorder(this)
                                 WidgetSourceGuard.setSource(p, "mic") {
                                     remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleBootAddress")
@@ -684,7 +675,6 @@ class MainActivity : FlutterActivity() {
                             if (call.argument<Boolean>("restore") == true) return@setMethodCallHandler result.success(null)
                             return@setMethodCallHandler result.error("permission_denied", null, null)
                         }
-                        Ownership.clearSelection()
                         WidgetSourceGuard.setSource(RecordingAccount.prefs(this), src)
                         AllDayRecWidgetUpdater.syncNativeState(this, null)
                     }

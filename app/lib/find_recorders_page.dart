@@ -11,9 +11,7 @@ import 'recorder.dart';
 import 'recorder_status.dart';
 import 'settings.dart';
 
-/// True for our own LR-* hardware recorders (excludes third-party D3200-* beans).
-bool isOwnRecorderName(String? name) =>
-    name != null && RegExp(r'^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*$').hasMatch(name);
+export 'add_recorder_page.dart' show isOwnRecorderName;
 
 /// Dialog to edit or clear a local alias for hardware recorder [name].
 /// Returns the saved trimmed alias (empty string if cleared), or null if cancelled.
@@ -203,7 +201,8 @@ class _FindRecordersPageState extends State<FindRecordersPage> {
     final isBound = name == boundName;
     final isBoundLive = isBound && boundConnected;
     final busyOther = !isBoundLive && (d['busy'] == true || (state >= 0 && state & 2 != 0));
-    final boundFlag = state >= 0 && state & 1 != 0;
+    final boundOrClaimed = state >= 0 && (state & 0x41) != 0;
+    final canUnpaired = !gone && !busyOther && state >= 0 && (state & 0x41) == 0;
     final near = [l.signalFar, l.signalMid, l.signalNear][signalLevel(rssi)];
     final adv = advText(l, d);
 
@@ -213,9 +212,11 @@ class _FindRecordersPageState extends State<FindRecordersPage> {
             ? l.findConnectedHere
             : busyOther
                 ? l.busyOtherPhone
-                : boundFlag
-                    ? l.boundOtherPhone
-                    : l.notBound;
+                : boundOrClaimed
+                    ? (isBound ? l.findBoundDisconnected : l.findBoundOther)
+                    : state < 0
+                        ? l.oldFirmware
+                        : l.notBound;
 
     final subParts = <String>[
       if (alias != null) name,
@@ -229,7 +230,7 @@ class _FindRecordersPageState extends State<FindRecordersPage> {
     final rem = until != null && until.isAfter(now) ? until.difference(now).inSeconds + 1 : 0;
     final isRinging = rem > 0;
     final isBusyTrigger = triggering.contains(name);
-    final canRing = !gone && !busyOther && !isBusyTrigger;
+    final canRing = !gone && !isBusyTrigger && (isBoundLive || canUnpaired);
 
     return Card.outlined(
       child: Padding(

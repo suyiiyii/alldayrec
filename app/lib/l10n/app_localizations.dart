@@ -515,7 +515,7 @@ abstract class AppLocalizations {
   /// No description provided for @kickedHelp.
   ///
   /// In zh, this message translates to:
-  /// **'配对已失效。这台手机不再自动重连。请核对归属后重新添加。'**
+  /// **'配对已失效，这台手机已停止自动重连。请确认设备在手边后重新添加。'**
   String get kickedHelp;
 
   /// No description provided for @kickedIosForget.
@@ -635,7 +635,7 @@ abstract class AppLocalizations {
   /// No description provided for @unbindSub.
   ///
   /// In zh, this message translates to:
-  /// **'清除板端所有手机配对，保留录音和归属'**
+  /// **'清除设备上的手机配对，保留设备里的录音'**
   String get unbindSub;
 
   /// No description provided for @listenWaiting.
@@ -1130,16 +1130,22 @@ abstract class AppLocalizations {
   /// **'绑定 {name}？'**
   String bindTitle(Object name);
 
+  /// No description provided for @pairConfirmV2.
+  ///
+  /// In zh, this message translates to:
+  /// **'请核对设备名。绑定后这台录音设备将归属当前账号，其他账号无法连接。若以后换绑到新账号，会先请你确认，再清除设备内的旧录音。'**
+  String get pairConfirmV2;
+
   /// No description provided for @pairConfirm.
   ///
   /// In zh, this message translates to:
-  /// **'请核对设备名。若已获认领授权，将认领这台设备。普通配对会保留其他手机，但名额已满时可能挤掉旧配对。'**
+  /// **'请核对设备名。将通过普通蓝牙配对并连接使用，无需额外账号验证。'**
   String get pairConfirm;
 
   /// No description provided for @beanConfirm.
   ///
   /// In zh, this message translates to:
-  /// **'请核对录音豆名称。若已获授权，将认领这颗录音豆。不会更改厂商绑定。'**
+  /// **'请核对录音豆名称。本机将直接通过蓝牙连接录音，不会更改原厂绑定。'**
   String get beanConfirm;
 
   /// No description provided for @sameName.
@@ -1151,7 +1157,7 @@ abstract class AppLocalizations {
   /// No description provided for @ownershipDenied.
   ///
   /// In zh, this message translates to:
-  /// **'无法确认使用权限。请核对账号、设备归属和服务器版本。'**
+  /// **'无法连接这台录音设备。请确认它已绑定当前账号，或先在原账号解除绑定后重试。'**
   String get ownershipDenied;
 
   /// No description provided for @localRemove.
@@ -1163,68 +1169,26 @@ abstract class AppLocalizations {
   /// No description provided for @localBody.
   ///
   /// In zh, this message translates to:
-  /// **'停止重连，保留配对、归属、录音和待传队列。'**
+  /// **'停止重连，保留设备配对、设备里的录音和本机待传队列。'**
   String get localBody;
 
   /// No description provided for @clearPending.
   ///
   /// In zh, this message translates to:
-  /// **'板端待确认'**
+  /// **'设备尚未确认清除配对，请靠近设备后重试'**
   String get clearPending;
 
   /// No description provided for @clearConfirmed.
   ///
   /// In zh, this message translates to:
-  /// **'板端已确认清除（兼容模式）'**
+  /// **'已清除设备上的配对'**
   String get clearConfirmed;
 
   /// No description provided for @managedClear.
   ///
   /// In zh, this message translates to:
-  /// **'板端已确认清除'**
+  /// **'已清除设备上的配对'**
   String get managedClear;
-
-  /// No description provided for @transferDevice.
-  ///
-  /// In zh, this message translates to:
-  /// **'转让设备'**
-  String get transferDevice;
-
-  /// No description provided for @transferQueue.
-  ///
-  /// In zh, this message translates to:
-  /// **'本机上传队列'**
-  String get transferQueue;
-
-  /// No description provided for @transferBacklog.
-  ///
-  /// In zh, this message translates to:
-  /// **'设备尚未同步'**
-  String get transferBacklog;
-
-  /// No description provided for @transferUnknown.
-  ///
-  /// In zh, this message translates to:
-  /// **'未传数量未知，请先核对录音。'**
-  String get transferUnknown;
-
-  /// No description provided for @transferBody.
-  ///
-  /// In zh, this message translates to:
-  /// **'解除配对不会清除录音。请先同步，继续表示放弃尚未同步的部分。停止采集后，须在可信管理端核实媒介无残留、无新写入、旧配对已处理。请选择已核实的处理方式。'**
-  String get transferBody;
-
-  /// No description provided for @mediaCleared.
-  ///
-  /// In zh, this message translates to:
-  /// **'已核实清空'**
-  String get mediaCleared;
-
-  /// No description provided for @mediaReplaced.
-  ///
-  /// In zh, this message translates to:
-  /// **'已核实更换'**
-  String get mediaReplaced;
 
   /// No description provided for @allow.
   ///
@@ -3167,8 +3131,20 @@ abstract class AppLocalizations {
   /// No description provided for @findRecordersHelp.
   ///
   /// In zh, this message translates to:
-  /// **'列出附近扫描到的LR录音豆，点一下即可让它蜂鸣并红绿爆闪；支持为每台设备设置别名方便区分。'**
+  /// **'列出附近扫描到的LR录音豆。当前已连接或未绑定的设备可点「响一下」蜂鸣并红绿爆闪；已被他人绑定的设备不能从外部点响。支持设置别名方便区分。'**
   String get findRecordersHelp;
+
+  /// No description provided for @findBoundOther.
+  ///
+  /// In zh, this message translates to:
+  /// **'已被其他设备绑定，无法点响'**
+  String get findBoundOther;
+
+  /// No description provided for @findBoundDisconnected.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前未连接，连上本机后可点响'**
+  String get findBoundDisconnected;
 
   /// No description provided for @findRing.
   ///

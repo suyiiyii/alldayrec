@@ -30,7 +30,7 @@ class TenantCertStoreTest {
         issued.add(pub)
         val now = System.currentTimeMillis() / 1000
         val expires = now + TenantCertAuth.LIFETIME
-        val hash = RecorderAuth.hash(tenant.toByteArray())
+        val hash = sha256(tenant.toByteArray())
         val header = ByteBuffer.allocate(113).order(ByteOrder.LITTLE_ENDIAN).put(1)
             .put(hash).put(root.publicKey).put(pub.binary(32)).putLong(now).putLong(expires).array()
         val cert = header + Ed25519Sign(root.privateKey).sign("LR2/CERT".toByteArray() + header)
@@ -39,6 +39,7 @@ class TenantCertStoreTest {
             .put("issued_at", now).put("expires_at", expires).put("phone_pub", pub).put("cert", cert.encoded()).also(corrupt)
     }
 
+    private var configVersions = "[2]"
     private val client = OkHttpClient.Builder().addInterceptor { chain ->
         requests++
         if (!online) throw java.io.IOException("offline")
@@ -46,8 +47,8 @@ class TenantCertStoreTest {
         assertTrue(req.isHttps)
         val tenant = checkNotNull(req.header("Authorization")).removePrefix("Bearer ")
         val reply = when (req.url.encodedPath) {
-            "/base/api/client-config" -> JSONObject("""{"recorder_ownership":{"ownership_version":1,"tenant_uid":"$tenant",
-                "instance_id":"example","permissions":["use"],"protocol_versions":[1,2],
+            "/base/api/client-config" -> JSONObject("""{"recorder_ownership":{"tenant_uid":"$tenant",
+                "instance_id":"example","protocol_versions":$configVersions,
                 "certificate_endpoint":"/api/recorder-ownership/certificate"}}""")
             "/base/api/recorder-ownership/certificate" -> {
                 assertEquals("POST", req.method)
@@ -55,7 +56,7 @@ class TenantCertStoreTest {
                 assertEquals(1, request.length())
                 issue(tenant, request.getString("phone_pub"))
             }
-            else -> error("unexpected lease request")
+            else -> error("unexpected request: ${req.url.encodedPath}")
         }
         Response.Builder().protocol(Protocol.HTTP_1_1).code(200).message("OK").request(req)
             .header("Cache-Control", "no-store").body(reply.toString().toResponseBody()).build()
@@ -93,11 +94,11 @@ class TenantCertStoreTest {
                             cert = message.copyOf(177)
                             Ed25519Verify(root.publicKey).verify(cert.copyOfRange(113, 177), "LR2/CERT".toByteArray() + cert.copyOf(113))
                             verify = Ed25519Verify(cert.copyOfRange(65, 97))
-                            verify.verify(message.copyOfRange(177, 241), "LR2/PROOF".toByteArray() + challenge + RecorderAuth.hash(cert))
+                            verify.verify(message.copyOfRange(177, 241), "LR2/PROOF".toByteArray() + challenge + sha256(cert))
                             if (reject != 0) reply(7, byteArrayOf(reject.toByte(), 3)) else reply(4, ready)
                         }
                         5 -> {
-                            verify.verify(message, "LR2/SEC".toByteArray() + challenge + ready + RecorderAuth.hash(cert))
+                            verify.verify(message, "LR2/SEC".toByteArray() + challenge + ready + sha256(cert))
                             reply(6, byteArrayOf(0, if (erase) 3 else intArrayOf(1, 0, 2)[state].toByte()))
                         }
                         else -> error("unexpected command")
@@ -124,12 +125,10 @@ class TenantCertStoreTest {
             assertEquals(1 - i, peer.connect(link))
             assertEquals(1, peer.pairs)
             assertEquals(1, peer.audio)
-            assertFalse(link.due)
-            assertEquals(0L, link.floor)
             current = false
             assertFalse(link.active())
             current = true
-            link.close(wait = true)
+            link.close()
             assertFalse(link.active())
             for (status in listOf(8, 5)) {
                 val denied = Peripheral(1, reject = status)
@@ -147,12 +146,12 @@ class TenantCertStoreTest {
         val phone = Phone(temp.newFolder())
         val first = phone.link()
         Peripheral(1).connect(first)
-        first.close(wait = true)
+        first.close()
         online = false
         val same = phone.link()
         assertEquals(2, Peripheral(2).connect(same))
         assertEquals(first.generation, same.generation)
-        same.close(wait = true)
+        same.close()
         val background = Peripheral(2, erase = true)
         assertThrows(Exception::class.java) { background.connect(phone.link()) }
         assertEquals(0, background.pairs)
@@ -227,5 +226,14 @@ class TenantCertStoreTest {
         phone.warm()
         assertEquals(12, issued.size)
         assertEquals(1, issued.distinct().size)
+    }
+
+    @Test fun rejectsClientConfigWithoutV2Protocol() {
+        configVersions = "[1]"
+        assertThrows(Exception::class.java) { Phone(temp.newFolder()).warm() }
+        configVersions = "[]"
+        assertThrows(Exception::class.java) { Phone(temp.newFolder()).warm() }
+        configVersions = "[2]"
+        Phone(temp.newFolder()).warm()
     }
 }

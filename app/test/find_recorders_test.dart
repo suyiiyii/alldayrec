@@ -51,7 +51,7 @@ void main() {
     expect(await RecorderAliases.load(), isEmpty);
   });
 
-  testWidgets('FindRecordersPage lists LR-* devices, edits alias, rings, stops, and surfaces errors', (tester) async {
+  testWidgets('FindRecordersPage rings connected bound + unbound LR, blocks bound others, edits alias, and surfaces errors', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final calls = <MethodCall>[];
     String? failCode;
@@ -66,11 +66,12 @@ void main() {
         case 'recorder':
           return {'name': 'LR-R2C-0A01'};
         case 'status':
-          return {'running': false, 'connected': false};
+          return {'running': true, 'connected': true};
         case 'nearby':
           return [
-            {'name': 'LR-R2C-0A01', 'address': 'addr-1', 'rssi': -55, 'state': 1, 'mv': 3800, 'card': 0, 'busy': false},
-            {'name': 'LR-R2C-0B02', 'address': 'addr-2', 'rssi': -72, 'state': 0, 'mv': 3900, 'card': 0, 'busy': false},
+            {'name': 'LR-R2C-0A01', 'address': 'addr-1', 'rssi': -55, 'state': 0x21, 'mv': 3800, 'card': 0, 'busy': false},
+            {'name': 'LR-R2C-0B02', 'address': 'addr-2', 'rssi': -72, 'state': 0x20, 'mv': 3900, 'card': 0, 'busy': false},
+            {'name': 'LR-R2C-0D04', 'address': 'addr-4', 'rssi': -75, 'state': 0x61, 'mv': 3850, 'card': 0, 'busy': false},
             {'name': 'D3200-0C03', 'address': 'addr-3', 'rssi': -50, 'state': 0, 'mv': -1, 'card': -1, 'busy': false},
           ];
         case 'find':
@@ -95,13 +96,22 @@ void main() {
     // Lists our LR-* hardware and excludes D3200-*
     expect(find.text('LR-R2C-0A01'), findsOneWidget);
     expect(find.text('LR-R2C-0B02'), findsOneWidget);
+    expect(find.text('LR-R2C-0D04'), findsOneWidget);
     expect(find.text('D3200-0C03'), findsNothing);
 
-    // Tap Ring on first recorder -> invokes find with seconds: 5
+    // Bound-to-other device (LR-R2C-0D04) explains why it cannot be rung and disables its Ring button.
+    expect(find.textContaining('已被其他设备绑定，无法点响'), findsOneWidget);
+    final ringButtons = tester.widgetList<FilledButton>(find.byType(FilledButton)).toList();
+    expect(ringButtons.length, 3);
+    expect(ringButtons[0].onPressed, isNotNull); // connected bound LR-R2C-0A01
+    expect(ringButtons[1].onPressed, isNotNull); // unbound LR-R2C-0B02
+    expect(ringButtons[2].onPressed, isNull);    // bound-to-other LR-R2C-0D04
+
+    // Tap Ring on connected bound recorder -> invokes find with seconds: 15
     await tester.tap(find.text('响一下').first);
     await tester.pump();
     final ringCall = calls.lastWhere((c) => c.method == 'find');
-    expect(ringCall.arguments, {'address': 'addr-1', 'name': 'LR-R2C-0A01', 'seconds': 5});
+    expect(ringCall.arguments, {'address': 'addr-1', 'name': 'LR-R2C-0A01', 'seconds': 15});
     expect(find.textContaining('停止'), findsOneWidget);
 
     // Tap Stop -> invokes find with seconds: 0
@@ -109,6 +119,12 @@ void main() {
     await tester.pump();
     final stopCall = calls.lastWhere((c) => c.method == 'find');
     expect(stopCall.arguments, {'address': 'addr-1', 'name': 'LR-R2C-0A01', 'seconds': 0});
+
+    // Tap Ring on unbound LR-R2C-0B02 -> invokes find with seconds: 5
+    await tester.tap(find.text('响一下').at(1));
+    await tester.pump();
+    final unboundCall = calls.lastWhere((c) => c.method == 'find');
+    expect(unboundCall.arguments, {'address': 'addr-2', 'name': 'LR-R2C-0B02', 'seconds': 5});
 
     // Edit alias for first recorder
     await tester.tap(find.byIcon(Icons.edit_outlined).first);
@@ -123,9 +139,46 @@ void main() {
 
     // Unsupported firmware error displays localized snackbar
     failCode = 'findUnsupported';
-    await tester.tap(find.text('响一下').last);
+    await tester.tap(find.text('响一下').first);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.textContaining('固件暂不支持寻找功能'), findsOneWidget);
+  });
+
+  testWidgets('FindRecordersPage blocks disconnected bound LR with clear status text', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(ch, (call) async {
+      switch (call.method) {
+        case 'permissions':
+          return {'bluetooth': true, 'bluetoothOn': true, 'notifications': true, 'battery': true};
+        case 'scan':
+          return null;
+        case 'recorder':
+          return {'name': 'LR-R2C-0A01'};
+        case 'status':
+          return {'running': false, 'connected': false};
+        case 'nearby':
+          return [
+            {'name': 'LR-R2C-0A01', 'address': 'addr-1', 'rssi': -55, 'state': 0x21, 'mv': 3800, 'card': 0, 'busy': false},
+          ];
+        default:
+          return null;
+      }
+    });
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        locale: Locale('zh'),
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Scaffold(body: FindRecordersPage()),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.textContaining('当前未连接，连上本机后可点响'), findsOneWidget);
+    final btn = tester.widget<FilledButton>(find.byType(FilledButton));
+    expect(btn.onPressed, isNull);
   });
 }

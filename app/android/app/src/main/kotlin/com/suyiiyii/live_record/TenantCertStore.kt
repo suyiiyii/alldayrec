@@ -16,7 +16,7 @@ import java.nio.file.StandardCopyOption
 internal fun JSONObject.protocols(): Set<Int> {
     val versions = getJSONArray("protocol_versions")
     return (0 until versions.length()).map { versions.get(it) as Int }.toSet().also {
-        check(it.size == versions.length() && it.all { v -> v == 1 || v == 2 })
+        check(it.size == versions.length() && it.all { v -> v > 0 })
     }
 }
 
@@ -31,7 +31,7 @@ internal class TenantCertStore(
     class Unavailable : Exception()
 
     private val base = account.server.trimEnd('/')
-    private fun digest(value: String) = RecorderAuth.hash(value.toByteArray()).encoded()
+    private fun digest(value: String) = sha256(value.toByteArray()).encoded()
     private val binding = "tenant:" + digest("$base\u0000${accountId.orEmpty()}\u0000${account.token}")
     private val loginKey = bearer?.let { "$binding:${digest(it)}" } ?: binding
     private fun file(tenant: String) = File(dir, "lr-" + digest("$base\u0000$tenant"))
@@ -74,9 +74,7 @@ internal class TenantCertStore(
             check(current())
             lookup()?.let { return it }
             val cap = request().getJSONObject("recorder_ownership")
-            check(cap.number("ownership_version") == 1L && 2 in cap.protocols() && cap.get("certificate_endpoint") == ENDPOINT)
-            val rights = cap.getJSONArray("permissions")
-            check((0 until rights.length()).any { rights.get(it) == "use" })
+            check(2 in cap.protocols() && cap.get("certificate_endpoint") == ENDPOINT)
             val instance = cap.id("instance_id")
             check(store.getString("instance:$base", instance) == instance)
             val tenant = cap.id("tenant_uid")
