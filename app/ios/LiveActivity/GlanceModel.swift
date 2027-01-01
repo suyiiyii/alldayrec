@@ -881,7 +881,7 @@ enum GlanceModel {
                           pendingBacklogAgeS: Int = GlanceModel.pendingBacklogAgeS) -> GlanceIssue? {
     if haltedAt > 0 { return .blocked }
     switch noteCode {
-    case "uploadUnauthorized", "uploadForbidden", "uploadRefused", "endFailed", "archiveFailed", "rejected": return .blocked
+    case "uploadUnauthorized", "uploadForbidden", "uploadIdentityChanged", "uploadRefused", "endFailed", "archiveFailed", "rejected": return .blocked
     default: break
     }
     if fails >= uploadFailThreshold { return .failing }

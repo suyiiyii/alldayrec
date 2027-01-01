@@ -16,6 +16,7 @@ import 'package:live_record/recorder_status.dart';
 import 'package:live_record/session_controller.dart';
 import 'package:live_record/settings.dart';
 import 'package:live_record/settings_page.dart';
+import 'package:live_record/upload_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakeManagedAdapter extends AccountAuthAdapter {
@@ -976,6 +977,18 @@ void main() {
       if (mode == '401') {
         res.statusCode = 401;
         res.write('{"detail":"unauthorized"}');
+      } else if (mode == '403') {
+        res.statusCode = 403;
+        res.write('{"detail":"forbidden"}');
+      } else if (mode == '404') {
+        res.statusCode = 404;
+        res.write('not found');
+      } else if (mode == '500') {
+        res.statusCode = 500;
+        res.write('server error');
+      } else if (mode == 'badjson') {
+        res.statusCode = 200;
+        res.write('not-json{');
       } else if (mode == 'old') {
         res.write(jsonEncode({'slice': defaultSlices, 'web_views': ['records']}));
       } else if (mode == 'v1') {
@@ -1037,54 +1050,238 @@ void main() {
     expect(mismatched, isTrue);
     expect(s.queueOwner, 'qo_alice_1');
 
-    // 4. Isolated credential probe distinguishes 401 vs 200.
+    // 4. Isolated credential probe distinguishes 200, 401, 403, 404 (legacy), 500, and invalid JSON.
     mode = '401';
-    final denied = await probeServerIdentity(url, 'revoked');
-    expect(denied.status, ServerProbeStatus.unauthorized);
+    expect((await probeServerIdentity(url, 'revoked')).status, ServerProbeStatus.unauthorized);
+    mode = '403';
+    expect((await probeServerIdentity(url, 'denied')).status, ServerProbeStatus.forbidden);
+    mode = '404';
+    expect((await probeServerIdentity(url, 'old')).status, ServerProbeStatus.legacyNotFound);
+    mode = '500';
+    expect((await probeServerIdentity(url, 'err')).status, ServerProbeStatus.serverError);
+    mode = 'badjson';
+    expect((await probeServerIdentity(url, 'err')).status, ServerProbeStatus.serverError);
     mode = 'v1';
     final ok = await probeServerIdentity(url, 'tok-2');
     expect(ok.status, ServerProbeStatus.ok);
     expect(ok.identity?.queueOwner, 'qo_alice_1');
 
-    // 5. PendingCredentialSwitch crash-recovery journal persists and clears cleanly.
-    await PendingCredentialSwitch.write(const PendingCredentialSwitch(
-      targetServer: 'http://127.0.0.1:8770',
-      queueOwner: 'qo_alice_1',
-      instanceId: 'inst_srv1',
+    // 5. PendingCredentialSwitch crash-recovery journal reconciles to complete target, complete previous, or missingToken.
+    final p = await SharedPreferences.getInstance();
+    final journalRecord = PendingCredentialSwitch(
+      prevServer: 'http://srv-old.example.invalid:8770',
+      prevTokenHash: PendingCredentialSwitch.tokenDigest('tok-old'),
+      prevQueueOwner: 'qo_old',
+      prevInstanceId: 'inst_old',
+      prevServerId: 'srv_old',
+      prevServerVerifyPub: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      targetServer: 'http://srv-new.example.invalid:8770',
+      targetTokenHash: PendingCredentialSwitch.tokenDigest('tok-new'),
+      queueOwner: 'qo_new',
+      instanceId: 'inst_new',
+      serverId: 'srv_new',
+      serverVerifyPub: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
       startedAtMs: 1700000000000,
-    ));
-    final journal = await PendingCredentialSwitch.read();
-    expect(journal?.queueOwner, 'qo_alice_1');
-    expect(journal?.instanceId, 'inst_srv1');
+    );
+    await PendingCredentialSwitch.write(journalRecord);
+    // Crash point A: new token written, metadata missing -> reconciles to complete target.
+    final partialNew = Settings()..server = 'http://srv-new.example.invalid:8770'..token = 'tok-new';
+    final rNew = await (await PendingCredentialSwitch.read())!.reconcile(partialNew, p);
+    expect(rNew, PendingSwitchOutcome.restoredTarget);
+    expect(partialNew.queueOwner, 'qo_new');
+    expect(partialNew.instanceId, 'inst_new');
+    expect(partialNew.serverVerifyPub, 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB');
+    // Crash point B: old token intact, metadata cleared -> reconciles to complete previous.
+    final partialOld = Settings()..server = 'http://srv-old.example.invalid:8770'..token = 'tok-old';
+    final rOld = await (await PendingCredentialSwitch.read())!.reconcile(partialOld, p);
+    expect(rOld, PendingSwitchOutcome.restoredPrevious);
+    expect(partialOld.queueOwner, 'qo_old');
+    expect(partialOld.instanceId, 'inst_old');
+    // Crash point C: token cleared mid-server-change -> restores previous server metadata + returns missingToken.
+    final partialEmpty = Settings()..server = 'http://srv-new.example.invalid:8770'..token = '';
+    final rEmpty = await (await PendingCredentialSwitch.read())!.reconcile(partialEmpty, p);
+    expect(rEmpty, PendingSwitchOutcome.missingToken);
+    expect(partialEmpty.server, 'http://srv-old.example.invalid:8770');
+    expect(partialEmpty.queueOwner, 'qo_old');
     await PendingCredentialSwitch.clear();
     expect(await PendingCredentialSwitch.read(), isNull);
   });
 
-  testWidgets('UploadAuthPausedBanner shows plain-language 401 copy with single re-login action', (tester) async {
+  testWidgets('UploadAuthPausedBanner renders cleanly on 360px narrow English + large text without overflow', (tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
     var reSignInTapped = 0;
     var viewPendingTapped = 0;
-    await tester.pumpWidget(MaterialApp(
-      locale: const Locale('zh'),
-      localizationsDelegates: AppLocalizations.localizationsDelegates,
-      supportedLocales: AppLocalizations.supportedLocales,
-      home: Scaffold(
-        body: UploadAuthPausedBanner(
-          status: const {
-            'pending': 3,
-            'note': {'code': 'uploadUnauthorized', 'pending': 3},
-          },
-          onReSignIn: () => reSignInTapped++,
-          onViewPending: () => viewPendingTapped++,
+    await tester.pumpWidget(MediaQuery(
+      data: const MediaQueryData(size: Size(360, 800), textScaler: TextScaler.linear(1.3)),
+      child: MaterialApp(
+        locale: const Locale('en'),
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Scaffold(
+          body: UploadAuthPausedBanner(
+            status: const {
+              'pending': 1,
+              'note': {'code': 'uploadUnauthorized', 'pending': 1},
+            },
+            onReSignIn: () => reSignInTapped++,
+            onViewPending: () => viewPendingTapped++,
+          ),
         ),
       ),
     ));
     await tester.pumpAndSettle();
-    expect(find.textContaining('上传已暂停，仍有 3 段录音在这台手机上'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('Uploads are paused. Unsent recordings stay on this phone.'), findsOneWidget);
+    expect(find.textContaining('1 recordings'), findsNothing);
     expect(find.textContaining('401'), findsNothing);
     expect(find.textContaining('HTTP'), findsNothing);
+    // Text occupies full content width instead of being crushed beside action buttons.
+    final textBox = tester.getSize(find.textContaining('Uploads are paused.'));
+    expect(textBox.width, greaterThan(260));
     await tester.tap(find.byKey(const Key('upload_auth_resign_in')));
     await tester.tap(find.byKey(const Key('upload_auth_view_pending')));
     expect(reSignInTapped, 1);
     expect(viewPendingTapped, 1);
+  });
+
+  testWidgets('UploadPage never shows Recording+Uploading while uploads are paused', (tester) async {
+    final channel = const MethodChannel('live_record/recorder');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'status') {
+        return {
+          'running': true,
+          'uploading': false,
+          'uploadPaused': true,
+          'uploadHaltedAt': 1700000000000,
+          'pending': 2,
+          'pendingBytes': 4096,
+          'sent': 0,
+          'note': {'code': 'uploadUnauthorized', 'pending': 2},
+        };
+      }
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null));
+
+    final s = Settings()
+      ..server = ''
+      ..token = ''
+      ..device = 'TestPhone';
+    var reSignInCount = 0;
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('en'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Scaffold(body: UploadPage(settings: s, onReSignIn: () => reSignInCount++)),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Recording continues. Uploads are paused.'), findsOneWidget);
+    expect(find.text('Recording, uploading as it goes'), findsNothing);
+    expect(find.text('Uploading'), findsNothing);
+    expect(find.byKey(const Key('upload_page_resign_in')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('upload_page_resign_in')));
+    expect(reSignInCount, 1);
+  });
+
+  testWidgets('Home pauses native upload on identity mismatch and preserves credentials on 500/403 re-login', (tester) async {
+    final prevHttp = HttpOverrides.current;
+    HttpOverrides.global = null;
+    var mode = 'mismatch';
+    final srv = (await tester.runAsync(() => HttpServer.bind(InternetAddress.loopbackIPv4, 0)))!;
+    srv.listen((req) async {
+      final res = req.response;
+      if (req.uri.path == '/api/client-config') {
+        if (mode == 'mismatch') {
+          res.write(jsonEncode({
+            'slice': defaultSlices,
+            'identity_version': 1,
+            'instance_id': 'inst_srv1',
+            'queue_owner': 'qo_other_account',
+            'server_verify_pub': 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD',
+          }));
+        } else if (mode == '500') {
+          res.statusCode = 500;
+          res.write('internal error');
+        } else if (mode == '403') {
+          res.statusCode = 403;
+          res.write('{"detail":"forbidden"}');
+        }
+      } else {
+        res.statusCode = 404;
+      }
+      await res.close();
+    });
+
+    final url = 'http://127.0.0.1:${srv.port}';
+    SharedPreferences.setMockInitialValues({
+      'auth_mode': 'selfHosted',
+      'server': url,
+      'token': 'orig-token',
+      'instance_id': 'inst_srv1',
+      'queue_owner': 'qo_orig_owner',
+      'server_verify_pub': 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD',
+    });
+    final calls = <MethodCall>[];
+    final channel = const MethodChannel('live_record/recorder');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'deviceName') return 'TestPhone';
+      if (call.method == 'version') return '1.0.0+1';
+      if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
+      return null;
+    });
+    addTearDown(() async {
+      await srv.close(force: true);
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
+      HttpOverrides.global = prevHttp;
+    });
+
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('en'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Home(authAdapter: SelfHostedAuthAdapter()),
+    ));
+    await tester.pump();
+    for (var i = 0; i < 40 && !calls.any((c) => c.method == 'pauseUpload'); i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    await tester.pumpAndSettle();
+
+    // P1-2: Identity mismatch triggers real native pauseUpload('identityChanged') and displays mismatch banner.
+    expect(
+      calls.any((c) => c.method == 'pauseUpload' && (c.arguments as Map)['reason'] == 'identityChanged'),
+      isTrue,
+    );
+    expect(find.byKey(const Key('upload_auth_paused_banner')), findsOneWidget);
+
+    // P1-3: Re-signing in when server returns 500 or 403 preserves old credentials and never calls prepareSwitch.
+    await tester.tap(find.byKey(const Key('upload_auth_resign_in')));
+    await tester.pumpAndSettle();
+    for (final failMode in ['500', '403']) {
+      mode = failMode;
+      final fields = find.byType(TextField);
+      await tester.ensureVisible(fields.at(1));
+      await tester.enterText(fields.at(1), 'bad-attempt-$failMode');
+      await tester.ensureVisible(find.widgetWithText(FilledButton, 'Connect'));
+      await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
+      await tester.pump();
+      for (var i = 0; i < 10; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      await tester.pumpAndSettle();
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('token'), 'orig-token');
+      expect(prefs.getString('queue_owner'), 'qo_orig_owner');
+      expect(calls.where((c) => c.method == 'prepareSwitch'), isEmpty);
+    }
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
   });
 }

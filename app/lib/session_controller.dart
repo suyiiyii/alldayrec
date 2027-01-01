@@ -56,7 +56,7 @@ class SessionController {
 
   /// Refreshing the interactive session never calls this method. A missing
   /// upload token on offline startup must not overwrite a working native one.
-  Future<void> syncRecorder(Settings config) async {
+  Future<void> syncRecorder(Settings config, {bool clearHalt = false}) async {
     if (!signedIn || config.server != server ||
         config.uploadToken != _session?.uploadToken || config.token != token) {
       return;
@@ -77,6 +77,7 @@ class SessionController {
       instanceId: selfHosted ? config.instanceId : null,
       serverId: selfHosted ? config.serverId : null,
       pollTalk: selfHosted,
+      clearHalt: clearHalt,
     );
   }
 

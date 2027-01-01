@@ -488,7 +488,7 @@ class WidgetSnapshot {
     int backlogMinutes = 0;
     int backlogPieces = 0;
 
-    const blockedCodes = {'uploadUnauthorized', 'uploadForbidden', 'uploadRefused', 'endFailed', 'archiveFailed', 'rejected'};
+    const blockedCodes = {'uploadUnauthorized', 'uploadForbidden', 'uploadIdentityChanged', 'uploadRefused', 'endFailed', 'archiveFailed', 'rejected'};
     if (uploadHaltedAt > 0 || (noteCode != null && blockedCodes.contains(noteCode))) {
       backlogSevere = true;
       backlogCode = 'uploadBlocked';

@@ -134,3 +134,19 @@ def test_ed25519_address_change_verify_challenge(tmp_path, monkeypatch):
     assert approved["instance_id"] == inst_id
     assert approved["server_verify_pub"] == cfg["server_verify_pub"]
     assert approved["queue_owner"] == cfg["queue_owner"]
+
+    # If reading identity fails transiently during poll, the approved pair code must NOT be consumed.
+    req2 = phone.post("/api/pair/request", json={"device_name": "TestPhone2"}).json()
+    assert authed.post(f"/api/pair/requests/{req2['request_id']}/approve", json={"code": req2["code"]}).status_code == 200
+    orig_owner = server_identity.tenant_queue_owner
+    monkeypatch.setattr(server_identity, "tenant_queue_owner", lambda: (_ for _ in ()).throw(RuntimeError("transient db error")))
+    try:
+        try:
+            phone.get(f"/api/pair/status/{req2['request_id']}", headers={"X-Pair-Secret": req2["poll_secret"]})
+        except RuntimeError:
+            pass
+    finally:
+        monkeypatch.setattr(server_identity, "tenant_queue_owner", orig_owner)
+    recovered = phone.get(f"/api/pair/status/{req2['request_id']}", headers={"X-Pair-Secret": req2["poll_secret"]}).json()
+    assert recovered["status"] == "approved"
+    assert recovered["queue_owner"] == cfg["queue_owner"]

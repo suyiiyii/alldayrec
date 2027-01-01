@@ -136,7 +136,8 @@ class Settings {
       instanceId = null;
       serverVerifyPub = null;
     }
-    if ((prevServer != server || prevToken != token || serverId == null) &&
+    final serverChanged = prevServer != server;
+    if ((serverChanged || serverId == null) &&
         p.containsKey('server_id') && !await p.remove('server_id')) {
       throw StateError('Could not clear previous server identity');
     }
@@ -145,13 +146,13 @@ class Settings {
       ('instance_id', instanceId),
       ('server_verify_pub', serverVerifyPub),
     ]) {
-      if ((prevServer != server || prevToken != token || value == null) &&
+      if ((serverChanged || value == null) &&
           p.containsKey(key) && !await p.remove(key)) {
         throw StateError('Could not clear previous $key');
       }
     }
     // Never pair the former server's secret with another host after a partial save.
-    if (prevServer != server && p.containsKey('token')) {
+    if (serverChanged && p.containsKey('token')) {
       if (!await p.remove('token')) throw StateError('Could not clear previous credentials');
     }
     if (!await p.setString('server', server)) throw StateError('Could not save server');
@@ -217,7 +218,7 @@ class ServerIdentityInfo {
   }
 }
 
-enum ServerProbeStatus { ok, unauthorized, unreachable }
+enum ServerProbeStatus { ok, legacyNotFound, unauthorized, forbidden, serverError, unreachable }
 
 class ServerProbeResult {
   final ServerProbeStatus status;
@@ -225,31 +226,60 @@ class ServerProbeResult {
   const ServerProbeResult(this.status, [this.identity]);
 }
 
-/// Durable journal for an in-flight self-hosted credential switch (no plaintext token stored).
-/// Allows safe recovery after a process kill without losing local audio or misbinding queues.
+enum PendingSwitchOutcome { restoredPrevious, restoredTarget, missingToken, unchanged }
+
+/// Durable journal for an in-flight self-hosted credential switch (stores only SHA-256 digests, never plaintext tokens).
+/// Allows deterministic cold-start recovery to either the complete previous state or the complete target state.
 class PendingCredentialSwitch {
   static const _key = 'pending_credential_switch';
+  final String prevServer;
+  final String prevTokenHash;
+  final String? prevQueueOwner;
+  final String? prevInstanceId;
+  final String? prevServerId;
+  final String? prevServerVerifyPub;
   final String targetServer;
+  final String targetTokenHash;
   final String? queueOwner;
   final String? instanceId;
   final String? serverId;
+  final String? serverVerifyPub;
   final int startedAtMs;
 
   const PendingCredentialSwitch({
+    this.prevServer = '',
+    this.prevTokenHash = '',
+    this.prevQueueOwner,
+    this.prevInstanceId,
+    this.prevServerId,
+    this.prevServerVerifyPub,
     required this.targetServer,
+    this.targetTokenHash = '',
     this.queueOwner,
     this.instanceId,
     this.serverId,
+    this.serverVerifyPub,
     required this.startedAtMs,
   });
+
+  static String tokenDigest(String token) =>
+      token.trim().isEmpty ? '' : sha256.convert(utf8.encode(token.trim())).toString();
 
   static Future<void> write(PendingCredentialSwitch record) async {
     final p = await SharedPreferences.getInstance();
     await p.setString(_key, jsonEncode({
+      'prevServer': record.prevServer,
+      if (record.prevTokenHash.isNotEmpty) 'prevTokenHash': record.prevTokenHash,
+      if (record.prevQueueOwner != null) 'prevQueueOwner': record.prevQueueOwner,
+      if (record.prevInstanceId != null) 'prevInstanceId': record.prevInstanceId,
+      if (record.prevServerId != null) 'prevServerId': record.prevServerId,
+      if (record.prevServerVerifyPub != null) 'prevServerVerifyPub': record.prevServerVerifyPub,
       'server': record.targetServer,
+      if (record.targetTokenHash.isNotEmpty) 'targetTokenHash': record.targetTokenHash,
       if (record.queueOwner != null) 'queueOwner': record.queueOwner,
       if (record.instanceId != null) 'instanceId': record.instanceId,
       if (record.serverId != null) 'serverId': record.serverId,
+      if (record.serverVerifyPub != null) 'serverVerifyPub': record.serverVerifyPub,
       'startedAtMs': record.startedAtMs,
     }));
   }
@@ -262,10 +292,18 @@ class PendingCredentialSwitch {
       final map = jsonDecode(raw);
       if (map is! Map || map['server'] is! String) return null;
       return PendingCredentialSwitch(
+        prevServer: map['prevServer'] as String? ?? '',
+        prevTokenHash: map['prevTokenHash'] as String? ?? '',
+        prevQueueOwner: map['prevQueueOwner'] as String?,
+        prevInstanceId: map['prevInstanceId'] as String?,
+        prevServerId: map['prevServerId'] as String?,
+        prevServerVerifyPub: map['prevServerVerifyPub'] as String?,
         targetServer: map['server'] as String,
+        targetTokenHash: map['targetTokenHash'] as String? ?? '',
         queueOwner: map['queueOwner'] as String?,
         instanceId: map['instanceId'] as String?,
         serverId: map['serverId'] as String?,
+        serverVerifyPub: map['serverVerifyPub'] as String?,
         startedAtMs: (map['startedAtMs'] as num?)?.toInt() ?? 0,
       );
     } catch (_) {
@@ -276,6 +314,105 @@ class PendingCredentialSwitch {
   static Future<void> clear() async {
     final p = await SharedPreferences.getInstance();
     if (p.containsKey(_key)) await p.remove(_key);
+  }
+
+  static Future<void> _persistIdentity(
+    SharedPreferences p, {
+    required String server,
+    required String? serverId,
+    required String? instanceId,
+    required String? queueOwner,
+    required String? serverVerifyPub,
+  }) async {
+    if (server.isNotEmpty) await p.setString('server', server);
+    await p.setString('auth_mode', 'selfHosted');
+    if (validServerId(serverId)) {
+      await p.setString('server_id', serverId!);
+    } else if (p.containsKey('server_id')) {
+      await p.remove('server_id');
+    }
+    if (validIdentityId(instanceId)) {
+      await p.setString('instance_id', instanceId!);
+    } else if (p.containsKey('instance_id')) {
+      await p.remove('instance_id');
+    }
+    if (validIdentityId(queueOwner)) {
+      await p.setString('queue_owner', queueOwner!);
+    } else if (p.containsKey('queue_owner')) {
+      await p.remove('queue_owner');
+    }
+    if (validVerifyPub(serverVerifyPub)) {
+      await p.setString('server_verify_pub', serverVerifyPub!);
+    } else if (p.containsKey('server_verify_pub')) {
+      await p.remove('server_verify_pub');
+    }
+  }
+
+  /// Reconciles an interrupted multi-step credential save to either the complete target state or the complete
+  /// previous state before native queue binding runs.
+  Future<PendingSwitchOutcome> reconcile(Settings s, SharedPreferences p) async {
+    final curToken = s.token.trim();
+    final curHash = tokenDigest(curToken);
+    if (curToken.isEmpty) {
+      // Interrupted after clearing the previous token during a server change: restore previous server metadata
+      // without fabricating a token so native queues stay preserved and the UI asks to sign in again.
+      if (prevServer.isNotEmpty) {
+        s.server = prevServer;
+        s.serverId = prevServerId;
+        s.instanceId = prevInstanceId;
+        s.queueOwner = prevQueueOwner;
+        s.serverVerifyPub = prevServerVerifyPub;
+        s.authMode = 'selfHosted';
+        await _persistIdentity(
+          p,
+          server: prevServer,
+          serverId: prevServerId,
+          instanceId: prevInstanceId,
+          queueOwner: prevQueueOwner,
+          serverVerifyPub: prevServerVerifyPub,
+        );
+      }
+      return PendingSwitchOutcome.missingToken;
+    }
+    final matchesTarget = (targetTokenHash.isNotEmpty && curHash == targetTokenHash) ||
+        (targetTokenHash.isEmpty && prevTokenHash.isEmpty && s.server == targetServer);
+    if (matchesTarget) {
+      s.server = targetServer;
+      s.serverId = serverId;
+      s.instanceId = instanceId;
+      s.queueOwner = queueOwner;
+      s.serverVerifyPub = serverVerifyPub;
+      s.authMode = 'selfHosted';
+      await _persistIdentity(
+        p,
+        server: targetServer,
+        serverId: serverId,
+        instanceId: instanceId,
+        queueOwner: queueOwner,
+        serverVerifyPub: serverVerifyPub,
+      );
+      return PendingSwitchOutcome.restoredTarget;
+    }
+    final matchesPrevious = (prevTokenHash.isNotEmpty && curHash == prevTokenHash) ||
+        (prevServer.isNotEmpty && s.server == prevServer);
+    if (matchesPrevious && prevServer.isNotEmpty) {
+      s.server = prevServer;
+      s.serverId = prevServerId;
+      s.instanceId = prevInstanceId;
+      s.queueOwner = prevQueueOwner;
+      s.serverVerifyPub = prevServerVerifyPub;
+      s.authMode = 'selfHosted';
+      await _persistIdentity(
+        p,
+        server: prevServer,
+        serverId: prevServerId,
+        instanceId: prevInstanceId,
+        queueOwner: prevQueueOwner,
+        serverVerifyPub: prevServerVerifyPub,
+      );
+      return PendingSwitchOutcome.restoredPrevious;
+    }
+    return PendingSwitchOutcome.unchanged;
   }
 }
 
@@ -310,13 +447,26 @@ Future<ServerProbeResult> probeServerIdentity(String server, String token) async
       await res.drain<void>().timeout(const Duration(seconds: 5));
       return const ServerProbeResult(ServerProbeStatus.unauthorized);
     }
+    if (res.statusCode == HttpStatus.forbidden) {
+      await res.drain<void>().timeout(const Duration(seconds: 5));
+      return const ServerProbeResult(ServerProbeStatus.forbidden);
+    }
+    if (res.statusCode == HttpStatus.notFound) {
+      await res.drain<void>().timeout(const Duration(seconds: 5));
+      return const ServerProbeResult(ServerProbeStatus.legacyNotFound);
+    }
     if (res.statusCode != HttpStatus.ok) {
       await res.drain<void>().timeout(const Duration(seconds: 5));
-      return const ServerProbeResult(ServerProbeStatus.unreachable);
+      return const ServerProbeResult(ServerProbeStatus.serverError);
     }
-    final decoded = jsonDecode(await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 10)));
-    if (decoded is! Map) return const ServerProbeResult(ServerProbeStatus.unreachable);
-    return ServerProbeResult(ServerProbeStatus.ok, ServerIdentityInfo.parse(decoded));
+    final raw = await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 10));
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return const ServerProbeResult(ServerProbeStatus.serverError);
+      return ServerProbeResult(ServerProbeStatus.ok, ServerIdentityInfo.parse(decoded));
+    } on FormatException {
+      return const ServerProbeResult(ServerProbeStatus.serverError);
+    }
   } catch (_) {
     return const ServerProbeResult(ServerProbeStatus.unreachable);
   } finally {

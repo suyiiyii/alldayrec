@@ -45,7 +45,20 @@ internal object QueueIdentity {
         return MessageDigest.getInstance("SHA-256").digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
     }
 
-    fun drainScopes(state: SharedPreferences, ownerKey: String?, activeScope: String): List<String> {
+    private val stateLock = Any()
+
+    private fun claimedByOtherOwner(state: SharedPreferences, scope: String, qoKey: String): Boolean {
+        if (scope.isBlank() || scope == OFF) return false
+        for ((k, v) in state.all) {
+            val s = v as? String ?: continue
+            if (k.startsWith("qo:") && k != "qo:$qoKey" && s == scope) return true
+            if (k.startsWith("qoDrain:") && k != "qoDrain:$qoKey" &&
+                s.split(',').any { it.trim() == scope }) return true
+        }
+        return false
+    }
+
+    fun drainScopes(state: SharedPreferences, ownerKey: String?, activeScope: String): List<String> = synchronized(stateLock) {
         if (ownerKey.isNullOrBlank()) return emptyList()
         val raw = state.getString("qoDrain:$ownerKey", null) ?: return emptyList()
         return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() && it != OFF && it != activeScope }.distinct()
@@ -58,8 +71,9 @@ internal object QueueIdentity {
         return existing.joinToString(",").takeIf { it.isNotEmpty() }
     }
 
-    fun removeDrainScope(state: SharedPreferences, ownerKey: String?, finishedScope: String) {
+    fun removeDrainScope(state: SharedPreferences, ownerKey: String?, finishedScope: String): Unit = synchronized(stateLock) {
         if (ownerKey.isNullOrBlank()) return
+        if (state.getString("qoActiveKey", null) != ownerKey) return
         val remaining = (state.getString("qoDrain:$ownerKey", null) ?: return)
             .split(',').map { it.trim() }.filter { it.isNotEmpty() && it != finishedScope }.distinct()
         val edit = state.edit()
@@ -99,7 +113,7 @@ internal object QueueIdentity {
     // Only after Dart verifies the new address. Persist a digest alias before
     // switching, so a kill or a subsequent start reopens the same offline queue.
     fun rememberMove(state: SharedPreferences, scope: String, current: UploadTarget?, from: String?, to: String?,
-                     currentAccountId: String? = null): Boolean {
+                     currentAccountId: String? = null): Boolean = synchronized(stateLock) {
         if (current == null || from != current.server || scope == OFF || !currentAccountId.isNullOrBlank()) return false
         val next = UploadTarget.from(to, current.token) ?: return false
         val owner = if (scope == LEGACY) state.getString("original", null) else scope
@@ -109,11 +123,15 @@ internal object QueueIdentity {
         return state.edit().putString("move:${key(next, null)}", owner ?: k).commit()
     }
 
+    private fun sameTarget(a: UploadTarget?, b: UploadTarget?): Boolean =
+        a?.server == b?.server && a?.token == b?.token
+
     fun bind(state: SharedPreferences, previous: String, prefs: (String) -> SharedPreferences,
              target: UploadTarget?, accountId: String?, hasDirectory: (String) -> Boolean = { false },
              allowGlancePoll: Boolean? = null, hasUploadToken: Boolean = false,
              queueOwner: String? = null, instanceId: String? = null, serverId: String? = null,
-             detach: () -> Unit): String {
+             clearHalt: Boolean = true,
+             detach: () -> Unit): String = synchronized(stateLock) {
         val old = prefs(previous)
         val oldTarget = old.uploadTarget()
         val selection = QueueIdentity.select(state.getString("original", null),
@@ -131,17 +149,25 @@ internal object QueueIdentity {
         var qoDrainWrite: String? = null
         val binding = if (qoKey != null) {
             val existingPrimary = state.getString("qo:$qoKey", null)
-            val sameValidCredential = previous != OFF && oldTarget != null && oldTarget.token == target!!.token
+            // Only treat the active scope as the same credential when BOTH server and token match
+            // AND the scope has not already been claimed by another queueOwner.
+            val sameValidCredential = previous != OFF && oldTarget != null &&
+                oldTarget.server.trimEnd('/') == target!!.server.trimEnd('/') &&
+                oldTarget.token == target.token
+            val prevAdoptable = sameValidCredential && !claimedByOtherOwner(state, previous, qoKey)
+            val baseClaimedByOther = claimedByOtherOwner(state, baseBinding.scope, qoKey)
+            val baseExists = baseBinding.scope != OFF &&
+                (baseBinding.scope == LEGACY || hasDirectory(baseBinding.scope) || prefs(baseBinding.scope).all.isNotEmpty())
             if (existingPrimary != null) {
-                // Keep primary queue in place; if the same valid credential also had another historical queue,
-                // register it in the ordered drain list rather than overwriting or dropping either queue.
-                if (sameValidCredential && previous != existingPrimary) {
+                // Keep primary queue in place; only register another historical queue for the same server+token
+                // or verified move alias when that directory is NOT already owned by another queueOwner.
+                if (prevAdoptable && previous != existingPrimary) {
                     qoDrainWrite = addDrainScope(state, qoKey, existingPrimary, previous)
                 }
-                if (sameValidCredential && baseBinding.scope != existingPrimary && baseBinding.scope != OFF &&
-                    (baseBinding.scope == LEGACY || hasDirectory(baseBinding.scope) || prefs(baseBinding.scope).all.isNotEmpty())) {
+                if ((sameValidCredential || alias != null) && !baseClaimedByOther &&
+                    baseBinding.scope != existingPrimary && baseExists) {
                     val baseWithDrain = if (qoDrainWrite != null) {
-                        val parts = qoDrainWrite!!.split(',').filter { it.isNotBlank() }.toMutableList()
+                        val parts = qoDrainWrite.split(',').filter { it.isNotBlank() }.toMutableList()
                         if (baseBinding.scope !in parts) parts += baseBinding.scope
                         parts.joinToString(",")
                     } else {
@@ -152,11 +178,11 @@ internal object QueueIdentity {
                 Binding(existingPrimary, baseBinding.original)
             } else {
                 // First time learning queueOwner: adopt an existing queue in place ONLY when proven by
-                // the current valid credential (flat legacy dir, per-token dir, or moved alias).
+                // the same server+token or verified move alias and not already owned by another queueOwner.
                 val adopted = when {
-                    sameValidCredential -> previous
-                    alias != null -> baseBinding.scope
-                    baseBinding.scope != OFF && (baseBinding.scope == LEGACY || hasDirectory(baseBinding.scope) || prefs(baseBinding.scope).all.isNotEmpty()) -> baseBinding.scope
+                    prevAdoptable -> previous
+                    alias != null && baseBinding.scope != OFF && !baseClaimedByOther -> baseBinding.scope
+                    baseExists && !baseClaimedByOther -> baseBinding.scope
                     else -> qoKey
                 }
                 qoPrimaryWrite = adopted
@@ -167,7 +193,7 @@ internal object QueueIdentity {
         }
 
         val changed = previous != binding.scope
-        val targetChanged = oldTarget != target
+        val targetChanged = !sameTarget(oldTarget, target)
         if (changed) detach()
         // Persist the only proof of ownership of a flat queue before forgetting its original credential.
         val needsStateCommit = changed || targetChanged || !state.contains("scope") ||
@@ -212,8 +238,9 @@ internal object QueueIdentity {
             .putString("accountId", cleanedAccountId)
             .putBoolean("managedAuth", managedAuth)
             .putBoolean("glancePollTalk", pollTalk)
-            .remove("haltedAt")
-            .remove("haltedReason")
+        if (changed || targetChanged || clearHalt) {
+            selEdit.remove("haltedAt").remove("haltedReason")
+        }
         if (qoKey != null) {
             selEdit.putString("queueOwner", queueOwner?.trim())
             selEdit.putString("queueOwnerKey", qoKey)
@@ -288,12 +315,15 @@ internal object RecordingAccount {
     /** Called only on the main thread. Keep the old namespace on disk even on logout. */
     fun bind(ctx: Context, target: UploadTarget?, accountId: String?,
              allowGlancePoll: Boolean? = null, hasUploadToken: Boolean = false,
-             queueOwner: String? = null, instanceId: String? = null, serverId: String? = null): String {
+             queueOwner: String? = null, instanceId: String? = null, serverId: String? = null,
+             clearHalt: Boolean = true): String {
         val previous = scope(ctx)
+        val oldTarget = prefs(ctx, previous).uploadTarget()
         val next = QueueIdentity.bind(index(ctx), previous, { prefs(ctx, it) }, target, accountId,
             { key -> QueueIdentity.root(ctx.filesDir, key).exists() },
             allowGlancePoll = allowGlancePoll, hasUploadToken = hasUploadToken,
-            queueOwner = queueOwner, instanceId = instanceId, serverId = serverId) { RecorderService.detach() }
+            queueOwner = queueOwner, instanceId = instanceId, serverId = serverId,
+            clearHalt = clearHalt) { RecorderService.detach() }
         val gen = epoch(ctx)
         if (previous != next) {
             // Immediately clear the previous account's conversation content on switch/logout and
@@ -315,7 +345,8 @@ internal object RecordingAccount {
                 RecorderService.glance = true
                 RecorderService.glanceKnown = true
             }
-            RecorderService.uploader?.refresh(target)
+            val targetChanged = oldTarget?.server != target?.server || oldTarget?.token != target?.token
+            RecorderService.uploader?.refresh(target, clearHalt = targetChanged || clearHalt)
         }
         return next
     }

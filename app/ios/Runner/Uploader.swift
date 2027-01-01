@@ -25,7 +25,13 @@ final class Uploader: Thread {
   /// the queue stays, until settings saved in the app or a start clear it (Recorder "account", Recorder.upload), or
   /// UploadAnswer.haltMs on, when it tries once more.
   @Shared var haltedAt: Int64 = 0
+  @Shared var haltedReason: String? = nil
   @Shared private var pausedForSwitch = false
+  var isPausedForSwitch: Bool { pausedForSwitch }
+  private static let haltNoteCodes: Set<String> = [
+    "uploadUnauthorized", "uploadForbidden", "uploadRefused", "uploadIdentityChanged",
+  ]
+  private static let permanentHaltReasons: Set<String> = ["auth", "forbidden", "identityChanged"]
 
   init(owner: UploadQueue,
        extraQueues: @escaping () -> [(scope: String, chunks: URL, prefs: UserDefaults)] = { [] },
@@ -34,6 +40,24 @@ final class Uploader: Thread {
     self.dir = owner.chunks
     self.extraQueuesProvider = extraQueues
     self.onExtraDrained = onExtraDrained
+    super.init()
+    let persistedAt = (owner.prefs.object(forKey: "haltedAt") as? NSNumber)?.int64Value ?? 0
+    let persistedReason = owner.prefs.string(forKey: "haltedReason")
+    if persistedAt > 0 {
+      self.haltedAt = persistedAt
+      self.haltedReason = persistedReason
+      self.note = Self.noteForHaltedReason(persistedReason, pending: totalPendingCount())
+    }
+  }
+
+  private static func noteForHaltedReason(_ reason: String?, pending: Int, detail: String? = nil) -> [String: Any]? {
+    switch reason {
+    case "auth": return ["code": "uploadUnauthorized", "pending": pending]
+    case "forbidden": return ["code": "uploadForbidden", "pending": pending]
+    case "identityChanged": return ["code": "uploadIdentityChanged", "pending": pending]
+    case "refused": return ["code": "uploadRefused", "detail": detail ?? "HTTP 400"]
+    default: return nil
+    }
   }
 
   private let wake = DispatchSemaphore(value: 0)
@@ -42,13 +66,42 @@ final class Uploader: Thread {
   func pauseForSwitch() { pausedForSwitch = true }
   func resumeAfterSwitch() { pausedForSwitch = false; wake.signal() }
 
+  func pauseForReason(_ reason: String, at nowMs: Int64 = Recorder.now()) {
+    haltedAt = nowMs
+    haltedReason = reason
+    owner.prefs.set(nowMs, forKey: "haltedAt")
+    owner.prefs.set(reason, forKey: "haltedReason")
+    note = Self.noteForHaltedReason(reason, pending: totalPendingCount())
+    wake.signal()
+  }
+
   func retry() {
     haltedAt = 0
+    haltedReason = nil
     pausedForSwitch = false
     owner.prefs.removeObject(forKey: "haltedAt")
     owner.prefs.removeObject(forKey: "haltedReason")
-    if let c = note?["code"] as? String, ["uploadUnauthorized", "uploadForbidden", "uploadRefused"].contains(c) { note = nil }
+    if let c = note?["code"] as? String, Self.haltNoteCodes.contains(c) { note = nil }
     wake.signal()
+  }
+
+  @discardableResult
+  private func applyHalt(account: UploadTarget, generation gen: UInt64?, answer: UploadAnswer, code: Int, reportDevice: String) -> Bool {
+    let reason = answer == .auth ? "auth" : (answer == .forbidden ? "forbidden" : "refused")
+    guard let n = owner.withSessionLock(account, generation: gen, { () -> Int in
+      let nowMs = Recorder.now()
+      haltedAt = nowMs
+      haltedReason = reason
+      owner.prefs.set(nowMs, forKey: "haltedAt")
+      owner.prefs.set(reason, forKey: "haltedReason")
+      let pendingCount = totalPendingCount()
+      note = Self.noteForHaltedReason(reason, pending: pendingCount, detail: "HTTP \(code)")
+      return pendingCount
+    }) else { return false }
+    DeviceLog.app(reportDevice, "upload_refused", "上传被拒绝（HTTP \(code)），暂停上传，\(n) 块留在手机上；重新登录或保存设置后马上再试",
+                  level: "error", fields: ["code": code, "pieces": n], owner: owner.prefs)
+    if #available(iOS 17.0, *) { Glance.requestTick() }
+    return true
   }
 
   private func totalPendingCount() -> Int {
@@ -61,8 +114,15 @@ final class Uploader: Thread {
   static func monoMs() -> Int64 { Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1_000_000) }
 
   static func files(_ dir: URL) -> [URL] {
-    ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
-      .compactMap { f in Store.piece(f).map { (f, $0.start) } }
+    filesOrNil(dir) ?? []
+  }
+
+  /// Distinguishes an empty or absent queue directory (`[]`) from an I/O listing error (`nil`).
+  static func filesOrNil(_ dir: URL) -> [URL]? {
+    let fm = FileManager.default
+    if !fm.fileExists(atPath: dir.path) { return [] }
+    guard let listed = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return nil }
+    return listed.compactMap { f in Store.piece(f).map { (f, $0.start) } }
       .sorted { $0.1 < $1.1 }.map { $0.0 }
   }
 
@@ -83,21 +143,40 @@ final class Uploader: Thread {
       _ = wake.wait(timeout: .now() + 0.2)
       return
     }
-    let gen = owner.generation
-    guard let account = target, owner.matches(account, generation: gen) else {
+    guard let snapSession = owner.snapshot() else {
       if note?["code"] as? String != "connectionRequired" { note = ["code": "connectionRequired"] }
       Thread.sleep(forTimeInterval: 1)
       return
     }
-    if note?["code"] as? String == "connectionRequired" { note = nil }
+    let account = snapSession.target
+    let gen = snapSession.generation
+    owner.runIfCurrent(account, generation: gen) {
+      if note?["code"] as? String == "connectionRequired" { note = nil }
+    }
     owner.maintainCopies()
     let snap = CaptureUploadStore.snapshot(owner.prefs)
     let cfg = snap.config
-    if UploadAnswer.waits(haltedAt: haltedAt, now: Recorder.now(), beanWifi: UploadPath.device != nil, haltMs: cfg.refusedCooldownMs) { _ = wake.wait(timeout: .now() + 2); return }
+    if haltedAt > 0 {
+      let permanent = haltedReason.map { Self.permanentHaltReasons.contains($0) } ?? false
+      if permanent || UploadAnswer.waits(haltedAt: haltedAt, now: Recorder.now(), beanWifi: UploadPath.device != nil, haltMs: cfg.refusedCooldownMs) {
+        _ = wake.wait(timeout: .now() + 2)
+        return
+      }
+      owner.runIfCurrent(account, generation: gen) {
+        if !(haltedReason.map { Self.permanentHaltReasons.contains($0) } ?? false) {
+          haltedAt = 0
+          haltedReason = nil
+        }
+      }
+    } else if UploadPath.device != nil {
+      _ = wake.wait(timeout: .now() + 2)
+      return
+    }
     // Cross-device live-first: any device's live pieces go ahead of any device's historical offline backlog.
     let all = Uploader.files(dir)
     let primaryQ = Store.prioritizeQueue(all, holdOf: owner.hold, liveFromOf: owner.liveFrom, nowMs: Recorder.now())
     ends(primaryQ, scopePrefs: owner.prefs, account: account, generation: gen, isPrimary: true)
+    if haltedAt > 0 { return }
 
     var activeDir = dir
     var activePrefs = owner.prefs
@@ -105,12 +184,14 @@ final class Uploader: Thread {
     var q = primaryQ
     if q.isEmpty {
       for extra in extraQueuesProvider() {
-        guard owner.matches(account, generation: gen) else { return }
-        let eq = Uploader.files(extra.chunks)
+        guard owner.matches(account, generation: gen), haltedAt == 0 else { return }
+        // Distinguish directory listing I/O error (nil) from genuinely empty so we never drop an unreadable queue.
+        guard let eq = Uploader.filesOrNil(extra.chunks) else { continue }
         ends(eq, scopePrefs: extra.prefs, account: account, generation: gen, isPrimary: false)
+        if haltedAt > 0 { return }
         let stillEnds = extra.prefs.dictionaryRepresentation().keys.contains { $0.hasPrefix("end:") || $0 == "endAt" }
         if eq.isEmpty && !stillEnds {
-          onExtraDrained(extra.scope)
+          if owner.matches(account, generation: gen) { onExtraDrained(extra.scope) }
           continue
         }
         if !eq.isEmpty {
@@ -122,6 +203,7 @@ final class Uploader: Thread {
         }
       }
     }
+    if haltedAt > 0 { return }
     guard let f = q.first, let p = Store.piece(f) else { Thread.sleep(forTimeInterval: 1); return }
     let b = alone > 0 ? [f] : Store.batch(q, maxBatch: cfg.batchMax, batchGapMs: Int64(cfg.batchGapMs))
     // the hold with every upload while there is one: the server lets go when an upload comes without it
@@ -131,13 +213,14 @@ final class Uploader: Thread {
     do {
       body = try b.reduce(Data()) { $0 + (try Data(contentsOf: $1)) }
     } catch {
-      guard owner.matches(account, generation: gen) else { return }
+      guard owner.runIfCurrent(account, generation: gen, {
+        note = ["code": "uploadFailed", "detail": error.localizedDescription]
+      }) else { return }
       fails += 1
       if fails == 1 {
         failedAt = Recorder.now()
         DeviceLog.app(p.device ?? device, "upload_fail", "上传失败：\(error.localizedDescription)", level: "error", owner: owner.prefs)
       }
-      note = ["code": "uploadFailed", "detail": error.localizedDescription]
       if #available(iOS 17.0, *) { Glance.requestTick() }
       _ = wake.wait(timeout: .now() + cfg.retryDelayS(fails: fails))
       return
@@ -167,11 +250,14 @@ final class Uploader: Thread {
       }
       switch answer {
       case .ok:
+        guard owner.runIfCurrent(account, generation: gen, {
+          note = nil  // first: an archive failure in keep() below must stay visible
+          haltedAt = 0
+          haltedReason = nil
+          owner.prefs.removeObject(forKey: "haltedAt")
+          owner.prefs.removeObject(forKey: "haltedReason")
+        }) else { return }
         uploadDoneOk = true
-        note = nil  // first: an archive failure in keep() below must stay visible
-        haltedAt = 0
-        owner.prefs.removeObject(forKey: "haltedAt")
-        owner.prefs.removeObject(forKey: "haltedReason")
         okAt = Recorder.now()
         if fails > 0 {
           let s = (okAt - failedAt) / 1000
@@ -202,28 +288,20 @@ final class Uploader: Thread {
           },
           onBackoff: { backoffS = $0 }
         )
-        fails = curFails; failedAt = curFailedAt; alone = curAlone; note = curNote
+        owner.runIfCurrent(account, generation: gen) {
+          fails = curFails; failedAt = curFailedAt; alone = curAlone; note = curNote
+        }
         if #available(iOS 17.0, *) { Glance.requestTick() }
         if let backoffS { _ = wake.wait(timeout: .now() + backoffS) }
       case .auth, .forbidden, .refused:  // 401 credential expired, 403 forbidden, other 4xx refused: pieces stay
         CaptureUploadStore.onUploadNonRetryableOutcome(owner.prefs, expectedSessionGen: snap.sessionGen, expectedSignature: snap.signature)
-        haltedAt = Recorder.now()
-        let reason = answer == .auth ? "auth" : (answer == .forbidden ? "forbidden" : "refused")
-        owner.prefs.set(haltedAt, forKey: "haltedAt")
-        owner.prefs.set(reason, forKey: "haltedReason")
-        let n = totalPendingCount()
-        DeviceLog.app(p.device ?? device, "upload_refused", "上传被拒绝（HTTP \(code)），暂停上传，\(n) 块留在手机上；重新登录或保存设置后马上再试",
-                      level: "error", fields: ["code": code, "pieces": n], owner: owner.prefs)
-        switch answer {
-        case .auth: note = ["code": "uploadUnauthorized", "pending": n]
-        case .forbidden: note = ["code": "uploadForbidden", "pending": n]
-        default: note = ["code": "uploadRefused", "detail": "HTTP \(code)"]
-        }
-        if #available(iOS 17.0, *) { Glance.requestTick() }
+        applyHalt(account: account, generation: gen, answer: answer, code: code, reportDevice: p.device ?? device)
       case .retry: throw RetryableHttpError(code: code)
       }
     } catch {
-      guard owner.matches(account, generation: gen) else { return }
+      guard owner.runIfCurrent(account, generation: gen, {
+        note = ["code": "uploadFailed", "detail": error.localizedDescription]
+      }) else { return }
       let why = DeviceLog.why(error, server: account.server)
       let reportDev = p.device ?? self.device
       let countsForFallback = (error as? RetryableHttpError)?.countsForConfigFallback
@@ -243,7 +321,6 @@ final class Uploader: Thread {
         failedAt = Recorder.now()
         DeviceLog.app(reportDev, "upload_fail", "上传失败：\(why)", level: "error", owner: owner.prefs)
       }
-      note = ["code": "uploadFailed", "detail": error.localizedDescription]
       if #available(iOS 17.0, *) { Glance.requestTick() }
       let retryCfg = CaptureUploadStore.effective(owner.prefs)
       _ = wake.wait(timeout: .now() + retryCfg.retryDelayS(fails: fails))
@@ -254,10 +331,11 @@ final class Uploader: Thread {
       do {
         try b.forEach(keep); sent += b.count
       } catch {
-        guard owner.matches(account, generation: gen) else { return }
+        guard owner.runIfCurrent(account, generation: gen, {
+          note = ["code": "uploadFailed", "detail": error.localizedDescription]
+        }) else { return }
         fails += 1
         if fails == 1 { failedAt = Recorder.now() }
-        note = ["code": "uploadFailed", "detail": error.localizedDescription]
         _ = wake.wait(timeout: .now() + CaptureUploadStore.effective(owner.prefs).retryDelayS(fails: fails))
       }
     }
@@ -294,25 +372,36 @@ final class Uploader: Thread {
   }
 
   /// True: the server took it.
+  /// Shares 401/403/4xx halt classification with chunk uploads so auth/forbidden/refused never spin in a 5s retry loop.
   @discardableResult func end(_ atMs: Int64, device ble: String?, account: UploadTarget, generation gen: UInt64? = nil) -> Bool {
     do {
       let ok = gen.map { owner.matches(account, generation: $0) } ?? owner.matches(account)
       guard ok else { return false }
-      let code = try post(account, generation: gen, "/api/chunks/end?device=\(enc(ble ?? device))&t=\(atMs)", Data(), nil)
-      let stillOk = gen.map { owner.matches(account, generation: $0) } ?? owner.matches(account)
-      guard stillOk else { return false }
-      if code == 200 {
-        if note?["code"] as? String == "endFailed" { note = nil }
-      } else {
-        note = ["code": "endFailed", "detail": "HTTP \(code)"]
+      var got: Data?
+      let code = try post(account, generation: gen, "/api/chunks/end?device=\(enc(ble ?? device))&t=\(atMs)", Data(), nil, reply: { got = $0 })
+      let answer = UploadAnswer.of(code, got)
+      switch answer {
+      case .ok:
+        let accepted = owner.runIfCurrent(account, generation: gen) {
+          if note?["code"] as? String == "endFailed" { note = nil }
+        }
+        if accepted, #available(iOS 17.0, *) { Glance.requestTick() }
+        return accepted
+      case .auth, .forbidden, .refused:
+        applyHalt(account: account, generation: gen, answer: answer, code: code, reportDevice: ble ?? device)
+        return false
+      default:
+        let updated = owner.runIfCurrent(account, generation: gen) {
+          note = ["code": "endFailed", "detail": "HTTP \(code)"]
+        }
+        if updated, #available(iOS 17.0, *) { Glance.requestTick() }
+        return false
       }
-      if #available(iOS 17.0, *) { Glance.requestTick() }
-      return code == 200
     } catch {
-      let stillOk = gen.map { owner.matches(account, generation: $0) } ?? owner.matches(account)
-      guard stillOk else { return false }
-      note = ["code": "endFailed", "detail": error.localizedDescription]
-      if #available(iOS 17.0, *) { Glance.requestTick() }
+      let updated = owner.runIfCurrent(account, generation: gen) {
+        note = ["code": "endFailed", "detail": error.localizedDescription]
+      }
+      if updated, #available(iOS 17.0, *) { Glance.requestTick() }
       return false
     }
   }
@@ -320,8 +409,9 @@ final class Uploader: Thread {
   /// GET /api/coverage (BeanSync.cover()): the device's first bind and the spans [from, to) of it the server has; nil
   /// unless the server answered it (offline, an older server's 404).
   func coverage(_ device: String, _ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? {
-    let gen = owner.generation
-    guard let target, let u = URL(string: "\(target.server)/api/coverage?device=\(enc(device))&since=\(since)&until=\(until)") else { return nil }
+    guard let snapSession = owner.snapshot(),
+          let u = URL(string: "\(snapSession.target.server)/api/coverage?device=\(enc(device))&since=\(since)&until=\(until)") else { return nil }
+    let target = snapSession.target, gen = snapSession.generation
     var r = URLRequest(url: u, timeoutInterval: 10)
     r.setValue("Bearer \(target.token)", forHTTPHeaderField: "Authorization")
     var code = 0, got: Data?
@@ -345,7 +435,7 @@ final class Uploader: Thread {
       d.removeObject(forKey: "endDevice")
     }
     for k in d.dictionaryRepresentation().keys where k.hasPrefix("end:") {
-      guard owner.matches(account, generation: gen) else { return }
+      guard owner.matches(account, generation: gen), haltedAt == 0 else { return }
       let raw = String(k.dropFirst(4))
       let devOpt: String? = raw.isEmpty ? nil : raw
       let at = (d.object(forKey: k) as? NSNumber)?.int64Value ?? 0
@@ -359,6 +449,8 @@ final class Uploader: Thread {
         } else if owner.matches(account, generation: gen), (d.object(forKey: k) as? NSNumber)?.int64Value == at {
           d.removeObject(forKey: k)
         }
+      } else if haltedAt > 0 {
+        return  // 401/403/4xx halted uploads; stop retrying immediately
       } else { endDue[k] = Recorder.now() + 5000 }  // the pieces meanwhile go on
     }
   }

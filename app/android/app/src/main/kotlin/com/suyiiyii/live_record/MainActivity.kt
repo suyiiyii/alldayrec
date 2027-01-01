@@ -293,6 +293,14 @@ class MainActivity : FlutterActivity() {
                     RecorderService.uploader?.resumeAfterSwitch()
                     result.success(true)
                 }
+                "pauseUpload" -> {
+                    val reason = call.argument<String>("reason") ?: "identityChanged"
+                    val nowMs = System.currentTimeMillis()
+                    val p = RecordingAccount.prefs(this)
+                    p.edit().putLong("haltedAt", nowMs).putString("haltedReason", reason).apply()
+                    RecorderService.uploader?.pauseForReason(reason, nowMs)
+                    result.success(true)
+                }
                 "startMic" -> {
                     val account = UploadTarget.from(call.argument("server"), call.argument("token"))
                     if (account == null)
@@ -310,6 +318,7 @@ class MainActivity : FlutterActivity() {
                         queueOwner = call.argument("queueOwner"),
                         instanceId = call.argument("instanceId"),
                         serverId = call.argument("serverId"),
+                        clearHalt = false,
                     )
                     Ownership.login(this, call.argument("ownershipBearer"))
                     val i = RecordingAccount.intent(this).setAction("startMic")
@@ -360,6 +369,7 @@ class MainActivity : FlutterActivity() {
                                 queueOwner = call.argument("queueOwner"),
                                 instanceId = call.argument("instanceId"),
                                 serverId = call.argument("serverId"),
+                                clearHalt = false,
                             )
                             Ownership.login(this, call.argument("ownershipBearer"))
                         }
@@ -390,6 +400,7 @@ class MainActivity : FlutterActivity() {
                         queueOwner = call.argument("queueOwner"),
                         instanceId = call.argument("instanceId"),
                         serverId = call.argument("serverId"),
+                        clearHalt = false,
                     )
                     Ownership.login(this, call.argument("ownershipBearer"))
                     val p = RecordingAccount.prefs(this)
@@ -436,6 +447,7 @@ class MainActivity : FlutterActivity() {
                         queueOwner = call.argument("queueOwner"),
                         instanceId = call.argument("instanceId"),
                         serverId = call.argument("serverId"),
+                        clearHalt = false,
                     )
                     Ownership.login(this, call.argument("ownershipBearer"))
                     if (call.argument<String>("source") == "ble" && !Ownership.maySwitch(this))
@@ -479,9 +491,14 @@ class MainActivity : FlutterActivity() {
                         RecorderService.uploader?.retryNow()
                     }
                     val haltedAt = prefs.getLong("haltedAt", 0L)
+                    val haltedReason = prefs.getString("haltedReason", null)
                     val cooldownMs = CaptureUploadStore.effective(prefs).refusedCooldownMs
+                    val blockedByHalt = haltedAt > 0L && (
+                        haltedReason in setOf("auth", "forbidden", "identityChanged") ||
+                        System.currentTimeMillis() - haltedAt < cooldownMs
+                    )
                     if (RecorderService.foregroundApp && !RecorderService.anyActive() && RecorderService.uploader == null &&
-                        System.currentTimeMillis() - haltedAt >= cooldownMs && prefs.uploadTarget() != null)
+                        !blockedByHalt && prefs.uploadTarget() != null)
                         try { startForegroundService(RecordingAccount.intent(this).setAction("upload")) } catch (e: Exception) { Log.w("live-record", "upload: $e") }
                     result.success(null)
                 }
@@ -499,6 +516,7 @@ class MainActivity : FlutterActivity() {
                             queueOwner = call.argument("queueOwner"),
                             instanceId = call.argument("instanceId"),
                             serverId = call.argument("serverId"),
+                            clearHalt = call.argument<Boolean>("clearHalt") == true,
                         )
                     }
                     Ownership.login(this, call.argument("ownershipBearer"))

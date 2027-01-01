@@ -458,4 +458,71 @@ class RecordingAccountTest {
         assertFalse(verifyServerEd25519("not-valid", sigB64, msg))
         assertFalse(verifyServerEd25519(pubB64, sigB64 + "=", msg))
     }
+
+    @Test fun sameTokenOnDifferentServerOrDifferentOwnerNeverCrossAdopts() {
+        val state = preferences()
+        val stores = mutableMapOf<String, SharedPreferences>()
+        fun prefs(scope: String) = stores.getOrPut(scope) { preferences() }
+
+        // Alice on Server A owns legacy queue with token "shared-tok".
+        val legacyDir = File(tmp.root, "chunks").apply { mkdirs() }
+        val alicePiece = File(legacyDir, "1000.ogg").apply { writeText("alice-audio") }
+        val tokA = endpoint("shared-tok", "http://srv-a.example.invalid:8770")
+        prefs(QueueIdentity.LEGACY).edit().putString("server", tokA.server).putString("token", tokA.token).apply()
+
+        val aliceScope = QueueIdentity.bind(
+            state, QueueIdentity.LEGACY, ::prefs, tokA, accountId = null,
+            hasDirectory = { QueueIdentity.root(tmp.root, it).exists() },
+            queueOwner = "qo_alice", instanceId = "inst_a",
+        ) {}
+        assertEquals(QueueIdentity.LEGACY, aliceScope)
+
+        // 1. Same token on a DIFFERENT server (Server B) MUST strictly isolate (no adoption, no drain).
+        val tokB = endpoint("shared-tok", "http://srv-b.example.invalid:8770")
+        val srvBScope = QueueIdentity.bind(
+            state, aliceScope, ::prefs, tokB, accountId = null,
+            hasDirectory = { QueueIdentity.root(tmp.root, it).exists() },
+            queueOwner = "qo_srv_b", instanceId = "inst_b",
+        ) {}
+        assertNotEquals(aliceScope, srvBScope)
+        val qoBKey = QueueIdentity.selfOwnerKey(tokB.server, "qo_srv_b", "inst_b", null)
+        assertTrue(QueueIdentity.drainScopes(state, qoBKey, srvBScope).isEmpty())
+        assertTrue(alicePiece.exists())
+
+        // 2. Same token on the SAME server A, but DIFFERENT queue_owner (e.g. DB deleted & recreated) MUST strictly isolate.
+        val aliceBack = QueueIdentity.bind(
+            state, srvBScope, ::prefs, tokA, accountId = null,
+            hasDirectory = { QueueIdentity.root(tmp.root, it).exists() },
+            queueOwner = "qo_alice", instanceId = "inst_a",
+        ) {}
+        assertEquals(QueueIdentity.LEGACY, aliceBack)
+
+        val recreatedScope = QueueIdentity.bind(
+            state, aliceBack, ::prefs, tokA, accountId = null,
+            hasDirectory = { QueueIdentity.root(tmp.root, it).exists() },
+            queueOwner = "qo_recreated_db", instanceId = "inst_a",
+        ) {}
+        assertNotEquals(QueueIdentity.LEGACY, recreatedScope)
+        val qoRecreatedKey = QueueIdentity.selfOwnerKey(tokA.server, "qo_recreated_db", "inst_a", null)
+        assertTrue(QueueIdentity.drainScopes(state, qoRecreatedKey, recreatedScope).isEmpty())
+        assertTrue(alicePiece.exists())
+
+        // 3. Rebinding same credentials with clearHalt = false (e.g. hardware syncDevices) preserves persisted halt.
+        prefs(recreatedScope).edit().putLong("haltedAt", 12345L).putString("haltedReason", "auth").apply()
+        val sameAgain = QueueIdentity.bind(
+            state, recreatedScope, ::prefs, tokA, accountId = null,
+            hasDirectory = { QueueIdentity.root(tmp.root, it).exists() },
+            queueOwner = "qo_recreated_db", instanceId = "inst_a",
+            clearHalt = false,
+        ) {}
+        assertEquals(recreatedScope, sameAgain)
+        assertEquals(12345L, prefs(recreatedScope).getLong("haltedAt", 0L))
+        assertEquals("auth", prefs(recreatedScope).getString("haltedReason", null))
+
+        // 4. Stale removeDrainScope for a non-active ownerKey is ignored.
+        val qoAliceKey = QueueIdentity.selfOwnerKey(tokA.server, "qo_alice", "inst_a", null)!!
+        state.edit().putString("qoDrain:$qoAliceKey", "old-scope").commit()
+        QueueIdentity.removeDrainScope(state, qoAliceKey, "old-scope")
+        assertEquals(listOf("old-scope"), QueueIdentity.drainScopes(state, qoAliceKey, aliceScope))
+    }
 }

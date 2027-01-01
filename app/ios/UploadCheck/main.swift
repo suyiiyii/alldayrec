@@ -408,6 +408,37 @@ do {
     .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
   precondition(!UploadQueue.verifyServerEd25519(pubB64: otherPubB64, sigB64: sigB64, message: msg))
   precondition(!UploadQueue.verifyServerEd25519(pubB64: pubB64, sigB64: sigB64 + "=", message: msg))
+
+  // 8. P1-1: Same token on different server OR different queue_owner (e.g. recreated DB) MUST strictly isolate.
+  let sharedTokA = UploadTarget("http://lan-b.example.invalid:8770", "tok-shared")!
+  let aliceShared = qoQueues.select(sharedTokA, accountId: nil, queueOwner: "qo_alice", instanceId: "inst_home", serverId: "srv_home")
+  precondition(aliceShared.legacy)
+
+  let sharedTokOtherSrv = UploadTarget("http://lan-other.example.invalid:8770", "tok-shared")!
+  let otherSrvQueue = qoQueues.select(sharedTokOtherSrv, accountId: nil, queueOwner: "qo_other_srv", instanceId: "inst_other", serverId: "srv_other")
+  precondition(!otherSrvQueue.legacy && otherSrvQueue.chunks != flatChunks)
+  precondition(!aliceShared.refresh(from: otherSrvQueue))
+  precondition(qoQueues.drainQueues(for: otherSrvQueue).isEmpty)
+  precondition(fm.fileExists(atPath: flatFile.path))
+
+  let aliceAgain = qoQueues.select(sharedTokA, accountId: nil, queueOwner: "qo_alice", instanceId: "inst_home", serverId: "srv_home")
+  precondition(aliceAgain.legacy)
+  let recreatedDb = qoQueues.select(sharedTokA, accountId: nil, queueOwner: "qo_recreated", instanceId: "inst_home", serverId: "srv_home")
+  precondition(!recreatedDb.legacy && recreatedDb.chunks != flatChunks)
+  precondition(!aliceAgain.refresh(from: recreatedDb))
+  precondition(qoQueues.drainQueues(for: recreatedDb).isEmpty)
+  precondition(fm.fileExists(atPath: flatFile.path))
+
+  // 9. P1-6: Stale markDrainScopeFinished from an inactive ownerKey MUST NOT mutate another owner's selection.
+  if let aliceKey = aliceAgain.queueOwnerKey {
+    var rawState = qoSettings.dictionary(forKey: UploadQueues.selection) as? [String: String] ?? [:]
+    rawState["qoDrain:" + aliceKey] = "stale-hist"
+    qoSettings.set(rawState, forKey: UploadQueues.selection)
+    qoQueues.markDrainScopeFinished("stale-hist", ownerKey: aliceKey)  // recreatedDb is active, not aliceKey
+    precondition(qoQueues.drainScopes(ownerKey: aliceKey, activeScope: "legacy") == ["stale-hist"])
+  }
+  qoSettings.removePersistentDomain(forName: qoSuite + "." + otherSrvQueue.key)
+  qoSettings.removePersistentDomain(forName: qoSuite + "." + recreatedDb.key)
 }
 
 print("uploadcheck ok")

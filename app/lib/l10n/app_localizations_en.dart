@@ -559,6 +559,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get recordingUploading => 'Recording, uploading as it goes';
 
   @override
+  String get recordingUploadsPaused =>
+      'Recording continues. Uploads are paused.';
+
+  @override
+  String get uploadsPausedChip => 'Uploads paused';
+
+  @override
   String get uploading => 'Uploading';
 
   @override
@@ -1582,16 +1589,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get noteUploadUnauthorized =>
-      'Sign-in expired and uploads are paused. Sign in to the same account to continue uploading; unsent recordings stay on this phone.';
+      'Uploads are paused. Unsent recordings stay on this phone. Sign in to the same account to continue.';
 
   @override
   String get noteUploadUnauthorizedManaged =>
-      'Sign-in expired and uploads are paused. Sign in to the same account to continue uploading; unsent recordings stay on this phone.';
-
-  @override
-  String noteUploadUnauthorizedPending(Object count) {
-    return 'Uploads paused. $count recordings are still on this phone. Sign in to the same account to continue uploading.';
-  }
+      'Uploads are paused. Unsent recordings stay on this phone. Sign in to the same account to continue.';
 
   @override
   String get reSignInAction => 'Sign in again';
@@ -1606,6 +1608,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get reSignInInvalidCredential =>
       'Sign-in could not be verified. Please scan the code again or check your connection details; unsent recordings remain on this phone.';
+
+  @override
+  String get reSignInRetryLater =>
+      'Could not verify sign-in right now. Please try again later; unsent recordings stay on this phone.';
 
   @override
   String noteEndFailed(Object detail) {

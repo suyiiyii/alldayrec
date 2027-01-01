@@ -1022,6 +1022,18 @@ abstract class AppLocalizations {
   /// **'录音中，边录边传'**
   String get recordingUploading;
 
+  /// No description provided for @recordingUploadsPaused.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音中，上传已暂停'**
+  String get recordingUploadsPaused;
+
+  /// No description provided for @uploadsPausedChip.
+  ///
+  /// In zh, this message translates to:
+  /// **'上传已暂停'**
+  String get uploadsPausedChip;
+
   /// No description provided for @uploading.
   ///
   /// In zh, this message translates to:
@@ -2705,20 +2717,14 @@ abstract class AppLocalizations {
   /// No description provided for @noteUploadUnauthorized.
   ///
   /// In zh, this message translates to:
-  /// **'登录已失效，上传已暂停。重新登录原账号后继续上传，未上传的录音仍保存在手机上'**
+  /// **'上传已暂停，未上传的录音仍保存在手机上。请重新登录原账号后继续上传。'**
   String get noteUploadUnauthorized;
 
   /// No description provided for @noteUploadUnauthorizedManaged.
   ///
   /// In zh, this message translates to:
-  /// **'登录已失效，上传已暂停。重新登录原账号后继续上传，未上传的录音仍保存在手机上'**
+  /// **'上传已暂停，未上传的录音仍保存在手机上。请重新登录原账号后继续上传。'**
   String get noteUploadUnauthorizedManaged;
-
-  /// No description provided for @noteUploadUnauthorizedPending.
-  ///
-  /// In zh, this message translates to:
-  /// **'上传已暂停，仍有 {count} 段录音在这台手机上。重新登录原账号后继续上传'**
-  String noteUploadUnauthorizedPending(Object count);
 
   /// No description provided for @reSignInAction.
   ///
@@ -2743,6 +2749,12 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'登录验证未通过，请重新扫码或核对连接信息；未上传的录音仍保存在手机上'**
   String get reSignInInvalidCredential;
+
+  /// No description provided for @reSignInRetryLater.
+  ///
+  /// In zh, this message translates to:
+  /// **'暂时无法验证登录，请稍后重试；未上传的录音仍保存在手机上'**
+  String get reSignInRetryLater;
 
   /// No description provided for @noteEndFailed.
   ///

@@ -284,17 +284,24 @@ class RecorderService : Service() {
                 else -> "both"
             }
 
-            val persistedNote = if (uploader == null && prefs != null && prefs.getLong("haltedAt", 0L) > 0L) {
+            val persistedHalted = prefs?.getLong("haltedAt", 0L) ?: 0L
+            val haltedAtVal = uploader?.haltedAt ?: persistedHalted
+            val isUploadPaused = haltedAtVal > 0L || (uploader?.isPausedForSwitch == true)
+            val persistedNote = if (uploader?.note == null && prefs != null && persistedHalted > 0L) {
                 when (prefs.getString("haltedReason", null)) {
                     "auth" -> say("uploadUnauthorized", "pending" to q.size)
                     "forbidden" -> say("uploadForbidden", "pending" to q.size)
+                    "identityChanged" -> say("uploadIdentityChanged", "pending" to q.size)
+                    "refused" -> say("uploadRefused")
                     else -> null
                 }
             } else null
 
             return mapOf(
                 "running" to running,
-                "uploading" to (uploader != null),
+                "uploading" to (uploader != null && !isUploadPaused),
+                "uploadPaused" to isUploadPaused,
+                "uploadHaltedAt" to haltedAtVal,
                 "files" to slicer?.files,
                 "slice" to (slicer?.sliceS() ?: if (running) sliceS() else null),
                 "micQuietMs" to slicer?.input?.quietMs,
@@ -479,7 +486,7 @@ class RecorderService : Service() {
             }
 
             val uploadStalled = noteCode in setOf(
-                "uploadFailed", "uploadUnauthorized", "uploadForbidden", "uploadRefused", "rejected", "endFailed", "archiveFailed",
+                "uploadFailed", "uploadUnauthorized", "uploadForbidden", "uploadIdentityChanged", "uploadRefused", "rejected", "endFailed", "archiveFailed",
             ) || phoneBacklog
 
             // Build concise issue line for the second line when a conversation summary is active.
@@ -781,8 +788,6 @@ class RecorderService : Service() {
 
         if (action == "startMic") {
             applySlicesFromIntent(prefs, intent)
-            uploader?.refresh(account)
-            prefs.edit().remove("haltedAt").apply()
             val wantBle = BoundDeviceStore.list(prefs).any { it.enabled } && hasBlePermission()
             val fgError = promoteForegroundForState(wantMic = true, wantBle = wantBle)
             if (fgError != null) {
@@ -806,8 +811,6 @@ class RecorderService : Service() {
 
         if (action == "syncDevices") {
             applySlicesFromIntent(prefs, intent)
-            uploader?.refresh(account)
-            prefs.edit().remove("haltedAt").apply()
             val wantMic = slicer != null
             val enabledDevices = BoundDeviceStore.list(prefs).filter { it.enabled }
             val wantBle = enabledDevices.isNotEmpty() && hasBlePermission()
@@ -866,8 +869,10 @@ class RecorderService : Service() {
                         intent.getIntExtra("background", bgS),
                         intent.getIntExtra("screenOff", offS),
                     )
-                    uploader?.refresh(account)  // a start tries a refused queue again
-                    prefs.edit().remove("haltedAt").apply()
+                    if (prefs.getString("haltedReason", null) !in setOf("auth", "forbidden", "identityChanged")) {
+                        uploader?.refresh(account)  // a start tries a refused queue again
+                        prefs.edit().remove("haltedAt").remove("haltedReason").apply()
+                    }
                 }
             }
         }
@@ -1020,7 +1025,13 @@ class RecorderService : Service() {
                     Uploader.queue(ed).isNotEmpty() || ep.all.keys.any { it.startsWith("end:") }
                 }
         }
-        if (prefs.uploadTarget() == null || !left()) { finishUnusedStart(startId); return }
+        val haltedAt = prefs.getLong("haltedAt", 0L)
+        val haltedReason = prefs.getString("haltedReason", null)
+        val blockedByHalt = haltedAt > 0L && (
+            haltedReason in setOf("auth", "forbidden", "identityChanged") ||
+            System.currentTimeMillis() - haltedAt < CaptureUploadStore.effective(prefs).refusedCooldownMs
+        )
+        if (prefs.uploadTarget() == null || !left() || blockedByHalt) { finishUnusedStart(startId); return }
         try { foreground(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) } catch (e: Exception) {  // Android 15+: the day's 6 h used up
             DeviceLog.app(DeviceLog.mine(), "upload_fgs_refused", "系统不让再开后台上传（${e.message}），" +
                 "${Uploader.queue(dir).size} 块留在手机上，打开 App 后继续", "warn")

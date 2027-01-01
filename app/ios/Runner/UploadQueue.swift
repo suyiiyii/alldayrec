@@ -22,11 +22,17 @@ final class UploadQueue {
   let prefs: UserDefaults
   let chunks: URL
   let legacy: Bool
-  @Shared private(set) var target: UploadTarget?
-  @Shared private(set) var accountId: String?
-  @Shared private(set) var queueOwnerKey: String?
-  @Shared private(set) var generation: UInt64 = 0
+  private let sessionLock = NSRecursiveLock()
+  private var _target: UploadTarget?
+  private var _accountId: String?
+  private var _queueOwnerKey: String?
+  private var _generation: UInt64 = 0
   private var owner: String
+
+  var target: UploadTarget? { sessionLock.withLock { _target } }
+  var accountId: String? { sessionLock.withLock { _accountId } }
+  var queueOwnerKey: String? { sessionLock.withLock { _queueOwnerKey } }
+  var generation: UInt64 { sessionLock.withLock { _generation } }
 
   fileprivate init(key: String, owner: String, accountId: String?, queueOwnerKey: String?, target: UploadTarget?,
                    root: URL, legacy: Bool, prefs: UserDefaults) {
@@ -36,9 +42,9 @@ final class UploadQueue {
     self.support = root
     self.prefs = prefs
     self.chunks = root.appendingPathComponent("chunks", isDirectory: true)
-    self.target = target
-    self.accountId = accountId
-    self.queueOwnerKey = queueOwnerKey
+    self._target = target
+    self._accountId = accountId
+    self._queueOwnerKey = queueOwnerKey
     if target != nil {
       try? FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true)
       // Resolve the policy before a background resume or an upload can create the first archive.
@@ -46,30 +52,68 @@ final class UploadQueue {
     }
   }
 
+  /// Atomically reads the active target and session generation so a concurrent switch cannot tear them.
+  func snapshot() -> (target: UploadTarget, generation: UInt64)? {
+    sessionLock.withLock {
+      guard let t = _target else { return nil }
+      return (t, _generation)
+    }
+  }
+
+  /// Executes `body` only while `expected` and `expectedGen` remain the live session under `sessionLock`.
+  /// Prevents late responses from an older session from overwriting state in a newer session.
+  @discardableResult
+  func withSessionLock<T>(_ expected: UploadTarget, generation expectedGen: UInt64?, _ body: () -> T) -> T? {
+    sessionLock.withLock {
+      guard _target == expected else { return nil }
+      if let expectedGen, _generation != expectedGen { return nil }
+      return body()
+    }
+  }
+
+  /// Void specialization returning `Bool` to avoid generic inference ambiguity with multi-statement closures.
+  @discardableResult
+  func runIfCurrent(_ expected: UploadTarget, generation expectedGen: UInt64?, _ body: () -> Void) -> Bool {
+    sessionLock.withLock {
+      guard _target == expected else { return false }
+      if let expectedGen, _generation != expectedGen { return false }
+      body()
+      return true
+    }
+  }
+
   /// The same principal (managed accountId or self-hosted queueOwner) can renew credentials without interrupting capture.
-  /// An existing legacy/token queue may acquire its first stable owner only on an exact credential match.
+  /// An existing legacy/token queue may acquire its first stable owner only on an exact server+token match.
   func refresh(from next: UploadQueue) -> Bool {
-    guard key == next.key, let nextTarget = next.target, let previous = target else { return false }
-    let sameOwner = owner == next.owner
-    let legacyAdopt = legacy && previous == nextTarget
-    let selfAdopt = accountId == nil && next.accountId == nil &&
-      (previous.token == nextTarget.token || (queueOwnerKey != nil && queueOwnerKey == next.queueOwnerKey))
-    guard sameOwner || legacyAdopt || selfAdopt else { return false }
-    owner = next.owner
-    accountId = next.accountId
-    queueOwnerKey = next.queueOwnerKey
-    target = nextTarget
-    generation &+= 1
-    return true
+    sessionLock.withLock {
+      guard key == next.key, let nextTarget = next.target, let previous = _target else { return false }
+      let sameOwner = owner == next.owner
+      let legacyAdopt = legacy && previous == nextTarget
+      let selfAdopt = _accountId == nil && next.accountId == nil && (
+        (_queueOwnerKey != nil && _queueOwnerKey == next.queueOwnerKey) ||
+        (_queueOwnerKey == nil && previous.server == nextTarget.server && previous.token == nextTarget.token)
+      )
+      guard sameOwner || legacyAdopt || selfAdopt else { return false }
+      owner = next.owner
+      _accountId = next.accountId
+      _queueOwnerKey = next.queueOwnerKey
+      _target = nextTarget
+      _generation &+= 1
+      return true
+    }
   }
 
   func revoke() {
-    target = nil
-    generation &+= 1
+    sessionLock.withLock {
+      _target = nil
+      _generation &+= 1
+    }
   }
-  func matches(_ snapshot: UploadTarget) -> Bool { target == snapshot }
+  func matches(_ snapshot: UploadTarget) -> Bool {
+    sessionLock.withLock { _target == snapshot }
+  }
   func matches(_ snapshot: UploadTarget, generation expected: UInt64) -> Bool {
-    target == snapshot && generation == expected
+    sessionLock.withLock { _target == snapshot && _generation == expected }
   }
 
   /// Verify an unpadded base64url Ed25519 signature over `message` using `pubB64` (CryptoKit + RFC 8032 point checks).
@@ -183,6 +227,20 @@ struct UploadQueues {
   let settings: UserDefaults
   let suite: String
   static let selection = "uploadSelectionV1"
+  private static let selectionLock = NSRecursiveLock()
+
+  private static func claimedByOtherOwner(_ state: [String: String], scope: String, qoKey: String) -> Bool {
+    guard !scope.isEmpty, scope != "signed-out" else { return false }
+    for (k, v) in state {
+      if k.hasPrefix("qo:") && k != "qo:" + qoKey && v == scope { return true }
+      if k.hasPrefix("qoDrain:") && k != "qoDrain:" + qoKey {
+        if v.split(separator: ",").contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == scope }) {
+          return true
+        }
+      }
+    }
+    return false
+  }
 
   // Distinguish a token that happens to equal a user id. Server paths are significant.
   static func identity(_ target: UploadTarget, accountId: String?) -> String {
@@ -222,12 +280,14 @@ struct UploadQueues {
   }
 
   func drainScopes(ownerKey: String?, activeScope: String) -> [String] {
-    guard let ownerKey, !ownerKey.isEmpty,
-          let state = settings.dictionary(forKey: Self.selection) as? [String: String],
-          let raw = state["qoDrain:" + ownerKey] else { return [] }
-    var seen = Set<String>()
-    return raw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty && $0 != "signed-out" && $0 != activeScope && seen.insert($0).inserted }
+    Self.selectionLock.withLock {
+      guard let ownerKey, !ownerKey.isEmpty,
+            let state = settings.dictionary(forKey: Self.selection) as? [String: String],
+            let raw = state["qoDrain:" + ownerKey] else { return [] }
+      var seen = Set<String>()
+      return raw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty && $0 != "signed-out" && $0 != activeScope && seen.insert($0).inserted }
+    }
   }
 
   func drainQueues(for active: UploadQueue) -> [(scope: String, chunks: URL, prefs: UserDefaults)] {
@@ -240,115 +300,132 @@ struct UploadQueues {
   }
 
   func markDrainScopeFinished(_ finishedScope: String, ownerKey: String?) {
-    guard let ownerKey, !ownerKey.isEmpty,
-          var state = settings.dictionary(forKey: Self.selection) as? [String: String],
-          let raw = state["qoDrain:" + ownerKey] else { return }
-    let remaining = raw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty && $0 != finishedScope }
-    if remaining.isEmpty { state.removeValue(forKey: "qoDrain:" + ownerKey) }
-    else { state["qoDrain:" + ownerKey] = remaining.joined(separator: ",") }
-    settings.set(state, forKey: Self.selection)
+    Self.selectionLock.withLock {
+      guard let ownerKey, !ownerKey.isEmpty,
+            var state = settings.dictionary(forKey: Self.selection) as? [String: String],
+            state["qoActiveKey"] == ownerKey,
+            let raw = state["qoDrain:" + ownerKey] else { return }
+      let remaining = raw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty && $0 != finishedScope }
+      if remaining.isEmpty { state.removeValue(forKey: "qoDrain:" + ownerKey) }
+      else { state["qoDrain:" + ownerKey] = remaining.joined(separator: ",") }
+      settings.set(state, forKey: Self.selection)
+    }
   }
 
   func restore() -> UploadQueue {
-    if let saved = settings.dictionary(forKey: Self.selection) as? [String: String] {
-      return open(saved)
+    Self.selectionLock.withLock {
+      if let saved = settings.dictionary(forKey: Self.selection) as? [String: String] {
+        return open(saved)
+      }
+      // Upgrades only. Never infer ownership from the *next* login when there were no
+      // usable old credentials. No rename, deletion or scan of the original directory.
+      var first: [String: String] = [:]
+      if settings.object(forKey: Self.selection) == nil,
+         let prior = UploadTarget(settings.string(forKey: "server"), settings.string(forKey: "token")) {
+        let proof = Self.identity(prior, accountId: nil)
+        first = ["server": prior.server, "token": prior.token, "legacyOwner": proof, "legacyProof": proof]
+      }
+      settings.set(first, forKey: Self.selection)
+      settings.removeObject(forKey: "server")
+      settings.removeObject(forKey: "token")
+      return open(first)
     }
-    // Upgrades only. Never infer ownership from the *next* login when there were no
-    // usable old credentials. No rename, deletion or scan of the original directory.
-    var first: [String: String] = [:]
-    if settings.object(forKey: Self.selection) == nil,
-       let prior = UploadTarget(settings.string(forKey: "server"), settings.string(forKey: "token")) {
-      let proof = Self.identity(prior, accountId: nil)
-      first = ["server": prior.server, "token": prior.token, "legacyOwner": proof, "legacyProof": proof]
-    }
-    settings.set(first, forKey: Self.selection)
-    settings.removeObject(forKey: "server")
-    settings.removeObject(forKey: "token")
-    return open(first)
   }
 
   // After proof, associate the destination digest with the existing directory.
   // Keep the old selection live until Flutter commits its address and rebinds.
   func rememberMove(from: String?, to: String?) -> Bool {
-    guard var state = settings.dictionary(forKey: Self.selection) as? [String: String],
-          state["accountId"] == nil, state["server"] == from,
-          let old = UploadTarget(from, state["token"]), let next = UploadTarget(to, state["token"]) else { return false }
-    let owner = Self.identity(old, accountId: nil)
-    let resolved = state["qoActiveScope"] ?? state["move:" + owner] ?? owner
-    state["move:" + Self.identity(next, accountId: nil)] = resolved == "legacy" ? (state["legacyOwner"] ?? owner) : resolved
-    settings.set(state, forKey: Self.selection)
-    return true
+    Self.selectionLock.withLock {
+      guard var state = settings.dictionary(forKey: Self.selection) as? [String: String],
+            state["accountId"] == nil, state["server"] == from,
+            let old = UploadTarget(from, state["token"]), let next = UploadTarget(to, state["token"]) else { return false }
+      let owner = Self.identity(old, accountId: nil)
+      let resolved = state["qoActiveScope"] ?? state["move:" + owner] ?? owner
+      state["move:" + Self.identity(next, accountId: nil)] = resolved == "legacy" ? (state["legacyOwner"] ?? owner) : resolved
+      settings.set(state, forKey: Self.selection)
+      return true
+    }
   }
 
   func select(_ target: UploadTarget?, accountId: String?,
               queueOwner: String? = nil, instanceId: String? = nil, serverId: String? = nil) -> UploadQueue {
-    var state = settings.dictionary(forKey: Self.selection) as? [String: String] ?? [:]
-    let previousTarget = UploadTarget(state["server"], state["token"])
-    let previousScope = previousTarget != nil ? open(state).key : "signed-out"
+    Self.selectionLock.withLock {
+      var state = settings.dictionary(forKey: Self.selection) as? [String: String] ?? [:]
+      let previousTarget = UploadTarget(state["server"], state["token"])
+      let previousScope = previousTarget != nil ? open(state).key : "signed-out"
 
-    state["server"] = target?.server
-    state["token"] = target?.token
-    let id = accountId.flatMap { $0.isEmpty ? nil : $0 }
-    state["accountId"] = target == nil ? nil : id
-    if let target, let id, state["legacyProof"] == Self.identity(target, accountId: nil) {
-      let owner = Self.identity(target, accountId: id)
-      // If this account already has a separate queue it must never be shadowed.
-      if !FileManager.default.fileExists(atPath: folder(owner).path) {
-        state["legacyOwner"] = owner
-        state["legacyProof"] = nil
-      }
-    }
-
-    if let target, id == nil,
-       let qoKey = Self.selfOwnerKey(server: target.server, queueOwner: queueOwner, instanceId: instanceId, serverId: serverId) {
-      let tokenDigest = Self.identity(target, accountId: nil)
-      let moveAlias = state["move:" + tokenDigest]
-      let baseOwner = moveAlias ?? tokenDigest
-      let baseScope = baseOwner == state["legacyOwner"] ? "legacy" : baseOwner
-      let sameValidCredential = previousTarget != nil && previousTarget!.token == target.token
-
-      func appendDrain(_ candidate: String, primary: String) {
-        guard !candidate.isEmpty, candidate != "signed-out", candidate != primary else { return }
-        var items = (state["qoDrain:" + qoKey] ?? "")
-          .split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-          .filter { !$0.isEmpty && $0 != primary }
-        if !items.contains(candidate) { items.append(candidate) }
-        state["qoDrain:" + qoKey] = items.joined(separator: ",")
+      state["server"] = target?.server
+      state["token"] = target?.token
+      let id = accountId.flatMap { $0.isEmpty ? nil : $0 }
+      state["accountId"] = target == nil ? nil : id
+      if let target, let id, state["legacyProof"] == Self.identity(target, accountId: nil) {
+        let owner = Self.identity(target, accountId: id)
+        // If this account already has a separate queue it must never be shadowed.
+        if !FileManager.default.fileExists(atPath: folder(owner).path) {
+          state["legacyOwner"] = owner
+          state["legacyProof"] = nil
+        }
       }
 
-      if let existingPrimary = state["qo:" + qoKey] {
-        if sameValidCredential && previousScope != existingPrimary {
-          appendDrain(previousScope, primary: existingPrimary)
+      if let target, id == nil,
+         let qoKey = Self.selfOwnerKey(server: target.server, queueOwner: queueOwner, instanceId: instanceId, serverId: serverId) {
+        let tokenDigest = Self.identity(target, accountId: nil)
+        let moveAlias = state["move:" + tokenDigest]
+        let baseOwner = moveAlias ?? tokenDigest
+        let baseScope = baseOwner == state["legacyOwner"] ? "legacy" : baseOwner
+        // Only treat the previous scope as the same credential when BOTH server and token match
+        // AND the scope has not already been claimed by another queueOwner.
+        let sameValidCredential = previousTarget != nil &&
+          previousTarget!.server == target.server &&
+          previousTarget!.token == target.token
+        let prevAdoptable = sameValidCredential && !Self.claimedByOtherOwner(state, scope: previousScope, qoKey: qoKey)
+        let baseClaimedByOther = Self.claimedByOtherOwner(state, scope: baseScope, qoKey: qoKey)
+        let baseExists = baseScope == "legacy" || FileManager.default.fileExists(atPath: folder(baseScope).path)
+
+        func appendDrain(_ candidate: String, primary: String) {
+          guard !candidate.isEmpty, candidate != "signed-out", candidate != primary,
+                !Self.claimedByOtherOwner(state, scope: candidate, qoKey: qoKey) else { return }
+          var items = (state["qoDrain:" + qoKey] ?? "")
+            .split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0 != primary }
+          if !items.contains(candidate) { items.append(candidate) }
+          state["qoDrain:" + qoKey] = items.joined(separator: ",")
         }
-        if sameValidCredential && baseScope != existingPrimary &&
-            (baseScope == "legacy" || FileManager.default.fileExists(atPath: folder(baseScope).path)) {
-          appendDrain(baseScope, primary: existingPrimary)
-        }
-        state["qoActiveKey"] = qoKey
-        state["qoActiveScope"] = existingPrimary
-      } else {
-        let adopted: String
-        if sameValidCredential && previousScope != "signed-out" {
-          adopted = previousScope
-        } else if moveAlias != nil {
-          adopted = baseScope
-        } else if baseScope == "legacy" || FileManager.default.fileExists(atPath: folder(baseScope).path) {
-          adopted = baseScope
+
+        if let existingPrimary = state["qo:" + qoKey] {
+          if prevAdoptable && previousScope != existingPrimary {
+            appendDrain(previousScope, primary: existingPrimary)
+          }
+          if (sameValidCredential || moveAlias != nil) && !baseClaimedByOther &&
+              baseScope != existingPrimary && baseExists {
+            appendDrain(baseScope, primary: existingPrimary)
+          }
+          state["qoActiveKey"] = qoKey
+          state["qoActiveScope"] = existingPrimary
         } else {
-          adopted = qoKey
+          let adopted: String
+          if prevAdoptable && previousScope != "signed-out" {
+            adopted = previousScope
+          } else if moveAlias != nil && !baseClaimedByOther {
+            adopted = baseScope
+          } else if baseExists && !baseClaimedByOther {
+            adopted = baseScope
+          } else {
+            adopted = qoKey
+          }
+          state["qo:" + qoKey] = adopted
+          state["qoActiveKey"] = qoKey
+          state["qoActiveScope"] = adopted
         }
-        state["qo:" + qoKey] = adopted
-        state["qoActiveKey"] = qoKey
-        state["qoActiveScope"] = adopted
+      } else {
+        state.removeValue(forKey: "qoActiveKey")
+        state.removeValue(forKey: "qoActiveScope")
       }
-    } else {
-      state.removeValue(forKey: "qoActiveKey")
-      state.removeValue(forKey: "qoActiveScope")
-    }
 
-    settings.set(state, forKey: Self.selection)
-    return open(state)
+      settings.set(state, forKey: Self.selection)
+      return open(state)
+    }
   }
 
   private func folder(_ key: String) -> URL {

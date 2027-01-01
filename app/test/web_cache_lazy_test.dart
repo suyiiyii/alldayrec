@@ -439,9 +439,21 @@ void main() {
   });
 
   testWidgets('switching account clears cache, cookies, localStorage and snapshots; non-account save does not', (tester) async {
+    final prevHttp = HttpOverrides.current;
+    HttpOverrides.global = null;
+    final srv = await tester.runAsync(() => HttpServer.bind(InternetAddress.loopbackIPv4, 0));
+    srv!.listen((req) async {
+      req.response.statusCode = 200;
+      req.response.write('{"slice":{"foreground":1,"background":20,"screenOff":60}}');
+      await req.response.close();
+    });
+    addTearDown(() async {
+      await srv.close(force: true);
+      HttpOverrides.global = prevHttp;
+    });
     final views = RecordingWebViews();
     WebViewPlatform.instance = views;
-    SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'token': 'tok-a'});
+    SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:${srv.port}', 'token': 'tok-a'});
     _mockRecorder(tester);
 
     await tester.pumpWidget(const MaterialApp(
@@ -450,6 +462,7 @@ void main() {
       supportedLocales: AppLocalizations.supportedLocales,
       locale: Locale('en'),
     ));
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     expect(views.loadedUris.length, 1);
@@ -466,7 +479,10 @@ void main() {
       await tester.ensureVisible(find.widgetWithText(FilledButton, 'Connect'));
       await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 600));
+      for (var i = 0; i < 10; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
+        await tester.pump(const Duration(milliseconds: 60));
+      }
       // Dismiss the floating snack bar so the bottom NavigationBar is unobstructed for the next tap
       await tester.pump(const Duration(seconds: 5));
     }

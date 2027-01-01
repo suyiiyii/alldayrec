@@ -187,6 +187,13 @@ class Recorder {
       // Test hosts without native switch hook.
     }
   }
+  static Future<void> pauseUpload({String reason = 'identityChanged'}) async {
+    try {
+      await _ch.invokeMethod<void>('pauseUpload', {'reason': reason});
+    } on MissingPluginException {
+      // Test hosts without native pauseUpload hook.
+    }
+  }
   static Future<void> slices(Map<String, int> slices) => _ch.invokeMethod('slices', slices);  // a running recorder takes them at once
   /// Persists server-delivered `capture_upload` parameters in native storage (null/empty restores defaults).
   static Future<Map?> captureUpload(Map<String, dynamic>? config, {required int requestedAtMs}) async {
@@ -225,6 +232,7 @@ class Recorder {
     String? instanceId,
     String? serverId,
     bool? pollTalk,
+    bool clearHalt = false,
   }) {
     final separated = uploadToken?.trim() ?? '';
     final effective = separated.isNotEmpty || accountId != null ? separated : token;
@@ -239,6 +247,7 @@ class Recorder {
       if (selfHosted && instanceId != null && instanceId.isNotEmpty) 'instanceId': instanceId,
       if (selfHosted && serverId != null && serverId.isNotEmpty) 'serverId': serverId,
       if (pollTalk != null) 'pollTalk': pollTalk && selfHosted,
+      if (clearHalt) 'clearHalt': true,
     });
   }
   static Future<void> foreground(bool on) => _ch.invokeMethod('foreground', {'on': on});

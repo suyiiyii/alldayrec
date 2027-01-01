@@ -599,10 +599,13 @@ String nativeText(BuildContext context, Object? v, {bool managed = false}) {
     'uploadFailed' => l.noteUploadFailed(detail),
     'uploadRefused' => l.noteUploadRefused,
     'uploadForbidden' => l.noteUploadForbidden,
-    'uploadUnauthorized' => ((v['pending'] as num?)?.toInt() ?? 0) > 0
-        ? l.noteUploadUnauthorizedPending((v['pending'] as num).toInt())
-        : (managed ? l.noteUploadUnauthorizedManaged : l.noteUploadUnauthorized),
-    'endFailed' => l.noteEndFailed(detail),
+    'uploadIdentityChanged' => l.identityChangedBanner,
+    'uploadUnauthorized' => managed ? l.noteUploadUnauthorizedManaged : l.noteUploadUnauthorized,
+    'endFailed' => detail.contains('401')
+        ? (managed ? l.noteUploadUnauthorizedManaged : l.noteUploadUnauthorized)
+        : detail.contains('403')
+            ? l.noteUploadForbidden
+            : l.noteEndFailed(detail),
     'archiveFailed' => l.noteArchiveFailed(detail),
     'killed' => l.noteKilled(v['count']),
     'interrupted' => l.micInterrupted(time('at')),
@@ -676,45 +679,61 @@ class UploadAuthPausedBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final note = status['note'];
-    final authPaused = note is Map && note['code'] == 'uploadUnauthorized';
-    if (!authPaused && !identityMismatch) return const SizedBox.shrink();
+    final noteCode = note is Map ? note['code'] as String? : null;
+    final authPaused = noteCode == 'uploadUnauthorized';
+    final mismatch = identityMismatch || noteCode == 'uploadIdentityChanged';
+    if (!authPaused && !mismatch) return const SizedBox.shrink();
     final l = AppLocalizations.of(context);
     final cs = Theme.of(context).colorScheme;
     final notePending = note is Map ? (note['pending'] as num?)?.toInt() ?? 0 : 0;
     final statusPending = (status['pending'] as num?)?.toInt() ?? 0;
     final pending = statusPending > 0 ? statusPending : notePending;
-    final text = identityMismatch
-        ? l.identityChangedBanner
-        : pending > 0
-            ? l.noteUploadUnauthorizedPending(pending)
-            : l.noteUploadUnauthorized;
+    final text = mismatch ? l.identityChangedBanner : l.noteUploadUnauthorized;
     return Material(
       key: const Key('upload_auth_paused_banner'),
       color: cs.errorContainer,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.cloud_off_rounded, color: cs.onErrorContainer, size: 20),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                text,
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(color: cs.onErrorContainer),
-              ),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Icon(Icons.cloud_off_rounded, color: cs.onErrorContainer, size: 20),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    text,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(color: cs.onErrorContainer),
+                  ),
+                ),
+              ],
             ),
-            if (pending > 0 && onViewPending != null)
-              TextButton(
-                key: const Key('upload_auth_view_pending'),
-                onPressed: onViewPending,
-                style: TextButton.styleFrom(foregroundColor: cs.onErrorContainer),
-                child: Text(l.viewPendingAction),
-              ),
-            FilledButton.tonal(
-              key: const Key('upload_auth_resign_in'),
-              onPressed: onReSignIn,
-              child: Text(l.reSignInAction),
+            const SizedBox(height: 8),
+            Wrap(
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                if (pending > 0 && onViewPending != null)
+                  TextButton(
+                    key: const Key('upload_auth_view_pending'),
+                    onPressed: onViewPending,
+                    style: TextButton.styleFrom(foregroundColor: cs.onErrorContainer),
+                    child: Text(l.viewPendingAction),
+                  ),
+                FilledButton.tonal(
+                  key: const Key('upload_auth_resign_in'),
+                  onPressed: onReSignIn,
+                  child: Text(l.reSignInAction),
+                ),
+              ],
             ),
           ],
         ),

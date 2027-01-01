@@ -546,6 +546,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get recordingUploading => '录音中，边录边传';
 
   @override
+  String get recordingUploadsPaused => '录音中，上传已暂停';
+
+  @override
+  String get uploadsPausedChip => '上传已暂停';
+
+  @override
   String get uploading => '正在上传';
 
   @override
@@ -1502,16 +1508,11 @@ class AppLocalizationsZh extends AppLocalizations {
   String get noteUploadForbidden => '当前账号没有上传权限，上传已暂停；未上传的录音仍保存在手机上';
 
   @override
-  String get noteUploadUnauthorized => '登录已失效，上传已暂停。重新登录原账号后继续上传，未上传的录音仍保存在手机上';
+  String get noteUploadUnauthorized => '上传已暂停，未上传的录音仍保存在手机上。请重新登录原账号后继续上传。';
 
   @override
   String get noteUploadUnauthorizedManaged =>
-      '登录已失效，上传已暂停。重新登录原账号后继续上传，未上传的录音仍保存在手机上';
-
-  @override
-  String noteUploadUnauthorizedPending(Object count) {
-    return '上传已暂停，仍有 $count 段录音在这台手机上。重新登录原账号后继续上传';
-  }
+      '上传已暂停，未上传的录音仍保存在手机上。请重新登录原账号后继续上传。';
 
   @override
   String get reSignInAction => '重新登录';
@@ -1525,6 +1526,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get reSignInInvalidCredential => '登录验证未通过，请重新扫码或核对连接信息；未上传的录音仍保存在手机上';
+
+  @override
+  String get reSignInRetryLater => '暂时无法验证登录，请稍后重试；未上传的录音仍保存在手机上';
 
   @override
   String noteEndFailed(Object detail) {

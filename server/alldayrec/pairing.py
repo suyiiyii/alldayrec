@@ -149,14 +149,16 @@ async def poll(request: Request, request_id: str):
         return reply(status="pending", expires_in=entry.remaining())
     if entry.status != "approved":
         return reply(status=entry.status)
-    t, entry.owner = entry.owner, None
+    t = entry.owner
     if not t or not t.token or tenant.by_id(core.TENANTS, t.id) is not t:
+        entry.owner = None
         entry.status = "expired"
         return reply(status=entry.status)
-    entry.status = "consumed"
     inst_id = server_identity.instance_id(request.app.state)
     pub_key = server_identity.verify_public_key(request.app.state)
     owner_uid = tenant.call(t, server_identity.tenant_queue_owner)
+    entry.owner = None
+    entry.status = "consumed"
     return reply(status="approved", token=t.token, server_id=state.server_id, server_name=state.name,
                  instance_id=inst_id, server_verify_pub=pub_key, queue_owner=owner_uid)
 

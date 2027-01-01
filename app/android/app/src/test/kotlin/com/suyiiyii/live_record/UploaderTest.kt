@@ -475,4 +475,73 @@ class UploaderTest {
             assertEquals(0, up.sent)
         } finally { up.retire(); release.countDown(); up.join(3000); http.close(); dir.deleteRecursively() }
     }
+
+    @Test fun identityMismatchPauseAndEndEvent401HaltWithoutRetryLoop() {
+        val dir = tmp.newFolder()
+        val piece = File(dir, "1000.ogg").apply { writeBytes(ByteArray(32)) }
+        val kv = java.util.concurrent.ConcurrentHashMap<String, Any>()
+        lateinit var edit: SharedPreferences.Editor
+        edit = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences.Editor::class.java)) { _, m, a ->
+            when (m.name) {
+                "putLong", "putString", "putBoolean", "putInt" -> { kv[a[0] as String] = a[1]; edit }
+                "remove" -> { kv.remove(a[0] as String); edit }
+                "commit" -> true
+                else -> edit
+            }
+        } as SharedPreferences.Editor
+        val prefs = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
+            when (m.name) {
+                "getAll" -> kv.toMap()
+                "getLong", "getString", "getBoolean", "getInt" -> kv[a[0] as String] ?: a[1]
+                "contains" -> kv.containsKey(a[0] as String)
+                "edit" -> edit
+                else -> null
+            }
+        } as SharedPreferences
+        val hits = LinkedBlockingQueue<String>()
+        val http = ServerSocket(0)
+        Thread {
+            while (!http.isClosed) try { http.accept().use { c ->
+                val r = c.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                val line = r.readLine() ?: return@use
+                var len = 0
+                generateSequence { r.readLine() }.takeWhile { it.isNotEmpty() }.forEach {
+                    if (it.startsWith("Content-Length:", true)) len = it.substringAfter(":").trim().toInt()
+                }
+                repeat(len) { r.read() }
+                hits += line
+                c.getOutputStream().write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".toByteArray())
+            } } catch (_: Exception) {}
+        }.start()
+
+        // 1. Persisted identityChanged halt pauses uploader immediately: 0 requests sent, piece kept, refresh(clearHalt=false) keeps pause.
+        kv["haltedAt"] = System.currentTimeMillis()
+        kv["haltedReason"] = "identityChanged"
+        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "tok", "phone", null).apply { start() }
+        try {
+            assertEquals("identityChanged must send 0 uploads", null, hits.poll(800, TimeUnit.MILLISECONDS))
+            assertTrue(piece.exists())
+            assertEquals("uploadIdentityChanged", up.note?.get("code"))
+            // Hardware sync refresh(clearHalt = false) must NOT wipe the halt.
+            up.refresh(UploadTarget.from("http://127.0.0.1:${http.localPort}", "tok"), clearHalt = false)
+            assertEquals("clearHalt=false must stay paused", null, hits.poll(600, TimeUnit.MILLISECONDS))
+            assertTrue(up.haltedAt > 0L)
+
+            // 2. end: event receiving HTTP 401 halts as uploadUnauthorized (NOT endFailed) with no retry loop.
+            piece.delete()
+            kv["end:"] = 2000L
+            up.retryNow()
+            val endReq = hits.poll(5, TimeUnit.SECONDS)
+            assertTrue("expected /api/chunks/end, got $endReq", endReq?.contains("/api/chunks/end") == true)
+            assertEquals("401 on end: must halt instead of retrying", null, hits.poll(800, TimeUnit.MILLISECONDS))
+            assertEquals("uploadUnauthorized", up.note?.get("code"))
+            assertEquals("auth", kv["haltedReason"])
+            assertEquals(2000L, kv["end:"])
+
+            // 3. queueOrNull returns null on non-directory I/O path so unreadable queues are never marked drained.
+            val regularFile = File(tmp.root, "not-a-dir").apply { writeText("x") }
+            assertEquals(null, Uploader.queueOrNull(regularFile))
+            assertEquals(emptyList<File>(), Uploader.queueOrNull(File(tmp.root, "absent-dir")))
+        } finally { up.retire(); up.join(3000); http.close(); dir.deleteRecursively() }
+    }
 }

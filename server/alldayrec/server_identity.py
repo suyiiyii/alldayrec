@@ -59,11 +59,16 @@ def instance_id(app_state: Any = None) -> str:
     with _locked(root):
         path = root / "instance_id"
         if not path.exists():
+            tmp = root / f".instance_id.{os.getpid()}.{secrets.token_hex(6)}.tmp"
             try:
-                with path.open("x", encoding="utf-8") as f:
+                with tmp.open("w", encoding="utf-8") as f:
                     f.write(f"inst_{secrets.token_hex(12)}\n")
-            except FileExistsError:
-                pass
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
         value = path.read_text(encoding="utf-8").strip()
         if not crypto.is_valid_id(value):
             raise ValueError("invalid persisted instance_id")
