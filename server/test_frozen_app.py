@@ -134,6 +134,52 @@ def test_optional_entries_are_same_origin_and_tenant_local(phone):
         assert "me_entries" not in cfg and "app_update_notice" not in cfg
 
 
+def test_layout_accepts_encoded_spaces_but_rejects_unsafe_paths(phone):
+    client, account = phone
+    valid = ["/p/John%20Doe", "/device/iPhone%2015"]
+    invalid = ["/a b", "/a\tb", "/a/../b", "/%2e%2e/b", "//other", "/a\\b", "/%68ttps:x",
+               "/a%2fb", "/a%5Cb", "/a%25b", "/%0a", "/%0D", "/%00", "/%09", "/%7F",
+               "/%C2%85", "/%E2%80%A8", "/%E2%80%A9"]
+    tabs = [{"id": str(i), "path": path, "title": {"en": "Page"}} for i, path in enumerate(invalid + valid)]
+    (account.data / "client-config.json").write_text(json.dumps({"tabs": tabs}))
+    assert [row["path"] for row in client.get("/api/client-config").json()["tabs"]] == valid
+
+
+def test_layout_and_retention_are_tenant_local(phone):
+    client, account = phone
+    path = account.data / "client-config.json"
+    tab = {"id": "today", "title": {"en": "Today"}, "path": "/?mode=a#now"}
+    config = {
+        "tabs": [dict(tab, path="/a/%2e%2e/b"), dict(tab, id="me"), dict(tab, title={"en": 2}),
+                 dict(tab, path="/%68ttps:x"), tab, dict(tab, path="/ignored"),
+                 *[dict(tab, id=str(i)) for i in range(5)]],
+        "me_items": [{"id": x, "hidden": True} for x in ("settings", "account", "recorder", "terms", "todos")],
+        "settings_items": [{"id": "privacy", "hidden": True}, {"id": "terms", "hidden": 1},
+                           {"id": "terms", "path": "/terms"}],
+        "settings_entries": [{"id": "connect", "title": "Connect", "path": "/"}],
+        "audio_retention_options": [None, 180, True, 180, 90, 30, 0, 0.1, -1, 36501],
+        "fullscreen_web": {"path": "/app"}, "ui_mode": "web",
+    }
+    path.write_text(json.dumps(config))
+    cfg = client.get("/api/client-config").json()
+    assert cfg["tabs"] == [tab, *[dict(tab, id=str(i)) for i in range(3)]]
+    assert cfg["me_items"] == [{"id": "todos", "hidden": True}]
+    assert cfg["settings_items"] == [{"id": "terms", "path": "/terms"}]
+    assert "settings_entries" not in cfg
+    assert cfg["ui_mode"] == "web" and cfg["fullscreen_web"] == {"path": "/app"}
+    endpoint = "/api/audio-retention"
+    assert cfg["audio_retention_options"] == client.get(endpoint).json()["allowed"] == [None, 180, 90, 30, 0]
+    for value in [None, 0, 30, 90, 180]:
+        assert client.put(endpoint, json={"audio_retention_days": value}).json()["audio_retention_days"] == value
+    other = {"Authorization": "Bearer tb"}
+    assert "tabs" not in client.get("/api/client-config", headers=other).json()
+    assert client.put(endpoint, json={"audio_retention_days": 180}, headers=other).status_code == 400
+    path.write_text('{"fullscreen_web":{"path":"//elsewhere"},"tabs":[null]}')
+    assert "fullscreen_web" not in client.get("/api/client-config").json()
+    assert client.get(endpoint).json()["audio_retention_days"] == 180
+    assert client.put(endpoint, json={"audio_retention_days": 180}).status_code == 400
+
+
 def test_reserved_command_offers(phone):
     client, account = phone
     payload = base64.b64encode(bytes(240)).decode()

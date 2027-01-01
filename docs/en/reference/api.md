@@ -236,8 +236,8 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | Tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | — |
-| `PUT` | Update tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | body: JSON object |
+| `GET` | Tenant's original audio retention policy: null/'forever' (default) or an allowed day count. | — |
+| `PUT` | Update tenant's original audio retention policy: null/'forever' (default) or an allowed day count. | body: JSON object |
 
 ### `/api/timezone`
 

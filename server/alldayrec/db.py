@@ -2695,22 +2695,17 @@ AUDIO_RETENTION_DAYS_ALLOWED = (None, 0, 30, 90)
 _on_conversation_deleted_hooks: list = []
 
 
-def normalize_audio_retention(value) -> int | None:
-    """Validate and normalize audio_retention_days: None/'forever' (default), 0, 30, or 90."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        raise ValueError("audio_retention_days must be null/'forever', 0, 30, or 90")
+def normalize_audio_retention(value, allowed=AUDIO_RETENTION_DAYS_ALLOWED) -> int | None:
+    """Keep the original string aliases for installed clients."""
     if isinstance(value, str):
-        v = value.strip().lower()
-        if v in ("", "null", "none", "forever"):
-            return None
-        if v in ("0", "30", "90"):
-            return int(v)
-        raise ValueError("audio_retention_days must be null/'forever', 0, 30, or 90")
-    if isinstance(value, int) and value in (0, 30, 90):
+        value = value.strip().lower()
+        if value in ("", "null", "none", "forever"):
+            value = None
+        elif value in ("0", "30", "90"):
+            value = int(value)
+    if value is None or type(value) is int and value in allowed:
         return value
-    raise ValueError("audio_retention_days must be null/'forever', 0, 30, or 90")
+    raise ValueError("audio_retention_days must be one of the allowed durations")
 
 
 def audio_retention_days(c: sqlite3.Connection | None = None) -> int | None:
@@ -2719,14 +2714,15 @@ def audio_retention_days(c: sqlite3.Connection | None = None) -> int | None:
     if raw is None:
         return None
     try:
-        return normalize_audio_retention(raw)
+        # A later UI configuration change must never change the saved policy.
+        return normalize_audio_retention(raw, range(36501))
     except ValueError:
         return None
 
 
-def set_audio_retention_days(value, c: sqlite3.Connection | None = None) -> int | None:
-    """Persist validated audio_retention_days (None/'forever', 0, 30, 90) in tenant kv."""
-    days = normalize_audio_retention(value)
+def set_audio_retention_days(value, c: sqlite3.Connection | None = None, allowed=AUDIO_RETENTION_DAYS_ALLOWED) -> int | None:
+    """Persist a validated original audio policy in tenant kv."""
+    days = normalize_audio_retention(value, allowed)
     put_kv("audio_retention_days", days, c)
     return days
 

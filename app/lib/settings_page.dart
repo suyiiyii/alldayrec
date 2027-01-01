@@ -15,6 +15,9 @@ import 'recording_copies.dart';
 import 'settings.dart';
 
 class SettingsPage extends StatefulWidget {
+  final UiLayout layout;
+  final bool webAvailable, useWeb;
+  final ValueChanged<bool>? onInterface;
   final List<ServerEntry> entries;
   final void Function(String, String)? onEntry;
   final Settings settings;
@@ -35,6 +38,10 @@ class SettingsPage extends StatefulWidget {
     required this.onLanguage,
     required this.onCheckUpdate,
     required this.onWeb,
+    this.layout = const UiLayout(),
+    this.webAvailable = false,
+    this.useWeb = false,
+    this.onInterface,
     this.entries = const [],
     this.onEntry,
     this.privacyApi = const AccountPrivacyApi(),
@@ -173,21 +180,58 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget build(BuildContext context) {
     final t = Theme.of(context), l = AppLocalizations.of(context), cs = t.colorScheme;
     final retention = _retention;
+    final choices = retention == null ? const <int?>[] : widget.layout.orderedDays(retention.allowed);
     final terms = termsOfServiceUrl(), extra = widget.privacyExtra;
     final next = Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant);
     final outside = Icon(Icons.open_in_new_rounded, size: 20, color: cs.onSurfaceVariant);
+    final items = widget.layout.settings;
+    bool shown(String id) => items[id]?.hidden != true;
+    bool native(String id) => shown(id) && items[id]?.path == null;
+    String name(String id, String original) => items[id]?.label(context, original) ?? original;
+    Widget replacement(String id, String original) {
+      final title = name(id, original);
+      return ListTile(title: Text(title), trailing: next,
+          onTap: () => (widget.onEntry ?? widget.onWeb)(title, items[id]!.path!));
+    }
     Widget web(String title, String path, [String? sub]) =>
         ListTile(title: Text(title), subtitle: sub == null ? null : Text(sub), trailing: next, onTap: () => widget.onWeb(title, path));
     return ListView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 32), children: [
-      groupCard(context, l.recordingSection, [
-        const RecordingCopiesTile(),
+      groupCard(context, l.groupGeneral, [
+        ListTile(
+          key: const Key('interface'),
+          title: Text(l.interfaceTitle),
+          subtitle: Text(widget.useWeb ? l.webInterface : l.appInterface),
+          trailing: next,
+          onTap: () async {
+            final web = await showModalBottomSheet<bool>(
+              context: context, showDragHandle: true, useSafeArea: true,
+              builder: (sheet) => SafeArea(child: Column(mainAxisSize: MainAxisSize.min, children: [
+                ListTile(title: Text(l.appInterface), leading: const Icon(Icons.phone_android),
+                  trailing: widget.useWeb ? null : const Icon(Icons.check),
+                  onTap: () => Navigator.pop(sheet, false)),
+                ListTile(title: Text(l.webInterface), leading: const Icon(Icons.language),
+                  trailing: widget.useWeb ? const Icon(Icons.check) : null,
+                  enabled: widget.webAvailable,
+                  subtitle: widget.webAvailable ? null : Text(l.webUnavailable),
+                  onTap: widget.webAvailable ? () => Navigator.pop(sheet, true) : null),
+              ])),
+            );
+            if (mounted && web != null) widget.onInterface?.call(web);
+          },
+        ),
+        for (final e in widget.entries) e.tile(context, widget.onEntry ?? widget.onWeb),
       ]),
-      groupCard(context, l.summariesAndAi, [
-      Padding(
+      if (shown('copies')) groupCard(context, l.recordingSection, [
+        if (native('copies')) RecordingCopiesTile(title: name('copies', l.keepRecordings))
+        else replacement('copies', l.keepRecordings),
+      ]),
+      if (['language', 'lock_screen_talk', 'terms', 'connect_ai'].any(shown)) groupCard(context, l.summariesAndAi, [
+        if (shown('language') && !native('language')) replacement('language', l.pageLanguage),
+        if (native('language')) Padding(
           key: const Key('page_language_tile'),
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(l.pageLanguage, style: t.textTheme.bodyLarge),
+            Text(name('language', l.pageLanguage), style: t.textTheme.bodyLarge),
             const SizedBox(height: 4),
             Text(l.pageLanguageHelp, style: t.textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
             const SizedBox(height: 10),
@@ -206,33 +250,43 @@ class _SettingsPageState extends State<SettingsPage> {
               TextButton.icon(onPressed: _changeLanguage, icon: const Icon(Icons.refresh), label: Text(l.retryLanguage)),
           ]),
         ),
-        SwitchListTile(
+        if (shown('lock_screen_talk') && !native('lock_screen_talk')) replacement('lock_screen_talk', l.lockScreenTalk),
+        if (native('lock_screen_talk')) SwitchListTile(
           key: const Key('lock_screen_talk_switch'),
-          title: Text(l.lockScreenTalk),
+          title: Text(name('lock_screen_talk', l.lockScreenTalk)),
           subtitle: Text(l.lockScreenTalkHelp),
           value: glance,
           onChanged: _glanceBusy ? null : _setGlance,
         ),
-        web(l.terms, '/terms', l.termsSub),
-        web(l.connectAi, '/connect#ai', l.connectAiSub),
+        if (shown('terms') && !native('terms')) replacement('terms', l.terms),
+        if (native('terms')) web(name('terms', l.terms), '/terms', l.termsSub),
+        if (shown('connect_ai') && !native('connect_ai')) replacement('connect_ai', l.connectAi),
+        if (native('connect_ai')) web(name('connect_ai', l.connectAi), '/connect#ai', l.connectAiSub),
       ]),
-      groupCard(context, l.privacyAndData, [
-        if (_loading)
+      if (shown('audio_retention') || shown('clear_voiceprints')) groupCard(context, l.privacyAndData, [
+        if (_loading && (native('audio_retention') || shown('clear_voiceprints')))
           const Padding(
             padding: EdgeInsets.all(20),
             child: Center(child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))),
           ),
-        if (retention != null)
+        if (shown('audio_retention') && !native('audio_retention')) replacement('audio_retention', l.audioRetentionTitle),
+        if (native('audio_retention') && retention != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(l.audioRetentionTitle, style: t.textTheme.bodyLarge),
+              Text(name('audio_retention', l.audioRetentionTitle), style: t.textTheme.bodyLarge),
               const SizedBox(height: 4),
               Text(l.audioRetentionSub, style: t.textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
               const SizedBox(height: 10),
               Wrap(spacing: 8, runSpacing: 8, children: [
-                for (final days in const <int?>[null, 90, 30, 0])
-                  if (retention.allowed.contains(days))
+                if (!choices.contains(retention.audioRetentionDays))
+                  ChoiceChip(
+                    key: Key('retention_chip_${retention.audioRetentionDays ?? 'forever'}'),
+                    label: Text(_retentionLabel(l, retention.audioRetentionDays)),
+                    selected: true,
+                    onSelected: null,
+                  ),
+                for (final days in choices)
                     ChoiceChip(
                       key: Key('retention_chip_${days ?? 'forever'}'),
                       label: Text(_retentionLabel(l, days)),
@@ -242,12 +296,14 @@ class _SettingsPageState extends State<SettingsPage> {
               ]),
             ]),
           ),
-        if (_voiceprintsSupported)
+        if (_voiceprintsSupported && shown('clear_voiceprints') && !native('clear_voiceprints'))
+          replacement('clear_voiceprints', l.clearVoiceprintsTitle),
+        if (_voiceprintsSupported && native('clear_voiceprints'))
           ValueListenableBuilder(
             valueListenable: widget.adapter.consentBusy,
             builder: (_, busy, _) => ListTile(
               key: const Key('clear_voiceprints_tile'),
-              title: Text(l.clearVoiceprintsTitle, style: TextStyle(color: cs.error)),
+              title: Text(name('clear_voiceprints', l.clearVoiceprintsTitle), style: TextStyle(color: cs.error)),
               subtitle: Text(l.clearVoiceprintsSub),
               trailing: busy
                   ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
@@ -255,7 +311,8 @@ class _SettingsPageState extends State<SettingsPage> {
               onTap: busy ? null : _confirmAndClearVoiceprints,
             ),
           ),
-        if (!_loading && (retention == null || !_voiceprintsSupported))
+        if (!_loading && (native('audio_retention') && retention == null ||
+            shown('clear_voiceprints') && !_voiceprintsSupported))
           ListTile(
             key: const Key('data_unavailable'),
             leading: const Icon(Icons.cloud_off_outlined),
@@ -270,14 +327,14 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
       ]),
       if (extra != null) ...[const SizedBox(height: 12), extra],
-      if (widget.entries.isNotEmpty) groupCard(context, l.groupGeneral, [
-        for (final e in widget.entries) e.tile(context, widget.onEntry ?? widget.onWeb),
-      ]),
       groupCard(context, l.about, [
-        ListTile(key: const Key('settings_check_update'), title: Text(l.checkUpdate), trailing: next, onTap: widget.onCheckUpdate),
+        if (shown('check_update') && !native('check_update')) replacement('check_update', l.checkUpdate),
+        if (native('check_update')) ListTile(key: const Key('settings_check_update'), title: Text(name('check_update', l.checkUpdate)), trailing: next, onTap: widget.onCheckUpdate),
         ListTile(title: Text(l.privacyPolicy), trailing: outside, onTap: () => openPrivacyPolicy(context)),
-        if (terms != null)
-          ListTile(title: Text(l.termsOfService), trailing: outside, onTap: () => Recorder.open(terms).ignore()),
+        if (terms != null && shown('terms_of_service') && !native('terms_of_service'))
+          replacement('terms_of_service', l.termsOfService),
+        if (terms != null && native('terms_of_service'))
+          ListTile(title: Text(name('terms_of_service', l.termsOfService)), trailing: outside, onTap: () => Recorder.open(terms).ignore()),
         ListTile(
           title: Text(l.versionAndLicenses),
           subtitle: Text(widget.version),
@@ -287,7 +344,8 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
       ]),
       groupCard(context, l.advanced, [
-        web(l.processingProgress, '/progress'),
+        if (shown('progress') && !native('progress')) replacement('progress', l.processingProgress),
+        if (native('progress')) web(name('progress', l.processingProgress), '/progress'),
         ListTile(
           title: Text(l.phoneRecording),
           subtitle: Text(l.phoneRecordingSub),

@@ -181,7 +181,7 @@ void main() {
     final api = AccountPrivacyApi(client: MockClient((req) async {
       if (req.url.path == '/api/lang') return http.Response('{"lang":"zh"}', 200);
       if (req.url.path.endsWith('state')) return state?.future ?? http.Response('', 503);
-      final days = req.method == 'PUT' ? jsonDecode(req.body)['audio_retention_days'] : 90;
+      final days = req.method == 'PUT' ? jsonDecode(req.body)['audio_retention_days'] : 180;
       return http.Response(jsonEncode({'audio_retention_days': days, 'allowed': [null, 90, 30]}), 200);
     }));
     await tester.pumpWidget(MaterialApp(
@@ -193,7 +193,9 @@ void main() {
             adapter: SelfHostedAuthAdapter(), onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: api))));
     await tester.pumpAndSettle();
     bool on(String chip) => tester.widget<ChoiceChip>(find.byKey(Key('retention_chip_$chip'))).selected;
-    expect(on('90'), isTrue);
+    // The server dropped 180 days from its allowed set, but the saved value still applies.
+    expect(on('180'), isTrue);
+    expect(tester.widget<ChoiceChip>(find.byKey(const Key('retention_chip_180'))).onSelected, isNull);
     state = Completer();
     await tester.tap(find.text('Retry'));
     await tester.pump();
@@ -201,6 +203,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
     expect(on('30'), isTrue);
+    expect(find.byKey(const Key('retention_chip_180')), findsNothing);
     state.complete(http.Response('{}', 200));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('clear_voiceprints_tile')), findsOneWidget);

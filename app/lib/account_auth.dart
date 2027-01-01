@@ -29,13 +29,13 @@ class AccountAuthRegistry {
 
 /// Server-reported original audio retention configuration (`GET/PUT /api/audio-retention`).
 class AudioRetentionState {
-  /// `null` means forever; otherwise 0, 30, or 90 days.
+  /// `null` means forever; 0 discards the audio, positive values count days.
   final int? audioRetentionDays;
   final List<int?> allowed;
 
   const AudioRetentionState({
     required this.audioRetentionDays,
-    this.allowed = const [null, 90, 30, 0],
+    this.allowed = const [],
   });
 
   factory AudioRetentionState.fromJson(Map<String, dynamic> json) {
@@ -47,14 +47,14 @@ class AudioRetentionState {
       for (final item in rawAllowed) {
         if (item == null || item == 'forever') {
           parsedAllowed.add(null);
-        } else if (item is num) {
-          parsedAllowed.add(item.toInt());
+        } else if (item is int && item >= 0 && item <= 36500) {
+          parsedAllowed.add(item);
         }
       }
     }
     return AudioRetentionState(
       audioRetentionDays: days,
-      allowed: parsedAllowed.isEmpty ? const [null, 90, 30, 0] : parsedAllowed,
+      allowed: parsedAllowed.toSet().toList(),
     );
   }
 }
@@ -150,7 +150,7 @@ class AccountPrivacyApi {
     }
   }
 
-  /// Update original audio retention policy (`null` = forever, `0`, `30`, or `90`).
+  /// Update original audio retention policy (null for forever or an allowed day count).
   Future<AudioRetentionState> updateAudioRetention(
     Settings settings,
     int? days, {
