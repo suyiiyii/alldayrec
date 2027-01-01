@@ -355,7 +355,8 @@ enum Recorder {
           let ok = !clear || board?.forgetAll(expected) == true
           DispatchQueue.main.async {
             guard ok, defaults === p, name == p.string(forKey: "bleName") else {
-              return result(FlutterError(code: ok ? "cancelled" : "uncertain", message: nil, details: nil))
+              let failure = board?.clearing == true ? "uncertain" : "permission_denied"
+              return result(FlutterError(code: ok ? "cancelled" : failure, message: nil, details: nil))
             }
             if link != nil || bean != nil { stop() }
             for k in ["bleName", "bleId", "bleModel", "bleFw"] { p.removeObject(forKey: k) }
@@ -370,6 +371,7 @@ enum Recorder {
         do { try l.listen(on); result(nil) } catch { result(FlutterError(code: "listen", message: error.localizedDescription, details: nil)) }
       case "beanWifi":  // the bean's Wi-Fi fast transfer, by hand (#431): its session takes it before the next transfer
         guard let b = bean else { return result(FlutterError(code: "notStarted", message: nil, details: nil)) }
+        guard b.connected else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
         b.wifiWanted = true  // while the bean records BeanSync logs bean_wifi_skip and goes on over BLE
         b.wifiStep = ["step": "asked"]  // until BeanSync's loop takes it: a BLE transfer under way stops first
         let vpn = BeanWifi.vpn()  // Shadowrocket's tunnel can take the socket (11-08): say so at the tap

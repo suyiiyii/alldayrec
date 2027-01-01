@@ -305,7 +305,8 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     @Volatile private var permit: Ownership? = null
     @Volatile private var trial: CompletableFuture<Boolean>? = null
     @Volatile private var identify: Int? = null
-    @Volatile private var clearing = false
+    @Volatile var clearing = false
+        private set
     private val auth = LinkedBlockingQueue<ByteArray>()
     private var disconnected = CompletableFuture<Boolean>()
     private var timeout = 0L
@@ -447,7 +448,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         if (!Ble.allowedCommand(op, payload.size)) return "invalid_params" to null
         if (!Ble.fullName(device)) return "device_not_supported" to null
         val bound = gatt ?: return "device_not_connected" to null
-        fun ready() = on && gatt === bound && state["code"] == "connected" && hw["name"] == device &&
+        fun ready() = authorized() && on && gatt === bound && state["code"] == "connected" && hw["name"] == device &&
             prefs.getString("bleName", null) == device
         if (!ready()) return "device_not_connected" to null
         if (!commandBusy.compareAndSet(false, true)) return "busy" to null
@@ -496,7 +497,8 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         val access = permit ?: throw Gone()
         val bound = gatt ?: throw Gone()
         while (true) {
-            if (!on || !access.valid() || bound !== gatt || permit !== access) throw Gone()
+            if (!on || !access.valid() || bound !== gatt || permit !== access ||
+                access.committed && trial == null && !access.active()) throw Gone()
             if (start()) break
             if (++tries > 20 || gatt == null) throw Exception("$what could not start")
             Thread.sleep(50)

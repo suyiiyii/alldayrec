@@ -244,7 +244,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private var repairExpireWork: DispatchWorkItem?  // on q
 
   @Shared private var permit: Ownership? = nil
-  @Shared private var clearing = false
+  @Shared private(set) var clearing = false
   private var restored: [CBPeripheral] = []
   private var checking = false
   private var trial: Inbox<Bool>?
@@ -610,9 +610,11 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     guard on, !checking, conn == nil, !clearing, let name = prefs.string(forKey: "bleName") else { return }
     checking = true
     Thread.detachNewThread { [self] in
+      var matched = false
       do {
         let flags = try Ownership.scan(name, p.identifier.uuidString)
         try requireOwnership(repair ? flags >= 0 && flags & 1 == 0 : flags < 0 || flags & 1 != 0)
+        matched = true
         let a = try Ownership(prefs, name, p.identifier.uuidString, flags, explicit: repair)
         try a.open(repair: repair)
         q.async { [self] in
@@ -623,10 +625,11 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
           connect(p, auto: false)
         }
       } catch {
-        q.async { [self] in
+        q.async { [self, matched] in
           checking = false
           guard on, conn == nil else { return }
-          peripheral = nil; state = awayState
+          peripheral = nil
+          state = matched ? ["code": "linkError", "detail": "permission_denied"] : awayState
           syncRepairProbe()
           if !repair { q.asyncAfter(deadline: .now() + 20) { [self] in
             if on && peripheral == nil && conn == nil && !repairProbe.scanning && repairCandidate == nil { find() }
@@ -758,7 +761,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     let o = Op()
     pending = o
     q.async { [self] in
-      guard alive(c), access.valid, pending === o else { abort(); return }
+      guard alive(c), access.valid, pending === o, !access.committed || trial != nil || access.active
+      else { abort(); return }
       start()
     }
     guard o.sem.wait(timeout: .now() + min(authTimeout ?? timeout, access.left)) == .success else {

@@ -537,7 +537,7 @@ class MainActivity : FlutterActivity() {
                         val ok = !clear || link?.forgetAll(expected) == true
                         runOnUiThread {
                             if (!ok || session != RecordingAccount.epoch(this) || name != p.getString("bleName", null))
-                                result.error(if (!ok) "uncertain" else "cancelled", null, null)
+                                result.error(when { ok -> "cancelled"; link?.clearing == true -> "uncertain"; else -> "permission_denied" }, null, null)
                             else {
                                 Ownership.clearSelection()
                                 RecorderService.removeRecorder(this)
@@ -557,6 +557,7 @@ class MainActivity : FlutterActivity() {
                 }
                 "beanWifi" -> {  // the bean's Wi-Fi fast transfer, by hand (#431): its session takes it before the next transfer
                     val b = RecorderService.bean ?: return@setMethodCallHandler result.error("notStarted", null, null)
+                    if (!b.connected) return@setMethodCallHandler result.error("permission_denied", null, null)
                     // Android 13+: joining a hotspot by name needs 附近的设备 (neverForLocation), asked at the tap; tap again once allowed
                     val need = buildList {
                         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
