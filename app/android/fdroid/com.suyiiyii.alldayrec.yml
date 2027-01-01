@@ -1,0 +1,50 @@
+# The recipe for fdroiddata's metadata/com.suyiiyii.alldayrec.yml; the store's text is in fastlane/metadata/android.
+# Before submitting: fill versionCode in (the +N of app/pubspec.yaml at the tag) and take these comments out.
+Categories:
+  - Multimedia
+License: MIT
+AuthorName: suyiiyii
+WebSite: https://suyiiyii.github.io/alldayrec/en/
+SourceCode: https://github.com/suyiiyii/alldayrec
+IssueTracker: https://github.com/suyiiyii/alldayrec/issues
+Changelog: https://github.com/suyiiyii/alldayrec/releases
+
+AutoName: AllDayRec
+
+RepoType: git
+Repo: https://github.com/suyiiyii/alldayrec.git
+
+Builds:
+  - versionName: 1.10.0
+    versionCode: 0
+    commit: apk-v1.10.0
+    subdir: app
+    output: build/app/outputs/flutter-apk/app-release.apk
+    srclibs:
+      - flutter@3.47.5
+    rm:
+      - app/ios
+      - cli
+      - docs
+      - firmware
+      - hardware
+      - launcher
+      - server
+      - web
+    prebuild:
+      - sed -i -e '/signingConfig = /d' android/app/build.gradle.kts
+      - sed -i -e 's|https://pub.flutter-io.cn|https://pub.dev|' pubspec.lock
+      - export PUB_CACHE=$(pwd)/.pub-cache
+      - $$flutter$$/bin/flutter config --no-analytics
+      - $$flutter$$/bin/flutter pub get --enforce-lockfile
+    scandelete:
+      - app/.pub-cache
+    build:
+      - export PUB_CACHE=$(pwd)/.pub-cache
+      - $$flutter$$/bin/flutter build apk --release --no-pub --dart-define=LR_FDROID=true
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags ^apk-v[\d.]+$
+UpdateCheckData: app/pubspec.yaml|version:\s.+\+(\d+)|.|version:\s(.+)\+
+CurrentVersion: 1.10.0
+CurrentVersionCode: 0

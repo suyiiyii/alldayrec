@@ -200,7 +200,7 @@ object DeviceLog {
             "phone" to "${Build.MANUFACTURER} ${Build.MODEL}",
             "phone_battery" to bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY), "phone_charging" to bm.isCharging,
             "app_mb" to Debug.getPss() / 1024) + heat())  // proportional set size, as iOS's phys_footprint counts against the app
-            .let { if (BuildConfig.STORE) it + ("store_build" to true) else it }  // updated by its store: not behind /app.apk (Progress.vue)
+            .let { if (!BuildConfig.SELF_UPDATE) it + ("store_build" to true) else it }  // updated by its store: not behind /app.apk (Progress.vue)
             .also { permissions() }  // with each status: a change while the app runs
     }
 

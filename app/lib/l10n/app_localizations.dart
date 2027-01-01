@@ -2138,6 +2138,12 @@ abstract class AppLocalizations {
   /// **'当前版本 {version}。iPhone 版通过 App Store 更新。'**
   String iosUpdateHow(Object version);
 
+  /// No description provided for @fdroidUpdateHow.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前版本 {version}。这一版从 F-Droid 安装，更新也在 F-Droid 里进行。'**
+  String fdroidUpdateHow(Object version);
+
   /// No description provided for @storeUpdateHow.
   ///
   /// In zh, this message translates to:
@@ -3775,6 +3781,12 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'前往 Google Play'**
   String get openPlayStore;
+
+  /// No description provided for @openFdroid.
+  ///
+  /// In zh, this message translates to:
+  /// **'前往 F-Droid'**
+  String get openFdroid;
 
   /// No description provided for @storeOpenFailed.
   ///

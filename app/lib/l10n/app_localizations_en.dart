@@ -1216,6 +1216,11 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String fdroidUpdateHow(Object version) {
+    return 'This is version $version, installed from F-Droid. Updates come from F-Droid too.';
+  }
+
+  @override
   String storeUpdateHow(Object version) {
     return 'This is version $version, installed from an app store. Updates come from the store.';
   }
@@ -2222,6 +2227,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get openPlayStore => 'Open Google Play';
+
+  @override
+  String get openFdroid => 'Open F-Droid';
 
   @override
   String get storeOpenFailed =>

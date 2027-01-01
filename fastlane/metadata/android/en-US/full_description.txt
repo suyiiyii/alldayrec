@@ -1,0 +1,18 @@
+AllDayRec records your day and turns it into something you can read, search and listen to again. It is free and open source (MIT).
+
+<b>You need your own server.</b> The app does nothing useful without one: it sends the audio to an AllDayRec server that you, or someone you trust, runs. There is no official cloud and no account to sign up for. Setup guide: https://suyiiyii.github.io/alldayrec/en/start.html
+
+What the app does:
+
+* Records with the phone's microphone, also in the background and with the screen off, until you stop it
+* Connects to an open-source Bluetooth recorder you can build yourself, or to an Anker Soundcore Work
+* Keeps recordings on the phone until your server has confirmed them, then uploads what is left by itself
+* Shows your server's pages: live captions, conversations with summaries, to-dos, people and search, each sentence with its original audio
+
+Privacy:
+
+* No ads, no analytics, no crash reports to us
+* Audio goes only to the server address you enter
+* Your server may use outside services for speech recognition and summaries. Whoever runs it chooses them: the quick-start guide uses Alibaba Cloud, and speech recognition can also run on the server itself
+
+Recording can include other people. Tell them, and follow the law where you are.
