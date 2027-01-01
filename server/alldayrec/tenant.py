@@ -75,6 +75,8 @@ DATA_DIR = Path(os.environ.get("DATA_DIR") or (Path.home() / "Library/Applicatio
 FILE = DATA_DIR / "tenants.json"
 LANGS = ("zh", "en")
 TODO_GATES = ("off", "shadow", "on")
+OWNERSHIP_MODES = ("single", "shared", "disabled")
+OWNERSHIP_PERMS = ("use", "manage")
 BOOL_FLAGS = ("person_evidence", "memory_capture", "sound", "seg_emb", "persona_v2", "place", "place_async", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator", "episodes")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 LOCK = threading.RLock()
@@ -109,6 +111,10 @@ class Tenant:
     person_evidence: bool = False
     memory_capture: bool = False  # opt-in extraction from closed conversations and recall in built-in Ask
     todo_gate: str = "off"  # tenants.json's "todo_gate": off | shadow | on (todo_gate.py)
+    ownership_mode: str = "single"  # single | shared | disabled (recorder_ownership.py)
+    ownership_tenant_uid: str | None = None
+    ownership_subject_id: str | None = None
+    ownership_permissions: tuple[str, ...] | None = None
     # its state in memory: what its pages see and what its pipelines run on
     clients: set = field(default_factory=set)       # its WebSockets
     events: list = field(default_factory=list)      # its system log, the last 300
@@ -346,9 +352,23 @@ def load(path: Path = FILE) -> list[Tenant]:
                 invalid(f"entry {i}: {key} must be true or false")
         if "todo_gate" in x and (not isinstance(x["todo_gate"], str) or x["todo_gate"] not in TODO_GATES):
             invalid(f"entry {i}: todo_gate must be one of {', '.join(TODO_GATES)}")
+        if "ownership_mode" in x and (not isinstance(x["ownership_mode"], str) or x["ownership_mode"] not in OWNERSHIP_MODES):
+            invalid(f"entry {i}: ownership_mode must be one of {', '.join(OWNERSHIP_MODES)}")
+        for key in ("ownership_tenant_uid", "ownership_subject_id"):
+            if x.get(key) is not None and not isinstance(x[key], str):
+                invalid(f"entry {i}: {key} must be a string or null")
+        if x.get("ownership_permissions") is not None:
+            perms = x["ownership_permissions"]
+            if not isinstance(perms, list) or not all(isinstance(p, str) and p in OWNERSHIP_PERMS for p in perms):
+                invalid(f"entry {i}: ownership_permissions must be an array of {', '.join(OWNERSHIP_PERMS)}")
     ts = [Tenant(x["id"], x["token"], x["data"], x["recordings"], x.get("lang") or os.environ.get("UI_LANG") or "zh",
                  **{k: x.get(k, False) for k in BOOL_FLAGS},
-                 todo_gate=x.get("todo_gate", "off")) for x in config]
+                 todo_gate=x.get("todo_gate", "off"),
+                 ownership_mode=x.get("ownership_mode", "single"),
+                 ownership_tenant_uid=x.get("ownership_tenant_uid"),
+                 ownership_subject_id=x.get("ownership_subject_id"),
+                 ownership_permissions=tuple(x["ownership_permissions"]) if x.get("ownership_permissions") is not None else None)
+          for x in config]
     each = [[getattr(t, k) for t in ts] for k in ("id", "token", "data", "recordings")]  # two sharing a store would see each other's
     if not ts or any(len(set(x)) < len(x) for x in each) or (len(ts) > 1 and not all(each[1])):
         raise SystemExit(f"{path}: at least one tenant, ids, tokens and dirs one each, and every tenant a token when there are several")
@@ -484,6 +504,22 @@ def from_config(cfg: dict | Tenant, *, default_lang: str | None = None) -> Tenan
     todo_gate = cfg.get("todo_gate", "off")
     if not isinstance(todo_gate, str) or todo_gate not in TODO_GATES:
         raise ValueError(f"tenant todo_gate must be one of {', '.join(TODO_GATES)}")
+    ownership_mode = cfg.get("ownership_mode", "single")
+    if not isinstance(ownership_mode, str) or ownership_mode not in OWNERSHIP_MODES:
+        raise ValueError(f"tenant ownership_mode must be one of {', '.join(OWNERSHIP_MODES)}")
+    ownership_tenant_uid = cfg.get("ownership_tenant_uid")
+    if ownership_tenant_uid is not None and not isinstance(ownership_tenant_uid, str):
+        raise ValueError("tenant ownership_tenant_uid must be a string or null")
+    ownership_subject_id = cfg.get("ownership_subject_id")
+    if ownership_subject_id is not None and not isinstance(ownership_subject_id, str):
+        raise ValueError("tenant ownership_subject_id must be a string or null")
+    raw_perms = cfg.get("ownership_permissions")
+    if raw_perms is not None:
+        if not isinstance(raw_perms, (list, tuple)) or not all(isinstance(p, str) and p in OWNERSHIP_PERMS for p in raw_perms):
+            raise ValueError(f"tenant ownership_permissions must be a sequence of {', '.join(OWNERSHIP_PERMS)}")
+        ownership_permissions = tuple(raw_perms)
+    else:
+        ownership_permissions = None
     db_path = cfg.get("db")
     if db_path is not None and not isinstance(db_path, (str, Path)):
         raise ValueError("tenant db path must be a path or null")
@@ -500,6 +536,10 @@ def from_config(cfg: dict | Tenant, *, default_lang: str | None = None) -> Tenan
         lang=lang,
         db=Path(db_path) if db_path is not None else None,
         todo_gate=todo_gate,
+        ownership_mode=ownership_mode,
+        ownership_tenant_uid=ownership_tenant_uid,
+        ownership_subject_id=ownership_subject_id,
+        ownership_permissions=ownership_permissions,
         chat_options=cfg.get("chat_options") if isinstance(cfg.get("chat_options"), ChatOptions) else None,
         **flags,
     )

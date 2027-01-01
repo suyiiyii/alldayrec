@@ -305,6 +305,19 @@ CREATE TABLE IF NOT EXISTS devices (
     raw_device TEXT UNIQUE,  -- immutable protocol stream key; NULL for a historical source with no live stream
     alias TEXT NOT NULL DEFAULT '',
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)));
+CREATE TABLE IF NOT EXISTS recorder_ownership_records (
+    device_ref TEXT PRIMARY KEY,
+    family TEXT NOT NULL,
+    device_name TEXT NOT NULL,
+    hardware_id TEXT,
+    identity_level TEXT NOT NULL,
+    owner_instance_id TEXT,
+    owner_tenant_uid TEXT,
+    owner_subject_id TEXT,
+    shared_scope TEXT NOT NULL,
+    owner_epoch INTEGER NOT NULL,
+    min_protocol INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS import_batches (
     batch TEXT PRIMARY KEY NOT NULL,  -- separate import-* stream for progress, coverage and retransmission
     source_device_id TEXT REFERENCES devices(id),

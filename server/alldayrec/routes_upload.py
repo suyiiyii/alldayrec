@@ -5,12 +5,13 @@ import errno
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import time
 
 import anyio.to_thread
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from alldayrec import account_time, client_extensions
@@ -465,10 +466,23 @@ async def client_config(request: Request):
     opt-in client profiling (client_perf) is enabled for this tenant, and the views of /me this server's pages know
     (web_views). The lengths now (slices()), shortened while the live page is open, the same as /api/chunks answers:
     the app's poll never undoes them."""
-    from alldayrec import pairing
+    from alldayrec import pairing, recorder_ownership
     result = {"slice": slices(), "client_perf": T().client_perf, "web_views": WEB_VIEWS, **client_extensions.config()}
     if pair := pairing.enabled(request):
         result.update(server_id=pair.server_id, server_name=pair.name)
+    # Auth-layer generated capability block; tenant client-config.json can never inject or override it.
+    result.pop("recorder_ownership", None)
+    try:
+        ownership = await anyio.to_thread.run_sync(recorder_ownership.client_config_block, request, limiter=threads.DB)
+    except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError):
+        log.warning("recorder_ownership storage unavailable during GET /api/client-config")
+        return JSONResponse(
+            {"detail": "recorder ownership unavailable"},
+            status_code=503,
+            headers={"Cache-Control": "no-store"},
+        )
+    if ownership is not None:
+        result["recorder_ownership"] = ownership
     return result
 
 

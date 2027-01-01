@@ -753,3 +753,63 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | Method | Description | Parameters |
 |---|---|---|
 | `POST` | Prove identity for a fresh nonce without receiving a bearer token. | body: JSON object |
+
+### `/api/recorder-ownership/query`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Query recorder ownership state on this instance without mutating state or issuing a lease. | — |
+
+### `/api/recorder-ownership/claim`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Reserve a claim lease for an unowned recorder with matching trusted claim authorization. | — |
+
+### `/api/recorder-ownership/share`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Atomically replace a recorder's same-tenant sharing scope when owned and idle. | — |
+
+### `/api/recorder-ownership/lease`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Reserve a 300-second exclusive connect, repair, or board_clear lease. | — |
+
+### `/api/recorder-ownership/renew`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Issue a replacement 300-second renew lease for an active committed usage session. | — |
+
+### `/api/recorder-ownership/release`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Reserve a release lease after trusted media cleanup verification and idle checks. | — |
+
+### `/api/recorder-ownership/grant`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Verify managed LR HELLO + CHALLENGE and sign a single-use §9 GRANT with board_key. | — |
+
+### `/api/recorder-ownership/commit`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Commit, cancel, or freeze as uncertain a previously permitted ownership lease. | — |
+
+### `/api/recorder-ownership/result`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Inspect the current status and view of a prior lease request without transferring the lease. | — |
+
+### `/api/recorder-ownership/close`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Release an active usage lease cleanly while preserving pairing and ownership. | — |
