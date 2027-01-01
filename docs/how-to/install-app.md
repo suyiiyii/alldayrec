@@ -43,7 +43,7 @@ App 录手机麦克风或蓝牙录音设备，把音频上传到你的服务器�
 
 从 1.9.0 或更早的 GitHub 版迁移时，签名密钥不变，安卓仍会把新包当作独立应用。Google Play 版不受影响。
 
-1. 在旧版确认待上传为零，并在网页核对录音。另存需要的本地副本，卸载会清除应用目录。
+1. 在旧版确认待上传为零，并在网页核对录音。另存手机上需要的录音副本，卸载会清除应用目录。
 2. 卸载旧版 `com.suyiiyii.live_record`，从 [GitHub Releases](https://github.com/suyiiyii/alldayrec/releases) 下载安装新版 `com.suyiiyii.alldayrec`。同一台手机只留一个版本，避免争抢设备。
 3. 重新扫码连接原服务器，重新绑定录音设备。新副本在 `Android/data/com.suyiiyii.alldayrec/files/accounts/` 下对应账号的 `recordings` 目录。
 

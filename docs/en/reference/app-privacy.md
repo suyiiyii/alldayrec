@@ -29,7 +29,7 @@ If you share an access link with an external AI assistant, that assistant can qu
 
 ### Local cache on the phone and switching servers
 
-The phone stores your self-hosted server address, sign-in token, and any recordings and logs waiting to upload; successful uploads leave the queue. Automatic cleanup never removes recordings awaiting server confirmation. Uninstalling or deleting the app clears local cache and pending uploads inside the app, but does not delete data already stored on your self-hosted server.
+The phone stores your self-hosted server address, sign-in token, and any recordings and logs waiting to upload; successful uploads leave the queue. Automatic cleanup never removes recordings awaiting server confirmation. Uninstalling or deleting the app clears the app’s cache and pending uploads on this phone, but does not delete data already stored on your self-hosted server.
 
 When you change the server address, change the token, or scan a new sign-in QR code, pending recordings, pending logs, and an ongoing recording may be routed to the new server or account. Logs can include device names, an installation identifier, and operational status. Stop recording and wait for uploads to finish before switching; if uploads remain pending, continue only if the new recipient is authorized to receive them.
 
@@ -45,15 +45,15 @@ Version 1.9.0 on Google Play, and other Android builds that have not switched sc
 
 Android builds switched to the open-source ZXing scanner (after 1.9.0) no longer include ML Kit. The iOS app does not use it.
 
-## Local copies, retention, and deletion
+## Copies on the phone: retention and deletion
 
-In Settings, “Keep recordings on the phone” defaults to 3 days from server confirmation. Choose Off, 3 days, 30 days or Forever. The app periodically removes expired copies while running. Off stays off on upgrade and affects future confirmations only. Existing users who kept copies choose before cleanup. Older copies get at least the selected period from that choice.
+In Settings, “Keep copies on this phone” only controls extra copies of uploaded recordings on this phone. It does not affect recordings saved on your server. Recordings waiting to upload stay on the phone until they are sent. Copies are kept by default for 3 days from server confirmation. Choose Off, 3 days, 30 days or Forever. The app periodically removes expired copies while running. Off stays off on upgrade and affects future confirmations only. Existing users who kept copies choose before cleanup. Older copies get at least the selected period from that choice.
 
-The app does not use iCloud Drive by default. If you choose iCloud Drive or another location in iOS Files or select a folder on Android, new confirmed copies stay only there. Your provider may sync them under its own privacy and storage rules. The app never cleans that folder. If saving fails, the app keeps the copies internally. Retry in Settings to save them to the selected folder or switch to local storage before retrying. With Off selected, removing temporary copies requires tapping Retry and confirming. Audio the server cannot decode stays separately in the app.
+The app does not use iCloud Drive by default. If you choose iCloud Drive or another location in iOS Files or select a folder on Android, new confirmed copies stay only there. Your provider may sync them under its own privacy and storage rules. The app never cleans that folder. If saving fails, the app keeps the copies internally. Retry in Settings to save them to the selected folder or switch to keeping them on this phone before retrying. With Off selected, removing temporary copies requires tapping Retry and confirming. Audio the server cannot decode stays separately in the app.
 
 When paired with an optional recorder hardware device (recorder bean), the app attempts to delete each file from the device after the server confirms complete receipt. If confirmation or deletion fails, the file may remain on the recorder.
 
-Stopping recording, signing out, or switching servers leaves existing local copies in place. To remove local data from your phone: on iOS, choose Delete App (Offload App preserves documents and data); on Android, clear app storage or uninstall the app. Depending on your device and system settings, Android backups or device transfers may include sign-in settings and local audio—check your exports and system backups separately.
+Stopping recording, signing out, or switching servers leaves existing copies on the phone in place. To remove app data from your phone: on iOS, choose Delete App (Offload App preserves documents and data); on Android, clear app storage or uninstall the app. Depending on your device and system settings, Android backups or device transfers may include sign-in settings and audio on the phone—check your exports and system backups separately.
 
 Deleting the app does not erase copies already received by your self-hosted server or by external model/assistant providers connected to it. Manage server data directly or contact the relevant server administrator or third-party provider.
 

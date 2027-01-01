@@ -1697,13 +1697,13 @@ abstract class AppLocalizations {
   /// No description provided for @copiesAfterAck.
   ///
   /// In zh, this message translates to:
-  /// **'从服务器确认收到时起算。待上传的录音不会清理。'**
+  /// **'只管这台手机上已上传录音的额外副本，不影响你的服务器上已保存的录音。保留时间从服务器确认收到时起算。待上传的录音不会清理。'**
   String get copiesAfterAck;
 
   /// No description provided for @copiesUpgrade.
   ///
   /// In zh, this message translates to:
-  /// **'以前的副本一直保留。请选择保留时间。选 3 天或 30 天后，旧副本也会从今天起倒计时清理。待上传的录音不受影响。'**
+  /// **'只管这台手机上已上传录音的额外副本，不影响你的服务器上已保存的录音。以前的副本一直保留，请选择保留时间。选 3 天或 30 天后，旧副本也会从今天起倒计时清理。待上传的录音不受影响。'**
   String get copiesUpgrade;
 
   /// No description provided for @copiesPick.
@@ -1739,13 +1739,13 @@ abstract class AppLocalizations {
   /// No description provided for @copiesConfirmRemoval.
   ///
   /// In zh, this message translates to:
-  /// **'仅移除服务器已确认收到的暂存副本。待上传的录音会保留在手机上。'**
+  /// **'仅移除这台手机上的暂存副本。服务器已收到这些录音，不受影响。待上传的录音会保留在手机上。'**
   String get copiesConfirmRemoval;
 
   /// No description provided for @copiesRetryLocal.
   ///
   /// In zh, this message translates to:
-  /// **'请释放空间后重试，将暂存副本保存到本机。'**
+  /// **'请释放空间后重试，将暂存副本保存到这台手机。'**
   String get copiesRetryLocal;
 
   /// No description provided for @copiesRetryFolder.
@@ -1757,7 +1757,7 @@ abstract class AppLocalizations {
   /// No description provided for @copiesRetryOff.
   ///
   /// In zh, this message translates to:
-  /// **'已关闭保留。点重试可移除暂存副本，只处理服务器已确认收到的录音。'**
+  /// **'已关闭保留。点重试可移除这台手机上的暂存副本，只处理服务器已确认收到的录音。'**
   String get copiesRetryOff;
 
   /// No description provided for @copiesRemoveTitle.
@@ -1805,7 +1805,7 @@ abstract class AppLocalizations {
   /// No description provided for @keepRecordings.
   ///
   /// In zh, this message translates to:
-  /// **'本地保留录音'**
+  /// **'在手机上保留录音副本'**
   String get keepRecordings;
 
   /// No description provided for @keepRecordingsIos.
