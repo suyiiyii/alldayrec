@@ -8,7 +8,7 @@ public struct CBUUID: Hashable {
 public struct CBCharacteristicProperties: OptionSet {
   public let rawValue: Int
   public init(rawValue: Int) { self.rawValue = rawValue }
-  public static let write = Self(rawValue: 8), indicate = Self(rawValue: 32)
+  public static let read = Self(rawValue: 2), write = Self(rawValue: 8), notify = Self(rawValue: 16), indicate = Self(rawValue: 32)
 }
 public enum CBCharacteristicWriteType { case withResponse, withoutResponse }
 public enum CBManagerState: Int { case unknown, resetting, unsupported, unauthorized, poweredOff, poweredOn }
@@ -67,7 +67,9 @@ public final class CBPeripheral {
   public weak var delegate: CBPeripheralDelegate?
   public fileprivate(set) var state = CBPeripheralState.disconnected
   public private(set) var connects = 0
-  public var onConnect: () -> Void = {}, onWrite: (CBPeripheral, CBCharacteristic, Data) -> Void = { _, _, _ in }
+  public var onConnect: () -> Void = {}
+  public var onRead: (CBPeripheral, CBCharacteristic) -> Void = { _, _ in }
+  public var onWrite: (CBPeripheral, CBCharacteristic, Data) -> Void = { _, _, _ in }
   fileprivate weak var central: CBCentralManager?
   public init(_ n: String, _ adv: [String: Any], _ s: [CBService]) { name = n; advertisement = adv; services = s }
 
@@ -82,7 +84,7 @@ public final class CBPeripheral {
   public func discoverCharacteristics(_ u: [CBUUID]?, for s: CBService) { later { self.delegate?.peripheral(self, didDiscoverCharacteristicsFor: s, error: nil) } }
   public func setNotifyValue(_ on: Bool, for c: CBCharacteristic) { later { c.isNotifying = on; self.delegate?.peripheral(self, didUpdateNotificationStateFor: c, error: nil) } }
   public func writeValue(_ d: Data, for c: CBCharacteristic, type: CBCharacteristicWriteType) { later { self.onWrite(self, c, d) } }
-  public func readValue(for c: CBCharacteristic) {}
+  public func readValue(for c: CBCharacteristic) { later { self.onRead(self, c) } }
   public func readRSSI() {}
   public func maximumWriteValueLength(for t: CBCharacteristicWriteType) -> Int { 20 }
 }
@@ -99,6 +101,6 @@ public final class CBCentralManager {
   }
   public func stopScan() {}
   public func retrievePeripherals(withIdentifiers i: [UUID]) -> [CBPeripheral] { [CBPeripheral.only].filter { i.contains($0!.identifier) }.map { $0! } }
-  public func connect(_ p: CBPeripheral) { queue.async { p.connect(self) } }
+  public func connect(_ p: CBPeripheral, options: [String: Any]? = nil) { queue.async { p.connect(self) } }
   public func cancelPeripheralConnection(_ p: CBPeripheral) { queue.async { p.drop() } }
 }

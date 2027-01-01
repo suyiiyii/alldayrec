@@ -318,20 +318,14 @@ enum Recorder {
         n.identify(addr, seconds: sec, name: name) { err in
           result(err == nil ? nil : FlutterError(code: err!, message: nil, details: nil))
         }
-      case "bind", "verifySource", "release":
-        let p = defaults, add = call.method == "bind", scan = nearby
-        let transfer = call.method == "release"
-        let media = a["media"] as? String
-        guard let name = add ? a["name"] as? String : p.string(forKey: "bleName"),
-              let addr = add ? a["address"] as? String :
-                (p.string(forKey: "bleId") ?? (transfer || Bean.isBean(name) ? "" : nil)),
-              a["force"] as? Bool != true, !add || (scan != nil && a["confirmed"] as? Bool == true),
-              !transfer || (media != nil && a["device"] as? String == name)
+      case "bind":
+        let p = defaults, scan = nearby
+        guard let name = a["name"] as? String, let addr = a["address"] as? String,
+              a["force"] as? Bool != true, scan != nil, a["confirmed"] as? Bool == true
         else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
-        if call.method == "verifySource", link?.authorized == true || bean?.connected == true { return result(nil) }
         Thread.detachNewThread {
           do {
-            try Ownership.perform(p, name, addr, scan: add ? scan : nil, media: transfer ? media : nil, select: add)
+            try Ownership.perform(p, name, addr, scan: scan, select: true)
             DispatchQueue.main.async {
               guard p === defaults else { return result(FlutterError(code: "cancelled", message: nil, details: nil)) }
               result(nil)

@@ -1,4 +1,6 @@
-// Run check.py from app/. Use the production HTTP client with in-memory preferences and fake radios.
+// Run check.py from app/. Exercises v2-only client-config, pure offline D3200/legacy LR links,
+// and offline v2 tenant-certificate auth with fail-closed downgrade protection.
+import CryptoKit
 import Foundation
 
 @propertyWrapper final class Shared<T> {
@@ -36,6 +38,7 @@ enum Recorder {
 }
 enum Bean { static func isBean(_ n: String) -> Bool { n.hasPrefix("D3200-") } }
 enum Ble {
+  static let authsFlag = 0x20
   static func isFull(_ n: String) -> Bool { n.hasPrefix("LR-") }
   static var failures = [TenantAuthError?]()
   static func authFailed(_ name: String, _ error: Error) { failures.append(error as? TenantAuthError) }
@@ -50,16 +53,19 @@ final class Nearby {
 final class BeanLink {
   init(chunks: URL, state: URL, sliceS: () -> Int, report: (String, Any) -> Void, candidate: String) {}
   func trial(_ a: Ownership) throws {
-    precondition(a.address == "fresh" && a.prefs.string(forKey: "bleId") == "old")
+    precondition(a.address == "fresh" && a.prefs.string(forKey: "bleId") == "old" && !a.managed)
     try a.commit()
   }
 }
 final class BleLink {
   init(chunks: URL, undated: URL, mirrors: URL, sliceS: () -> Int, report: (String, Any) -> Void) {}
-  func trial(_ a: Ownership, find: Int?) throws { fatalError("unexpected LR connection") }
+  func trial(_ a: Ownership) throws { fatalError("unexpected LR connection") }
 }
 
-let prefs = Recorder.queue.prefs, bean = "D3200-CAFE", lr = "LR-R2C-A1B2"
+let prefs = Recorder.queue.prefs, bean = "D3200-CAFE", legacyLr = "LR-P1-1234", r2c = "LR-R2C-C3D4"
+let queue = Recorder.queue
+
+// 1. D3200 bean: pure offline direct path (even against plain http:// server, zero HTTP calls)
 prefs.set("mic", forKey: "source")
 prefs.set(bean, forKey: "bleName")
 prefs.set("old", forKey: "bleId")
@@ -71,59 +77,117 @@ for invalid in [["address": "another"], ["busy": true], ["fullNameConfirmed": fa
   precondition((try? scan.unique(bean, "old")) == nil)
 }
 scan.rows = [row]
-try Ownership.perform(prefs, bean, "old", scan: scan)
+try Ownership.perform(prefs, bean, "old", scan: scan, select: true)
 precondition(Ownership.maySwitch(prefs) && prefs.string(forKey: "bleId") == "fresh")
+Ownership.clearSelection()
+precondition(Ownership.maySwitch(prefs))  // bound device stays switchable from mic -> ble without v1 verifySource
 let reconnect = try Ownership(prefs, bean, "next", 0)
 try reconnect.open()
+precondition(!reconnect.managed && !reconnect.offline)
 try reconnect.commit()
 precondition(reconnect.active)
 try reconnect.select()
 precondition(prefs.string(forKey: "bleId") == "next")
-reconnect.close(wait: true)
+precondition(!reconnect.prepareDfu())  // beans do not run LR DFU
+reconnect.close()
+precondition(!reconnect.valid)
 
-let pending = try Ownership(prefs, lr, "old", 1)
-try pending.open()
-DispatchQueue.concurrentPerform(iterations: 4) { _ in pending.close(wait: true) }
-precondition(!pending.valid)
-for clear in [false, true] {
-  let link = try Ownership(prefs, lr, "old", 1)
-  try link.open()
-  try link.commit()
-  try link.select()
-  try link.next(clear: clear)
-  if clear { precondition(link.uncertain()) }
-  link.close(wait: true)
-}
-try Ownership.perform(prefs, bean, "", media: "cleared")
-scan.rows = [["name": lr, "address": "new", "fullNameConfirmed": true, "busy": false, "state": 32]]
-precondition((try? scan.unique(lr, "old")) == nil)
-let rotated = try scan.unique(lr, "old", clear: true)
+// 2. Legacy LR firmware (no LR_AUTHS, no AUTH): pure offline direct path + OTA DFU handoff
+let legacy = try Ownership(prefs, legacyLr, "legacy-id", 1)
+try legacy.open()
+precondition(!legacy.managed && !legacy.offline)
+try legacy.discover(false, false)
+precondition(!legacy.managed)
+try legacy.commit()
+try legacy.select()
+precondition(legacy.active && legacy.generation.isEmpty)
+precondition(legacy.prepareDfu())
+legacy.close()  // held across deliberate disconnect for DFU
+precondition(legacy.valid && Ownership.takeDfu())
+Ownership.finishDfu()
+precondition(!legacy.valid)
+
+// Address rotation scan check for R2C boards
+scan.rows = [["name": "LR-R2C-A1B2", "address": "new", "fullNameConfirmed": true, "busy": false, "state": 32]]
+precondition((try? scan.unique("LR-R2C-A1B2", "old")) == nil)
+let rotated = try scan.unique("LR-R2C-A1B2", "old", clear: true)
 precondition(rotated.address == "new" && rotated.flags == 32)
 
-// Tenant certificates (section 9 v2), in a server that cannot be reached: nothing below may need it.
+// 3. v2-only client-config parsing (only protocol_versions: [2], certificate_endpoint, instance_id, tenant_uid — no issuer_key or v1 fields)
 var items = [String: Data]()
 TenantVault.read = { items[$0] }
 TenantVault.write = { items[$0] = $1 }
-let server = "https://127.0.0.1:1", r2c = "LR-R2C-C3D4", queue = Recorder.queue, clock = UInt64(Date().timeIntervalSince1970)
-queue.target = UploadTarget(server: server)
+let server = "https://127.0.0.1:1", clock = UInt64(Date().timeIntervalSince1970)
+queue.target = UploadTarget(server: server, token: "example")
+var httpPaths = [String]()
+var configBlock: [String: Any] = [
+  "instance_id": "inst-v2",
+  "tenant_uid": "tenant-v2",
+  "protocol_versions": [2],
+  "certificate_endpoint": "/api/recorder-ownership/certificate",
+]
+Ownership.transport = { base, bearer, path, body in
+  precondition(base == server && !bearer.isEmpty)
+  httpPaths.append(path)
+  if path == "client-config" {
+    return ["recorder_ownership": configBlock]
+  }
+  precondition(path == "recorder-ownership/certificate")
+  let phone = try body!.binary("phone_pub", 32)
+  let root = testKey("root", "v2")
+  let cert = issue(root, "tenant-v2", phone, at: clock)
+  return [
+    "ok": true, "protocol_version": 2, "cert_version": 1,
+    "tenant_id": "tenant-v2",
+    "tenant_id_hash": TenantCert.sha256(Data("tenant-v2".utf8)).encoded,
+    "tenant_root_pub": root.publicKey.rawRepresentation.encoded,
+    "phone_pub": phone.encoded,
+    "issued_at": Int(clock), "expires_at": Int(clock) + 3_153_600_000,
+    "cert": cert.encoded,
+  ]
+}
+// Reject v1-only config and bad certificate_endpoint before accepting v2-only config
+configBlock["protocol_versions"] = [1]
+precondition((try? Ownership(prefs, "LR-R2C-V2CFG", "p", 0x20).open()) == nil)
+configBlock["protocol_versions"] = [2]
+configBlock["certificate_endpoint"] = "/api/evil"
+precondition((try? Ownership(prefs, "LR-R2C-V2CFG", "p", 0x20).open()) == nil)
+configBlock["certificate_endpoint"] = "/api/recorder-ownership/certificate"
+httpPaths.removeAll()
+let fetched = try Ownership(prefs, "LR-R2C-V2CFG", "p", 0x20)
+try fetched.open()
+precondition(fetched.managed && fetched.offline && httpPaths == ["client-config", "recorder-ownership/certificate"])
+precondition(prefs.string(forKey: "certTenant:" + server) == "inst-v2/tenant-v2")
+fetched.close()
+
+// Subsequent links with server unreachable: uncached fails with .noCertificate, cached succeeds with ZERO network calls.
+var offlineCalls = 0
+Ownership.transport = { _, _, _, _ in
+  offlineCalls += 1
+  throw URLError(.notConnectedToInternet)
+}
+items.removeAll()
+prefs.removeObject(forKey: "certTenant:" + server)
+Ble.failures.removeAll()
+
+// 4. Offline v2 tenant certificates (section 9 v2), fail-closed anti-downgrade, and GATT upgrade from flags == -1
 func seed(_ tenant: String) {
   let key = testKey("phone", tenant)
   items[server + "\ni/" + tenant] = key.rawRepresentation + issue(testKey("root", tenant), tenant, key.publicKey.rawRepresentation, at: clock - 60)
 }
 var linked = true
-func link(_ board: FakeBoard, explicit: Bool = false) throws -> Ownership {
-  let a = try Ownership(prefs, r2c, "peer", 33, explicit: explicit)
+func link(_ board: FakeBoard, explicit: Bool = false, flags: Int = 33, device: String = r2c) throws -> Ownership {
+  let a = try Ownership(prefs, device, "peer", flags, explicit: explicit)
   try a.open()
   board.connect()
   try a.discover(true, true)
-  precondition(a.managed && a.offline && !a.due)
+  precondition(a.managed && a.offline)
   try a.commit(a.prove(send: { type, frame, _ in board.write(type, frame) }, receive: { _ in
     guard let f = board.indication() else { throw OwnershipError.denied }
     return f
   }, alive: { linked }))
   try a.select()
-  precondition(a.active && a.floor == 0)
-  precondition((try? a.next(clear: false)) == nil && (try? a.next(clear: true)) == nil && a.active)
+  precondition(a.active)
   return a
 }
 let board = FakeBoard()
@@ -131,21 +195,38 @@ precondition((try? link(board)) == nil && Ble.failures == [.noCertificate] && bo
 seed("t"); seed("u")
 prefs.set("i/t", forKey: "certTenant:" + server)
 prefs.set(true, forKey: "managedAuth")  // a managed account restored without its session: no bearer
+offlineCalls = 0
 precondition((try? link(board)) == nil && Ble.failures.last == .notConfirmed && board.state == 0)
 let claimed = try link(board, explicit: true), again = try link(board)
+precondition(offlineCalls == 0)
 precondition(claimed.generation.hasPrefix("v2.") && claimed.generation == again.generation)  // one mirror from the claim on
+precondition(again.prepareDfu() && Ownership.takeDfu())
+Ownership.finishDfu()
+let again2 = try link(board)
+precondition(offlineCalls == 0)
 Ownership.updateLogin(queue, "renewed")
 queue.target?.token = "renewed"
-precondition(again.active)
-let old = try Ownership(prefs, r2c, "peer", 1)  // it stopped saying so in its advertisement, or lost the characteristics
+precondition(again2.active)
+
+// GATT discovery of AUTH+AUTH_SECURE upgrades a flags == -1 LR link to v2 on the fly and pins v2:<name>
+let hiddenBoard = FakeBoard()
+let upgraded = try link(hiddenBoard, explicit: true, flags: -1, device: "LR-R2C-HIDE")
+precondition(upgraded.managed && upgraded.offline)
+let downgraded = try Ownership(prefs, "LR-R2C-HIDE", "peer", 1)
+try downgraded.open()
+precondition(downgraded.offline)
+precondition((try? downgraded.discover(false, false)) == nil)
+
+// Fail-closed: a known v2 recorder that stops advertising LR_AUTHS or loses AUTH/AUTH_SECURE cannot downgrade
+let old = try Ownership(prefs, r2c, "peer", 1)
 try old.open()
 precondition(old.offline)
 for (auth, secure) in [(false, false), (true, false), (false, true)] { precondition((try? old.discover(auth, secure)) == nil) }
 precondition((try? old.commit()) == nil && !old.active)
-precondition((try? Ownership.perform(prefs, r2c, "peer", media: "cleared")) == nil)
 
+// Foreign tenant & delayed erase confirmation
 prefs.set("i/u", forKey: "certTenant:" + server)
-precondition(!again.valid)  // another tenant signed in
+precondition(!again2.valid)  // another tenant signed in
 precondition((try? link(board, explicit: true)) == nil && Ble.failures.last == .rejected(status: 8, failed: 3) && !board.paired)
 board.longPress()
 precondition((try? link(board)) == nil && Recorder.asked == 0)

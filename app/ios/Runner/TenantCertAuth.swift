@@ -5,6 +5,38 @@ import CryptoKit
 import Foundation
 import Security
 
+enum OwnershipError: Error { case denied }
+func requireOwnership(_ condition: Bool) throws {
+  if !condition { throw OwnershipError.denied }
+}
+
+// Strict JSON fields of the certificate config and answer; binary is canonical unpadded Base64url.
+extension Data {
+  var encoded: String {
+    base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+  }
+}
+extension Dictionary where Key == String, Value == Any {
+  func id(_ key: String) throws -> String {
+    guard let s = self[key] as? String, (1...64).contains(s.utf8.count),
+          s.range(of: "[^A-Za-z0-9_-]", options: .regularExpression) == nil else { throw OwnershipError.denied }
+    return s
+  }
+  func number(_ k: String) throws -> Int {
+    guard let n = self[k] as? NSNumber, ["q", "i", "s"].contains(String(cString: n.objCType)),
+          let value = self[k] as? Int else { throw OwnershipError.denied }
+    return value
+  }
+  func binary(_ k: String, _ size: Int) throws -> Data {
+    guard let s = self[k] as? String,
+          let b = Data(base64Encoded: s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                        + String(repeating: "=", count: (3 - size % 3) % 3)), b.count == size, b.encoded == s
+    else { throw OwnershipError.denied }
+    return b
+  }
+}
+
 enum TenantAuthError: Error, Equatable {
   case noCertificate                       // none cached for this login, and none to be had now
   case rejected(status: Int, failed: Int)  // the recorder's ERROR
@@ -13,6 +45,7 @@ enum TenantAuthError: Error, Equatable {
 
 struct TenantCert {
   static let size = 177, life: UInt64 = 100 * 365 * 86400
+  static func sha256(_ bytes: Data) -> Data { Data(SHA256.hash(data: bytes)) }
   let bytes: Data
   var tenantHash: Data { Data(bytes[1..<33]) }
   var root: Data { Data(bytes[33..<65]) }
@@ -54,7 +87,7 @@ struct TenantIdentity {
   let key: Curve25519.Signing.PrivateKey, cert: TenantCert
   /// What a recorder is bound to: the same for every phone of the tenant.
   var anchor: String {
-    RecorderAuth.hash(cert.tenantHash + cert.root).prefix(8).map { String(format: "%02x", $0) }.joined()
+    TenantCert.sha256(cert.tenantHash + cert.root).prefix(8).map { String(format: "%02x", $0) }.joined()
   }
 }
 
@@ -69,7 +102,7 @@ enum TenantVault {
     guard let item = try read(account), item.count == 32 + TenantCert.size,
           let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: item.prefix(32)),
           let cert = try? TenantCert(item.dropFirst(32), now: now), cert.phone == key.publicKey.rawRepresentation,
-          cert.tenantHash == RecorderAuth.hash(Data(tenant.utf8)) else { return nil }
+          cert.tenantHash == TenantCert.sha256(Data(tenant.utf8)) else { return nil }
     return TenantIdentity(key: key, cert: cert)
   }
 
@@ -87,7 +120,7 @@ enum TenantVault {
     let phone = key.publicKey.rawRepresentation, r = try post(["phone_pub": phone.encoded])
     let cert = try TenantCert(r.binary("cert", TenantCert.size), now: now)
     try requireOwnership(r["ok"] as? Bool == true && r.number("protocol_version") == 2 && r.number("cert_version") == 1
-      && r["tenant_id"] as? String == tenant && cert.tenantHash == RecorderAuth.hash(Data(tenant.utf8)))
+      && r["tenant_id"] as? String == tenant && cert.tenantHash == TenantCert.sha256(Data(tenant.utf8)))
     try requireOwnership(r.binary("tenant_id_hash", 32) == cert.tenantHash && r.binary("tenant_root_pub", 32) == cert.root
       && r.binary("phone_pub", 32) == phone && cert.phone == phone)
     try requireOwnership(UInt64(exactly: r.number("issued_at")) == cert.issued && UInt64(exactly: r.number("expires_at")) == cert.expires)
@@ -128,10 +161,10 @@ enum TenantCertAuth {
     return stride(from: 0, to: body.count, by: 14).map { header(type, $0) + body.dropFirst($0).prefix(14) }
   }
   static func proofInput(_ challenge: Data, _ cert: Data) -> Data {
-    Data("LR2/PROOF".utf8) + challenge + RecorderAuth.hash(cert)
+    Data("LR2/PROOF".utf8) + challenge + TenantCert.sha256(cert)
   }
   static func secureInput(_ challenge: Data, _ ready: Data, _ cert: Data) -> Data {
-    Data("LR2/SEC".utf8) + challenge + ready + RecorderAuth.hash(cert)
+    Data("LR2/SEC".utf8) + challenge + ready + TenantCert.sha256(cert)
   }
 
   /// One whole round on the link worker; the outcome (section 9.D). Any throw ends the connection: nothing is retried,

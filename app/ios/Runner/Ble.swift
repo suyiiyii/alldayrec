@@ -19,6 +19,24 @@ enum Ble {
   static let dis = CBUUID(string: "180A"), model = CBUUID(string: "2A24"), fwRev = CBUUID(string: "2A26")
   static let smp = CBUUID(string: "8D53DC1D-1DB7-4CD3-868B-8A527460AA84"), smpChr = CBUUID(string: "DA2E7828-FBCE-4E01-AE9E-261174997C48")
   static let timeEveryMs: Int64 = 10 * 60_000  // the phone's clock into the stream again: the board's drifts
+  static let boundFlag = 0x01
+  static let connectedFlag = 0x02
+  static let pausedFlag = 0x04
+  static let authsFlag = 0x20
+  static let claimedFlag = 0x40
+  static let findUnboundMaxS = 10
+
+  /// Unpaired FIND (7c3e0005) is allowed only for nearby LR recorders advertising neither BOUND (0x01)
+  /// nor CLAIMED (0x40). Third-party D3200 beans, unknown state (-1), or bound/claimed units are rejected.
+  static func canUnpairedFind(name: String?, state: Int) -> Bool {
+    guard let name, !name.isEmpty, !Bean.isBean(name), name.hasPrefix("LR-") else { return false }
+    return state >= 0 && (state & (boundFlag | claimedFlag)) == 0
+  }
+
+  /// Clamp duration for unencrypted FIND (7c3e0005): 0 stops, 1..10 s rings (firmware unencrypted cap).
+  static func clampUnpairedFindSeconds(_ seconds: Int) -> UInt8 {
+    UInt8(max(0, min(findUnboundMaxS, seconds)))
+  }
 
   /// A unit's full name (LR-P1-XXXX: board and address).
   static func isFull(_ n: String?) -> Bool { Store.fullName(n) }
@@ -102,7 +120,7 @@ enum Ble {
       text = status == 8 ? "这个录音设备属于另一个账号，没有连接" : "录音设备拒绝了归属验证（状态 \(status)，步骤 \(failed)）"
       fields = ["status": status, "failedType": failed]
     case .noCertificate?: (text, fields) = ("手机上没有当前账号的设备证书，也没能从服务器取到：联网后再连一次", ["reason": "no_certificate"])
-    case .notConfirmed?: (text, fields) = ("录音设备等待重新认领，没有得到确认", ["reason": "not_confirmed"])
+    case .notConfirmed?: (text, fields) = ("录音设备等待重新绑定，没有得到确认", ["reason": "not_confirmed"])
     case nil: (text, fields) = ("归属验证没有完成", ["reason": "incomplete"])
     }
     DeviceLog.app(tag(name), "tenant_auth", text, level: "warn", fields: fields)
@@ -139,7 +157,16 @@ final class Inbox<T> {
 /// (BeanLink.swift), with the flags byte they advertise (a bean has no binding of ours to say: state 0).
 final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private struct Seen { let name: String, fullNameConfirmed: Bool, rssi: Int, state: Int, mv: Int, card: Int, busy: Bool, at: Date; var flags = -1 }
+  private final class Identify {
+    let id: UUID, p: CBPeripheral, sec: UInt8, target: String?, t0: Date, done: (String?) -> Void
+    var timer: DispatchWorkItem?, finished = false
+    init(id: UUID, p: CBPeripheral, sec: UInt8, target: String?, t0: Date, done: @escaping (String?) -> Void) {
+      self.id = id; self.p = p; self.sec = sec; self.target = target; self.t0 = t0; self.done = done
+    }
+  }
   private var seen: [UUID: Seen] = [:]  // on q
+  private var peripherals: [UUID: CBPeripheral] = [:]  // on q
+  private var active: Identify?  // on q
   private let q = DispatchQueue(label: "nearby", autoreleaseFrequency: .workItem)
   private var central: CBCentralManager?
 
@@ -169,6 +196,7 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     // a non-connectable advertisement is a recorder connected to another phone, scan response or not
     let busy = (a[CBAdvertisementDataIsConnectable] as? Bool).map { !$0 } ?? old?.busy ?? false
     let mv = Ble.extra(a, 1), card = Ble.extra(a, 2)
+    peripherals[p.identifier] = p
     seen[p.identifier] = Seen(name: name, fullNameConfirmed: confirmed != nil, rssi: rssi.intValue == 127 ? old?.rssi ?? -100 : rssi.intValue, state: st >= 0 ? st : old?.state ?? -1,
                               mv: mv >= 0 ? mv * 20 : old?.mv ?? -1, card: card >= 0 ? card : old?.card ?? -1, busy: busy, at: Date())
   }
@@ -177,20 +205,90 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     try RecorderScan.unique(list(), name, addr, rotation: clear)
   }
 
-  func identify(_ address: String, seconds: Int, name: String?, done: @escaping (String?) -> Void) {
-    let p = Recorder.defaults
-    Thread.detachNewThread {
-      do {
-        try Ownership.perform(p, name ?? "", address, scan: self, find: seconds)
-        DispatchQueue.main.async { done(nil) }
-      } catch { DispatchQueue.main.async { done("permission_denied") } }
+  private func finish(_ err: String?) {
+    guard let req = active, !req.finished else { return }
+    req.finished = true
+    req.timer?.cancel()
+    req.timer = nil
+    active = nil
+    req.p.delegate = nil
+    central?.cancelPeripheralConnection(req.p)
+    let ms = max(0, Int(-req.t0.timeIntervalSinceNow * 1000))
+    DispatchQueue.main.async { req.done(err) }
+    Ble.logFind(path: "nearby", target: req.target, seconds: Int(req.sec), ms: ms, error: err)
+  }
+
+  /// Brief unencrypted GATT write to LR_FIND (7c3e0005) on an unbound nearby LR recorder, then disconnect cleanly.
+  /// Never triggers system pairing, never calls ownership auth or the server, and refuses bound/claimed or non-LR devices.
+  func identify(_ address: String, seconds: Int, name: String? = nil, done: @escaping (String?) -> Void) {
+    q.async { [self] in
+      let t0 = Date()
+      let sec = Ble.clampUnpairedFindSeconds(seconds)
+      let uuid = UUID(uuidString: address)
+      let entry = uuid.flatMap { seen[$0] }.flatMap { -$0.at.timeIntervalSinceNow < 10 ? $0 : nil }
+      let explicitName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let hasExplicitName = explicitName?.isEmpty == false
+      let target = (hasExplicitName ? explicitName : nil) ?? entry?.name
+      let fail = { (code: String) in
+        let ms = max(0, Int(-t0.timeIntervalSinceNow * 1000))
+        DispatchQueue.main.async { done(code) }
+        Ble.logFind(path: "nearby", target: target, seconds: Int(sec), ms: ms, error: code)
+      }
+      guard let c = central, c.state == .poweredOn else { return fail("bluetoothOff") }
+      if let explicitName, hasExplicitName, Bean.isBean(explicitName) { return fail("permission_denied") }
+      guard let uuid, let entry else { return fail("findNotFound") }
+      guard Ble.canUnpairedFind(name: entry.name, state: entry.state),
+            !hasExplicitName || Ble.canUnpairedFind(name: explicitName, state: entry.state) else {
+        return fail("permission_denied")
+      }
+      guard let p = peripherals[uuid] ?? c.retrievePeripherals(withIdentifiers: [uuid]).first else { return fail("findNotFound") }
+      finish("cancelled")
+      let req = Identify(id: uuid, p: p, sec: sec, target: target ?? p.name, t0: t0, done: done)
+      let t = DispatchWorkItem { [weak self] in self?.finish("findTimeout") }
+      req.timer = t
+      active = req
+      p.delegate = self
+      q.asyncAfter(deadline: .now() + 8, execute: t)
+      c.connect(p, options: nil)
     }
+  }
+
+  func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
+    guard active?.id == p.identifier else { c.cancelPeripheralConnection(p); return }
+    p.discoverServices([Ble.store])
+  }
+
+  func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+    if active?.id == p.identifier { finish("findConnectFailed") }
+  }
+
+  func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+    if active?.id == p.identifier { finish("findConnectFailed") }
+  }
+
+  func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+    guard active?.id == p.identifier else { return }
+    guard error == nil, let s = p.services?.first(where: { $0.uuid == Ble.store }) else { finish("findUnsupported"); return }
+    p.discoverCharacteristics([Ble.find], for: s)
+  }
+
+  func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+    guard let req = active, req.id == p.identifier else { return }
+    guard error == nil, let ch = service.characteristics?.first(where: { $0.uuid == Ble.find }) else { finish("findUnsupported"); return }
+    p.writeValue(Data([req.sec]), for: ch, type: .withResponse)
+  }
+
+  func peripheral(_ p: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+    guard active?.id == p.identifier else { return }
+    finish(error == nil ? nil : "findWriteFailed")
   }
 
   func stop() {
     q.sync {
+      finish("cancelled")
       if central?.state == .poweredOn { central?.stopScan() }
       central = nil
+      peripherals.removeAll()
     }
   }
 
@@ -258,7 +356,6 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private var restored: [CBPeripheral] = []
   private var checking = false
   private var trial: Inbox<Bool>?
-  private var identify: Int?
   private let auth = Inbox<Data>()
   private var disconnected = Inbox<Bool>()
   private var authTimeout: Double?
@@ -266,12 +363,12 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   var managedClear: Bool { permit?.managed == true }
   var authorized: Bool { permit?.active == true && !clearing && conn != nil }
 
-  func trial(_ access: Ownership, find: Int?) throws {
+  func trial(_ access: Ownership) throws {
     let result = Inbox<Bool>()
-    trial = result; identify = find; permit = access
+    trial = result; permit = access
     defer { stop() }
     q.sync { central = CBCentralManager(delegate: self, queue: q) }
-    try requireOwnership(result.poll(access.offline ? 240 : 100) == true)  // a recorder of another account is erased first
+    try requireOwnership(result.poll(240) == true)  // a v2 recorder of another account may erase first
   }
 
   private func prove(_ c: Conn, _ access: Ownership) throws -> Data {
@@ -626,7 +723,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         try requireOwnership(repair ? flags >= 0 && flags & 1 == 0 : flags < 0 || flags & 1 != 0)
         matched = true
         let a = try Ownership(prefs, name, p.identifier.uuidString, flags, explicit: repair)
-        try a.open(repair: repair)
+        try a.open()
         q.async { [self] in
           checking = false
           guard on, a.valid, prefs.string(forKey: "bleName") == name, !prefs.bool(forKey: "bleKicked"),
@@ -702,7 +799,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       return
     }
     if let trial {
-      if permit?.action != "claim" && permit?.action != "release" { trial.put(false) }
+      trial.put(false)
       auth.put(Data()); abort(); return
     }
     permit?.close()
@@ -778,7 +875,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       else { abort(); return }
       start()
     }
-    guard o.sem.wait(timeout: .now() + min(authTimeout ?? timeout, access.left)) == .success else {
+    guard o.sem.wait(timeout: .now() + (authTimeout ?? timeout)) == .success else {
       q.sync { if pending === o { pending = nil } }  // a late callback must not complete the next operation
       throw Fail(description: "\(what) timed out")
     }
@@ -873,17 +970,15 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       if access.managed {
         try requireOwnership(a?.properties.contains([.indicate, .write]) == true && b?.properties.contains(.write) == true)
         try subscribe(p, Ble.auth)
-        if access.offline {
-          pairingFailed = true  // set first: a refusal ends with the recorder dropping the link (gone())
-          try step(adding ? "pairingDialog" : "encrypting", "验证归属并建立加密连接") {
-            let result = try prove(p, access), outcome = Int(result[1])
-            try access.commit(result)
-            let what = ["录音设备认出了这个账号", "录音设备已归这个账号", "录音设备重新配对，原有录音都在", "录音设备换到这个账号，旧录音已清除"]
-            DeviceLog.app(Ble.tag(name), "tenant_auth", what[outcome], fields: ["outcome": outcome])
-          }
-          staleNote = nil
-          pairingFailed = false
-        } else { try access.commit(prove(p, access)) }
+        pairingFailed = true  // set first: a refusal ends with the recorder dropping the link (gone())
+        try step(adding ? "pairingDialog" : "encrypting", "验证归属并建立加密连接") {
+          let result = try prove(p, access), outcome = Int(result[1])
+          try access.commit(result)
+          let what = ["录音设备认出了这个账号", "录音设备已归这个账号", "录音设备重新配对，原有录音都在", "录音设备换到这个账号，旧录音已清除"]
+          DeviceLog.app(Ble.tag(name), "tenant_auth", what[outcome], fields: ["outcome": outcome])
+        }
+        staleNote = nil
+        pairingFailed = false
         if !access.committed { trial?.put(true); return }
       } else {
         // the first encrypted read: iOS pairs here if it has no keys for the recorder (its dialog: up to the recorder's
@@ -917,7 +1012,6 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       }
       try requireOwnership(alive(p) && access.valid)
       if let trial {
-        if let identify { try requireOwnership(writeFind(p, UInt8(identify)) == nil) }
         trial.put(true)
         return
       }
@@ -934,7 +1028,6 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       let st = try step("status", "读取设备状态") { try status(p, name, fresh: true) }
       Ble.log("status: boot \(st.boot) frame \(st.frame) mtu \(q.sync { p.p.maximumWriteValueLength(for: .withoutResponse) } + 3) \(hw)")
       let m = Mirror(mirrors.appendingPathComponent(Ble.tag(name)).appendingPathComponent(access.generation))
-      m.floor = access.floor
       if try m.reused(boot: Int64(st.boot), frame: st.frame, at: st.at, out: chunks, undated: undated, tag: Ble.tag(name)) {
         Ble.log("boot \(st.boot) was counted before: the mirror's files and 'T' records of it dropped")
         DeviceLog.app(Ble.tag(name), "boot_reused", "开机号 \(st.boot) 以前用过：手机上这个开机号的旧 TIME 记录和文件状态作废，卡上的文件从头再取",
@@ -961,11 +1054,6 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       // a backlog of days no longer holds back what is said now
       while alive(p) && !clearing {
         try requireOwnership(access.active)
-        if access.due {
-          try ack(); try endRead(p, m); data.clear()
-          try access.next(clear: false)
-          try access.commit(access.managed ? prove(p, access) : nil)
-        }
         // a pool per pass: this thread lives as long as the link, and what Foundation autoreleases here (each pieces()'s
         // read of the live file) would stay until it ends: 3.4 GB and killed by iOS within hours on 10-06
         try autoreleasepool {
@@ -1178,25 +1266,18 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       guard p === bound, DispatchTime.now() < until else { done.put(false); return }
       defer { q.async { [self] in central?.cancelPeripheralConnection(p.p) } }
       do {
-        try access.next(clear: true)
         clearing = true
-        if access.managed {
-          try access.commit(prove(p, access))
-        } else {
-          let start = Self.mono()
-          let ack = try reply(p, [5, 1], 0x85)
-          try requireOwnership(ack?.count == 5 && disconnected.poll(6) == true)
-          let state = try Ownership.scan(access.name, access.address, clear: true).flags
-          try requireOwnership(state >= 0 && state & 1 == 0 && Self.mono() - start <= 30)
-          try access.commit()
-        }
+        let start = Self.mono()
+        let ack = try reply(p, [5, 1], 0x85)
+        try requireOwnership(ack?.count == 5 && disconnected.poll(6) == true)
+        let state = try Ownership.scan(access.name, access.address, clear: true).flags
+        try requireOwnership((state < 0 || state & Ble.boundFlag == 0) && Self.mono() - start <= 30)
         done.put(true)
       } catch {
-        if clearing { access.uncertain() }
         done.put(false)
       }
     }
-    return done.poll(100) == true
+    return done.poll(45) == true
   }
 
   private let commandLock = NSLock()

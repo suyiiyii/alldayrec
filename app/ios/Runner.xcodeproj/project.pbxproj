@@ -23,7 +23,6 @@
 		A1B2C3D42F0000000000A003 /* OggOpus.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A004 /* OggOpus.swift */; };
 		A1B2C3D42F0000000000A005 /* Store.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A006 /* Store.swift */; };
 		A1B2C3D42F0000000000A007 /* Ble.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A008 /* Ble.swift */; };
-		A1B2C3D4300000000000A007 /* RecorderAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4300000000000A008 /* RecorderAuth.swift */; };
 		A1B2C3D4320000000000A007 /* TenantCertAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4320000000000A008 /* TenantCertAuth.swift */; };
 		A1B2C3D4310000000000A007 /* Ownership.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4310000000000A008 /* Ownership.swift */; };
 		A1B2C3D42F0000000000A009 /* DeviceLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A00A /* DeviceLog.swift */; };
@@ -123,7 +122,6 @@
 		A1B2C3D42F0000000000A004 /* OggOpus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OggOpus.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A006 /* Store.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Store.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A008 /* Ble.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ble.swift; sourceTree = "<group>"; };
-		A1B2C3D4300000000000A008 /* RecorderAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecorderAuth.swift; sourceTree = "<group>"; };
 		A1B2C3D4320000000000A008 /* TenantCertAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TenantCertAuth.swift; sourceTree = "<group>"; };
 		A1B2C3D4310000000000A008 /* Ownership.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ownership.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A00A /* DeviceLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceLog.swift; sourceTree = "<group>"; };
@@ -277,7 +275,6 @@
 				A1B2C3D42F0000000000A004 /* OggOpus.swift */,
 				A1B2C3D42F0000000000A006 /* Store.swift */,
 				A1B2C3D42F0000000000A008 /* Ble.swift */,
-				A1B2C3D4300000000000A008 /* RecorderAuth.swift */,
 				A1B2C3D4320000000000A008 /* TenantCertAuth.swift */,
 				A1B2C3D4310000000000A008 /* Ownership.swift */,
 				A1B2C3D42F0000000000A00A /* DeviceLog.swift */,
@@ -532,7 +529,6 @@
 				A1B2C3D42F0000000000A003 /* OggOpus.swift in Sources */,
 				A1B2C3D42F0000000000A005 /* Store.swift in Sources */,
 				A1B2C3D42F0000000000A007 /* Ble.swift in Sources */,
-				A1B2C3D4300000000000A007 /* RecorderAuth.swift in Sources */,
 				A1B2C3D4320000000000A007 /* TenantCertAuth.swift in Sources */,
 				A1B2C3D4310000000000A007 /* Ownership.swift in Sources */,
 				A1B2C3D42F0000000000A009 /* DeviceLog.swift in Sources */,
