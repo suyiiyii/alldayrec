@@ -1,5 +1,6 @@
 :root {
   color-scheme: light dark;
+  touch-action: manipulation;
   --bg: #f4f5f7; /* the page */
   --surface: #ffffff; /* cards */
   --fg: #1f2330;

@@ -73,6 +73,26 @@ class RecordingController extends PlatformWebViewController {
   RecordingController(this.views, super.params) : super.implementation();
   final RecordingWebViews views;
   RecordingDelegate? delegate;
+  bool? zoomEnabled;
+  final zoomAtLoad = <bool?>[];
+  final zoomScripts = <String>[];
+
+  @override
+  Future<void> enableZoom(bool enabled) async => zoomEnabled = enabled;
+
+  void expectZoomLocked() {
+    expect(zoomEnabled, isFalse);
+    expect(zoomAtLoad, isNotEmpty);
+    expect(zoomAtLoad, everyElement(isFalse));
+    expect(zoomScripts, isNotEmpty);
+    for (final script in zoomScripts) {
+      for (final guard in ['maximum-scale=1.0', 'user-scalable=no', 'manipulation',
+          'gesturestart', 'gesturechange', 'gestureend', 'touchmove', 'touches.length > 1', 'passive: false']) {
+        expect(script, contains(guard));
+      }
+    }
+  }
+
   Uri? lastUri;
   bool forceNullCurrentUrl = false;
   Completer<String?>? currentUrlCompleter;
@@ -91,6 +111,7 @@ class RecordingController extends PlatformWebViewController {
   Future<void> setUserAgent(String? userAgent) async {}
   @override
   Future<void> loadRequest(LoadRequestParams params) async {
+    zoomAtLoad.add(zoomEnabled);
     lastUri = params.uri;
     views.loadedUris.add(params.uri);
     views.loadedHeaders.add(params.headers);
@@ -115,7 +136,10 @@ class RecordingController extends PlatformWebViewController {
   @override
   Future<void> clearLocalStorage() async => views.clearLocalStorageCalls++;
   @override
-  Future<void> runJavaScript(String javaScript) async => views.jsCalls.add(javaScript);
+  Future<void> runJavaScript(String javaScript) async {
+    if (javaScript.contains('gesturestart')) zoomScripts.add(javaScript);
+    views.jsCalls.add(javaScript);
+  }
   @override
   Future<Object> runJavaScriptReturningResult(String javaScript) async =>
       javaScript.contains('__alldayrecPendingRefresh') ? true : 0;
@@ -379,6 +403,13 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     expect(views.loadedUris.map((u) => u.path).toList(), ['/', '/speakers', '/live']);
+    expect(views.controllers.first.zoomScripts, hasLength(2));  // initial load and process recovery
+    for (final controller in views.controllers) {
+      if (controller != views.controllers.first) {
+        controller.delegate!.onPageFinished!(controller.lastUri.toString());
+      }
+      controller.expectZoomLocked();
+    }
     expect(views.clearCacheCalls, 0);
 
     await tester.pumpWidget(const SizedBox());
@@ -655,6 +686,7 @@ void main() {
     expect(views.loadedUris.length, loadsBeforeRetry + 1);
     expect(views.loadedUris.last.path, '/me');
     meCtrl.delegate!.onPageFinished!('http://127.0.0.1:1/me');
+    meCtrl.expectZoomLocked();
     await tester.pump();
     expect(find.byType(LoadFailed), findsNothing);
 
