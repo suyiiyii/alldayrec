@@ -260,6 +260,7 @@ SHARED = {  # routes with no tenant data: the same for every tenant, by design
     "/assets/{name}": "the web app's files", "/app.apk": "the Android app: one for all", "/api/app/latest": "the Android app's version",
     "/api/firmware": "the recorders' firmware: one shelf for all", "/api/firmware/{model}/{version}": "firmware",
     "/api/firmware/latest": "firmware", "/api/firmware/{model}/{version}.zip": "firmware",
+    "/api/firmware/{model}/mcumgr_smp/{version}.{ext}": "firmware",
     "/api/addresses": "this machine's IPs for the 连接手机 page: the process's, not a tenant's (a token still needed)",
     "/openapi.json": "FastAPI's", "/docs": "FastAPI's", "/docs/oauth2-redirect": "FastAPI's", "/redoc": "FastAPI's",
     "/api/health": "no tenant (test_health)",
