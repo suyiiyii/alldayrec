@@ -46,3 +46,21 @@ try {
   configureAuthHooks(null);
   globalThis.fetch = original;
 }
+
+assert.deepEqual(bridge.details?.raw_op_ranges, [[64, 95]]);
+assert.deepEqual(bridge.details?.device_actions, []);
+const order: string[] = [];
+host.__alldayrecGesture = () => order.push("gesture");
+host.AllDayRecBridge = {
+  postMessage(raw) {
+    const { id, method } = JSON.parse(raw);
+    order.push(method);
+    const result = { methods: ["recording_control", "device_command"], raw_op_ranges: [[0, 255], [48, 127]] };
+    host.__alldayrecBridgeReply?.(id, { ok: true, result });
+  },
+};
+await bridge.capabilities(true);
+assert.deepEqual(bridge.details?.raw_op_ranges, [[48, 127]]);
+const bean = bridge.call("recording_control", { source: "bean", action: "start", command_id: "example-2" });
+assert.deepEqual(order, ["capabilities", "gesture", "recording_control"]);
+assert.ok((await bean).ok);
