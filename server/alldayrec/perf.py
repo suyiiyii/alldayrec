@@ -76,6 +76,7 @@ CLIENT_API_ROUTES = frozenset((
     "/api/device-gain", "/api/device-log", "/api/device-status", "/api/episode/:id",
     "/api/episode/:id/unmerge", "/api/events", "/api/feedback",
     "/api/firmware", "/api/firmware/latest", "/api/firmware/:model/:version",
+    "/api/firmware/:model/mcumgr_smp/:version",
     "/api/health", "/api/hold/release", "/api/lang", "/api/late-backfill", "/api/late-requeue",
     "/api/listen", "/api/live", "/api/live/:device",
     "/api/mcp-links", "/api/mcp-links/:id", "/api/names", "/api/perf", "/api/perf/client",
@@ -116,6 +117,7 @@ _ROUTE_RULES = (
     (re.compile(r"^/api/ask/live/[^/]+$"), "/api/ask/live/:device"),
     (re.compile(r"^/api/mcp-links/[^/]+$"), "/api/mcp-links/:id"),
     (re.compile(r"^/api/sounds/wrong/[^/]+$"), "/api/sounds/wrong/:id"),
+    (re.compile(r"^/api/firmware/(?!latest$)[^/]+/mcumgr_smp/[^/]+$"), "/api/firmware/:model/mcumgr_smp/:version"),
     (re.compile(r"^/api/firmware/(?!latest$)[^/]+/[^/]+$"), "/api/firmware/:model/:version"),
     (re.compile(r"^/mcp/k/.*$"), "/mcp/k/:secret"),
 )

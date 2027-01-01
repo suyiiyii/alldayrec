@@ -40,26 +40,32 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `POST` | One DFU package (`lr.sh pkg`) as the body; the model is the build's own (CONFIG_BT_DIS_MODEL), read by lr_release.py from the build directory the package came from. | `model` (query, string)<br>`version` (query, string)<br>`commit` (query, string)<br>`built` (query, string)<br>`notes` (query, string) |
-| `GET` | A model's packages, newest first: the app's firmware page lists them with their notes. | `model` (query, string) |
+| `POST` | One DFU (.zip) or MCUboot SMP (.zip/.bin) firmware package as the body; a version is published once per channel. | `model` (query, string)<br>`version` (query, string)<br>`commit` (query, string)<br>`built` (query, string)<br>`notes` (query, string)<br>`transport?` (query, string) |
+| `GET` | A model's packages, newest first: the app's firmware page lists them with their notes. | `model` (query, string)<br>`transport?` (query, string) |
 
 ### `/api/firmware/{model}/{version}`
 
 | Method | Description | Parameters |
 |---|---|---|
-| `PATCH` | New notes for a published version (lr_release.py --version); the package stays as it is. | `model` (path, string)<br>`version` (path, string)<br>`notes` (query, string) |
+| `PATCH` | New notes for a published version (lr_release.py --version); the package stays as it is. | `model` (path, string)<br>`version` (path, string)<br>`notes` (query, string)<br>`transport?` (query, string) |
 
 ### `/api/firmware/latest`
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | The newest package of a model (what the app compares with its recorder's revision), or 404. | `model` (query, string) |
+| `GET` | The newest package of a model (what the app compares with its recorder's revision), or 404. | `model` (query, string)<br>`transport?` (query, string) |
 
 ### `/api/firmware/{model}/{version}.zip`
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | (no docstring) | `model` (path, string)<br>`version` (path, string) |
+| `GET` | Download a legacy DFU firmware zip package. | `model` (path, string)<br>`version` (path, string) |
+
+### `/api/firmware/{model}/mcumgr_smp/{version}.{ext}`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Download an MCUboot SMP firmware package (.zip or signed .bin). | `model` (path, string)<br>`version` (path, string)<br>`ext` (path, string) |
 
 ### `/api/addresses`
 
