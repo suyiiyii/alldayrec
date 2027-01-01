@@ -173,20 +173,163 @@ class OwnershipTest {
     @Test fun unpairedFindSessionTimeoutBlocksLateWriteClosesOnceAndIsolatesOtherLinks() {
         val closes = java.util.concurrent.atomic.AtomicInteger(0)
         val writes = java.util.concurrent.atomic.AtomicInteger(0)
+        val handle = Any()
         var otherRecordingClosed = false
-        val session = UnpairedFindSession { closes.incrementAndGet() }
+        val session = UnpairedFindSession<Any> { h ->
+            assertTrue(h === handle)
+            closes.incrementAndGet()
+        }
+        session.attach(handle)
 
         assertEquals("findTimeout", session.awaitAndClose(10))
         assertEquals(1, closes.get())
 
         // Late onServicesDiscovered / onCharacteristicWrite / fail callbacks after timeout must never write or double-close.
+        assertFalse(session.matches(handle))
         assertFalse(session.tryWrite(validate = { null }, write = { writes.incrementAndGet(); true }))
         session.onWriteResult(true)
         session.fail("findConnectFailed")
+        session.closeOnce()
         assertEquals("findTimeout", session.awaitAndClose(0))
         assertEquals(0, writes.get())
         assertEquals(1, closes.get())
         assertFalse(otherRecordingClosed)
+    }
+
+    @Test fun sameAddressBindWaitsUntilFindCloseFinishes() {
+        val gate = BleAddressGate()
+        val closeEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseClose = java.util.concurrent.CountDownLatch(1)
+        val order = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val addr = "AA:BB:CC:DD:EE:11"
+
+        val findThread = kotlin.concurrent.thread {
+            val res = gate.runFind(addr, rejected = { "rejected" }) {
+                val handle = Any()
+                val session = UnpairedFindSession<Any> {
+                    order.add("find:close:start")
+                    closeEntered.countDown()
+                    assertTrue(releaseClose.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                    order.add("find:close:done")
+                }
+                session.attach(handle)
+                // Callback signals completion without closing; waiter thread must hold gate until close finishes.
+                val cbThread = kotlin.concurrent.thread {
+                    assertTrue(session.matches(handle))
+                    session.onWriteResult(true)
+                }
+                val err = session.awaitAndClose(3_000L)
+                cbThread.join(3_000L)
+                err ?: "ok"
+            }
+            assertEquals("ok", res)
+        }
+        assertTrue(closeEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+        val bindEntered = java.util.concurrent.CountDownLatch(1)
+        val bindThread = kotlin.concurrent.thread {
+            gate.withBind(addr, waitMs = 3_000L) {
+                order.add("bind:start")
+                bindEntered.countDown()
+            }
+        }
+        Thread.sleep(100)
+        // While FIND's disconnect/close is still blocking, same-address bind must NOT enter and new FIND is rejected.
+        assertEquals(listOf("find:close:start"), order)
+        assertEquals("rejected", gate.runFind(addr, rejected = { "rejected" }) { "should-not-run" })
+
+        releaseClose.countDown()
+        assertTrue(bindEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        findThread.join(3_000L)
+        bindThread.join(3_000L)
+        assertEquals(listOf("find:close:start", "find:close:done", "bind:start"), order)
+    }
+
+    @Test fun sameAddressBindAndReconnectFailOnTimeoutWithoutConcurrentEntry() {
+        val gate = BleAddressGate()
+        val findEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseFind = java.util.concurrent.CountDownLatch(1)
+        val addr = "AA:BB:CC:DD:EE:22"
+
+        val findThread = kotlin.concurrent.thread {
+            assertEquals("ok", gate.runFind(addr, rejected = { "rejected" }) {
+                findEntered.countDown()
+                assertTrue(releaseFind.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                "ok"
+            })
+        }
+        assertTrue(findEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+        val bindRan = java.util.concurrent.atomic.AtomicBoolean(false)
+        assertThrows(java.util.concurrent.TimeoutException::class.java) {
+            gate.withBind(addr, waitMs = 80L) { bindRan.set(true) }
+        }
+        assertFalse(bindRan.get())
+
+        val reconnectRan = java.util.concurrent.atomic.AtomicBoolean(false)
+        val started = gate.withExclusive(addr, waitMs = 80L, onTimeout = { false }) {
+            reconnectRan.set(true)
+            true
+        }
+        assertFalse(started)
+        assertFalse(reconnectRan.get())
+
+        releaseFind.countDown()
+        findThread.join(3_000L)
+
+        // While BleLink reconnect owns the address, new FIND on the same address must be rejected.
+        val reconnectEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseReconnect = java.util.concurrent.CountDownLatch(1)
+        val reconnectThread = kotlin.concurrent.thread {
+            assertTrue(gate.withExclusive(addr, waitMs = 1_000L, onTimeout = { false }) {
+                reconnectEntered.countDown()
+                assertTrue(releaseReconnect.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                true
+            })
+        }
+        assertTrue(reconnectEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals("rejected", gate.runFind(addr, rejected = { "rejected" }) { "should-not-run" })
+        releaseReconnect.countDown()
+        reconnectThread.join(3_000L)
+    }
+
+    @Test fun earlyCallbackBeforeConnectGattReturnsClosesHandleExactlyOnce() {
+        // Case 1: early failure callback fires before connectGatt returns opened handle.
+        run {
+            val handle = Any()
+            val closes = java.util.concurrent.atomic.AtomicInteger(0)
+            val session = UnpairedFindSession<Any> { h ->
+                assertTrue(h === handle)
+                closes.incrementAndGet()
+            }
+            assertTrue(session.matches(handle))
+            session.fail("findConnectFailed")
+            assertEquals(0, closes.get()) // callback never closes directly
+
+            session.attach(handle)
+            assertEquals("findConnectFailed", session.awaitAndClose(1_000L))
+            session.closeOnce()
+            assertEquals(1, closes.get())
+        }
+
+        // Case 2: early write + onWriteResult completes before connectGatt returns opened handle.
+        run {
+            val handle = Any()
+            val closes = java.util.concurrent.atomic.AtomicInteger(0)
+            val session = UnpairedFindSession<Any> { h ->
+                assertTrue(h === handle)
+                closes.incrementAndGet()
+            }
+            assertTrue(session.matches(handle))
+            assertTrue(session.tryWrite(validate = { null }, write = { true }))
+            session.onWriteResult(true)
+            assertEquals(0, closes.get()) // callback never closes directly
+
+            session.attach(handle)
+            assertEquals(null, session.awaitAndClose(1_000L))
+            session.closeOnce()
+            assertEquals(1, closes.get())
+        }
     }
 
     @Test fun bleAddressGateSerializesSameAddressBindAfterFindWithoutBlockingOtherAddress() {
@@ -263,12 +406,14 @@ class OwnershipTest {
         for (changedState in listOf(Ble.AUTHS or Ble.BOUND, Ble.AUTHS or Ble.CLAIMED)) {
             val closes = java.util.concurrent.atomic.AtomicInteger(0)
             val writes = java.util.concurrent.atomic.AtomicInteger(0)
-            val session = UnpairedFindSession { closes.incrementAndGet() }
+            val session = UnpairedFindSession<Any> { closes.incrementAndGet() }
+            session.attach(Any())
             cache.recordLr(addr, lr, lr, -52, rawState = changedState, rawMv = 3900, rawCard = 0, busy = false)
             assertFalse(session.tryWrite(
                 validate = { cache.checkUnpairedFind(addr, lr).second },
                 write = { writes.incrementAndGet(); true },
             ))
+            assertEquals(0, closes.get())
             assertEquals("permission_denied", session.awaitAndClose(0))
             assertEquals(0, writes.get())
             assertEquals(1, closes.get())

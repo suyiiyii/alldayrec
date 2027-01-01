@@ -254,111 +254,158 @@ object Ble {
     }
 }
 
-/** Per-address gate between short-lived unpaired FIND connections and bind/reconnect flows.
- *  An address undergoing bind rejects new FIND attempts; bind/reconnect awaits any in-flight FIND on
- *  the same address until its GATT handle is fully closed. Different addresses never block each other. */
+/** Per-address exclusive gate shared by unpaired FIND, bind, and BleLink reconnect flows.
+ *  FIND is rejected whenever the same address already has an active/pending FIND, bind, or reconnect;
+ *  bind/reconnect waits until an in-flight FIND finishes disconnect()+close() and releases the slot,
+ *  and fails/retries via onTimeout instead of proceeding concurrently on timeout. Different addresses never block. */
 internal class BleAddressGate {
-    private val lock = Any()
-    private val finds = HashMap<String, java.util.concurrent.CountDownLatch>()
-    private val binds = HashMap<String, Int>()
+    private enum class Owner { FIND, LINK }
+    private val lock = java.util.concurrent.locks.ReentrantLock()
+    private val changed = lock.newCondition()
+    private val active = HashMap<String, Owner>()
+    private val pendingLinks = HashMap<String, Int>()
     private fun key(address: String) = address.trim().uppercase()
 
     fun <T> runFind(address: String, rejected: () -> T, block: () -> T): T {
         val k = key(address)
-        val latch = java.util.concurrent.CountDownLatch(1)
-        synchronized(lock) {
-            if ((binds[k] ?: 0) > 0 || finds.containsKey(k)) return rejected()
-            finds[k] = latch
+        var acquired = false
+        lock.lock()
+        try {
+            if (!active.containsKey(k) && (pendingLinks[k] ?: 0) == 0) {
+                active[k] = Owner.FIND
+                acquired = true
+            }
+        } finally {
+            lock.unlock()
         }
+        if (!acquired) return rejected()
         return try {
             block()
         } finally {
-            synchronized(lock) {
-                if (finds[k] === latch) finds.remove(k)
+            lock.lock()
+            try {
+                if (active[k] == Owner.FIND) active.remove(k)
+                changed.signalAll()
+            } finally {
+                lock.unlock()
             }
-            latch.countDown()
         }
     }
 
-    fun awaitFind(address: String, timeoutMs: Long = 10_000L): Boolean {
+    fun <T> withExclusive(
+        address: String,
+        waitMs: Long = 10_000L,
+        onTimeout: () -> T,
+        block: () -> T,
+    ): T {
         val k = key(address)
-        val latch = synchronized(lock) { finds[k] } ?: return true
-        return latch.await(timeoutMs, TimeUnit.MILLISECONDS)
-    }
-
-    fun <T> withBind(address: String, waitMs: Long = 10_000L, block: () -> T): T {
-        val k = key(address)
-        val pendingFind: java.util.concurrent.CountDownLatch?
-        synchronized(lock) {
-            binds[k] = (binds[k] ?: 0) + 1
-            pendingFind = finds[k]
+        var remainingNs = TimeUnit.MILLISECONDS.toNanos(waitMs.coerceAtLeast(0L))
+        var acquired = false
+        lock.lock()
+        try {
+            pendingLinks[k] = (pendingLinks[k] ?: 0) + 1
+            try {
+                while (active.containsKey(k)) {
+                    if (remainingNs <= 0L) break
+                    remainingNs = changed.awaitNanos(remainingNs)
+                }
+                if (!active.containsKey(k)) {
+                    active[k] = Owner.LINK
+                    acquired = true
+                }
+            } finally {
+                if (!acquired) {
+                    val left = (pendingLinks[k] ?: 1) - 1
+                    if (left <= 0) pendingLinks.remove(k) else pendingLinks[k] = left
+                    changed.signalAll()
+                }
+            }
+        } finally {
+            lock.unlock()
         }
+        if (!acquired) return onTimeout()
         return try {
-            pendingFind?.await(waitMs, TimeUnit.MILLISECONDS)
             block()
         } finally {
-            synchronized(lock) {
-                val left = (binds[k] ?: 1) - 1
-                if (left <= 0) binds.remove(k) else binds[k] = left
+            lock.lock()
+            try {
+                if (active[k] == Owner.LINK) active.remove(k)
+                val left = (pendingLinks[k] ?: 1) - 1
+                if (left <= 0) pendingLinks.remove(k) else pendingLinks[k] = left
+                changed.signalAll()
+            } finally {
+                lock.unlock()
             }
         }
     }
+
+    fun <T> withBind(address: String, waitMs: Long = 10_000L, block: () -> T): T =
+        withExclusive(
+            address,
+            waitMs,
+            onTimeout = { throw java.util.concurrent.TimeoutException("bleAddressBusy") },
+            block = block,
+        )
 }
 
 /** Atomic single-shot lifecycle gate for an unpaired FIND short-link:
- *  once timed out, failed, or closed, late GATT callbacks can never write FIND and close runs at most once. */
-internal class UnpairedFindSession(private val onClose: () -> Unit) {
+ *  GATT callbacks only report terminal outcomes (never close the handle directly); the initiating waiter
+ *  thread solely owns disconnect()+close() and runs it synchronously at most once before releasing the address gate. */
+internal class UnpairedFindSession<T : Any>(private val closeHandle: (T) -> Unit) {
     private val lock = Any()
     private val done = CompletableFuture<String?>()
+    private var handle: T? = null
     private var closed = false
     private var closeInvoked = false
     private var writeAttempted = false
 
     fun isClosed(): Boolean = synchronized(lock) { closed }
 
-    fun tryWrite(validate: () -> String?, write: () -> Boolean): Boolean {
-        var shouldClose = false
-        val started = synchronized(lock) {
-            if (closed || done.isDone || writeAttempted) return false
-            val err = validate()
-            if (err != null) {
-                done.complete(err)
-                closed = true
-                shouldClose = claimCloseLocked()
-                false
-            } else {
-                writeAttempted = true
-                val ok = try { write() } catch (_: Exception) { false }
-                if (!ok) {
-                    done.complete("findWriteFailed")
-                    closed = true
-                    shouldClose = claimCloseLocked()
-                }
-                ok
-            }
+    /** Registers the handle from an early callback before connectGatt returns, or verifies it matches. */
+    fun matches(candidate: T): Boolean = synchronized(lock) {
+        if (closed || closeInvoked) return false
+        if (handle == null) handle = candidate
+        handle === candidate
+    }
+
+    /** Attaches the handle returned by connectGatt on the waiting thread without ever re-opening a closed handle. */
+    fun attach(opened: T) {
+        synchronized(lock) {
+            if (!closeInvoked && handle == null) handle = opened
         }
-        if (shouldClose) runCloseSafely()
-        return started
+    }
+
+    fun tryWrite(validate: () -> String?, write: () -> Boolean): Boolean = synchronized(lock) {
+        if (closed || done.isDone || writeAttempted) return false
+        val err = validate()
+        if (err != null) {
+            done.complete(err)
+            closed = true
+            return false
+        }
+        writeAttempted = true
+        val ok = try { write() } catch (_: Exception) { false }
+        if (!ok) {
+            done.complete("findWriteFailed")
+            closed = true
+        }
+        ok
     }
 
     fun onWriteResult(success: Boolean) {
-        val shouldClose = synchronized(lock) {
+        synchronized(lock) {
             if (closed || done.isDone) return
             done.complete(if (success) null else "findWriteFailed")
             closed = true
-            claimCloseLocked()
         }
-        if (shouldClose) runCloseSafely()
     }
 
     fun fail(code: String) {
-        val shouldClose = synchronized(lock) {
+        synchronized(lock) {
             if (closed || done.isDone) return
             done.complete(code)
             closed = true
-            claimCloseLocked()
         }
-        if (shouldClose) runCloseSafely()
     }
 
     fun awaitAndClose(timeoutMs: Long): String? {
@@ -373,22 +420,23 @@ internal class UnpairedFindSession(private val onClose: () -> Unit) {
                 }
             }
         }
-        val shouldClose = synchronized(lock) {
-            closed = true
-            claimCloseLocked()
-        }
-        if (shouldClose) runCloseSafely()
+        closeOnce()
         return out
     }
 
-    private fun claimCloseLocked(): Boolean {
-        if (closeInvoked) return false
-        closeInvoked = true
-        return true
-    }
-
-    private fun runCloseSafely() {
-        try { onClose() } catch (_: Exception) {}
+    fun closeOnce() {
+        val target = synchronized(lock) {
+            closed = true
+            if (!done.isDone) done.complete("findConnectFailed")
+            if (closeInvoked) return
+            closeInvoked = true
+            val h = handle
+            handle = null
+            h
+        }
+        if (target != null) {
+            try { closeHandle(target) } catch (_: Exception) {}
+        }
     }
 }
 
@@ -537,22 +585,15 @@ class Nearby(private val ctx: Context) {
                 return@runFind "findNotFound"
             }
             val sec = secInt.toByte()
-            val gattRef = java.util.concurrent.atomic.AtomicReference<BluetoothGatt?>()
-            val session = UnpairedFindSession {
-                val g = gattRef.getAndSet(null)
-                try { g?.disconnect() } catch (_: Exception) {}
-                try { g?.close() } catch (_: Exception) {}
+            val session = UnpairedFindSession<BluetoothGatt> { g ->
+                try { g.disconnect() } catch (_: Exception) {}
+                try { g.close() } catch (_: Exception) {}
             }
             var outErr: String? = "findConnectFailed"
             try {
                 val opened = dev.connectGatt(ctx, false, object : BluetoothGattCallback() {
-                    private fun matches(g: BluetoothGatt): Boolean {
-                        if (session.isClosed()) return false
-                        gattRef.compareAndSet(null, g)
-                        return gattRef.get() === g
-                    }
                     override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-                        if (!matches(g)) return
+                        if (!session.matches(g)) return
                         if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                             if (!g.discoverServices()) session.fail("findConnectFailed")
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
@@ -560,7 +601,7 @@ class Nearby(private val ctx: Context) {
                         }
                     }
                     override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-                        if (!matches(g)) return
+                        if (!session.matches(g)) return
                         if (status != BluetoothGatt.GATT_SUCCESS) { session.fail("findConnectFailed"); return }
                         val ch = g.getService(Ble.STORE)?.getCharacteristic(Ble.FIND)
                         if (ch == null) { session.fail("findUnsupported"); return }
@@ -568,8 +609,7 @@ class Nearby(private val ctx: Context) {
                         session.tryWrite(
                             validate = { cache.checkUnpairedFind(address, name).second },
                             write = {
-                                if (gattRef.get() !== g) false
-                                else if (Build.VERSION.SDK_INT >= 33) {
+                                if (Build.VERSION.SDK_INT >= 33) {
                                     g.writeCharacteristic(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
                                 } else {
                                     ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
@@ -580,7 +620,7 @@ class Nearby(private val ctx: Context) {
                         )
                     }
                     override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
-                        if (!matches(g)) return
+                        if (!session.matches(g)) return
                         session.onWriteResult(status == BluetoothGatt.GATT_SUCCESS)
                     }
                 }, BluetoothDevice.TRANSPORT_LE)
@@ -588,18 +628,12 @@ class Nearby(private val ctx: Context) {
                     session.fail("findConnectFailed")
                     outErr = session.awaitAndClose(0)
                 } else {
-                    gattRef.set(opened)
-                    if (session.isClosed()) {
-                        gattRef.getAndSet(null)?.let {
-                            try { it.disconnect() } catch (_: Exception) {}
-                            try { it.close() } catch (_: Exception) {}
-                        }
-                    }
+                    session.attach(opened)
                     outErr = session.awaitAndClose(8_000L)
                 }
                 outErr
             } finally {
-                session.awaitAndClose(0)
+                session.closeOnce()
                 Ble.logFind("nearby", target ?: dev.name, secInt, SystemClock.elapsedRealtime() - t0, outErr, events)
             }
         }
@@ -760,21 +794,36 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                     return@postDelayed retry(say("away")) { scan() }
                 Thread {
                     try {
-                        Ble.addressGate.awaitFind(r.device.address)
-                        val bonded = r.device.bondState == BluetoothDevice.BOND_BONDED
-                        check(bonded && (st < 0 || st and 1 != 0))
-                        val flags = Ownership.scan(ctx, name, r.device.address).flags
-                        check(flags < 0 || flags and 1 != 0)
-                        val access = Ownership(ctx, prefs, name, r.device.address, flags)
-                        access.prepareLink()
-                        main.post {
-                            if (on && gatt == null && access.valid() && prefs.getString("bleName", null) == name &&
-                                prefs.getString("bleAddress", null) == access.address) {
-                                permit = access
-                                connect(r.device, false)
-                            } else access.close()
+                        val started = Ble.addressGate.withExclusive(
+                            r.device.address,
+                            onTimeout = { false },
+                        ) {
+                            val bonded = r.device.bondState == BluetoothDevice.BOND_BONDED
+                            check(bonded && (st < 0 || st and 1 != 0))
+                            val flags = Ownership.scan(ctx, name, r.device.address).flags
+                            check(flags < 0 || flags and 1 != 0)
+                            val access = Ownership(ctx, prefs, name, r.device.address, flags)
+                            access.prepareLink()
+                            val posted = CompletableFuture<Unit>()
+                            val enqueued = main.post {
+                                try {
+                                    if (on && gatt == null && access.valid() && prefs.getString("bleName", null) == name &&
+                                        prefs.getString("bleAddress", null) == access.address) {
+                                        permit = access
+                                        connect(r.device, false)
+                                    } else access.close()
+                                } finally {
+                                    posted.complete(Unit)
+                                }
+                            }
+                            if (!enqueued) access.close()
+                            else runCatching { posted.get(5_000L, TimeUnit.MILLISECONDS) }
+                            true
                         }
-                    } catch (_: Exception) { retry(say("linkError", "detail" to "permission_denied"), 30000) { scan() } }
+                        if (!started) main.post { if (on && gatt == null) retry(say("away")) { scan() } }
+                    } catch (_: Exception) {
+                        main.post { if (on && gatt == null) retry(say("linkError", "detail" to "permission_denied"), 30000) { scan() } }
+                    }
                 }.start()
             }, 2000)
         }
