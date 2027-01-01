@@ -179,7 +179,7 @@
     "apk": "下载安卓 App",
     "reinstall": "如果你用的是 1.9.0 或更早的 GitHub 版，请先传完旧录音，另存需要的本地副本，再卸载旧版。从 GitHub 下载新版，安装后重新扫码。手机上只保留一个版本，避免争抢录音设备。",
     "apkGithub": "去 GitHub 下载安卓 App",
-    "ios": "iPhone：App 没有上架 App Store，要用 Xcode 从源码构建，步骤见 {link}。",
+    "ios": "iPhone：从 {store} 安装。中国大陆和欧盟区暂未上架，要用 Xcode 从源码构建，步骤见 {link}。",
     "iosLink": "说明",
     "scan": "扫码登录",
     "scanHow": "在 App 里点「扫码连接」扫这个二维码（已登录的在「我的 › 账号」里），服务器地址和 Token 会自动填好；用手机相机扫，会打开已登录的网页",

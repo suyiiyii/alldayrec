@@ -111,7 +111,9 @@ class Recorder {
       _ch.invokeMethod<Uint8List>('deviceCommand', {
         'op': op, 'device': device, 'payload': payload, 'expect': expect, 'timeout': timeout,
       });
-  static Future<void> commandLog(Map fields) => _ch.invokeMethod('commandLog', {'fields': fields});
+  /// [fields] of a raw command name its op, those of a semantic action only the action: the log line shows either.
+  static Future<void> commandLog(Map fields) =>
+      _ch.invokeMethod('commandLog', {'fields': fields, 'label': fields['op'] ?? fields['action'] ?? '-'});
   static Future<void> shareText(String text) => _ch.invokeMethod('shareText', {'text': text});
   static Future<void> notifyLocal(String title, String body, String? link, String? tag) =>
       _ch.invokeMethod('notifyLocal', {'title': title, 'body': body, 'link': link, 'tag': tag});

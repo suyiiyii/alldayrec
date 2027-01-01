@@ -17,7 +17,7 @@ const board = 'LR-N6-2022-ABCD';
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('live_record/recorder');
-  final writes = <Map>[], logs = <Map>[];
+  final writes = <Map>[], logs = <Map>[], labels = <Object?>[];
   final calls = <String>[];
   var device = board;
   var connected = true;
@@ -34,6 +34,7 @@ void main() {
     replySize = 2;
     calls.clear();
     logs.clear();
+    labels.clear();
     writes.clear();
     binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call.method);
@@ -54,6 +55,7 @@ void main() {
           return args['expect'] ? (Uint8List(replySize)..first = args['op'] | 128) : null;
         case 'commandLog':
           logs.add(call.arguments['fields']);
+          labels.add(call.arguments['label']);
         case 'version':
           return '1.9.0+191';
       }
@@ -146,6 +148,15 @@ void main() {
     expect(writes.length, 80);
     expect(logs.length, 261);
     expect(logs.first['outcome'], 'rejected_opcode');
+  });
+
+  test('the log line names the op, or the action when there is no op', () async {
+    await run({...base, 'kind': 'silent'});
+    for (final action in ['start', 'format']) {
+      await runner.action('account', 'label-$action', action, () async => true, (_) async => {});
+    }
+    await expectLater(run({...base, 'op': null, 'command_id': 'command-2'}), fails('opcode_forbidden'));
+    expect(labels, ['0x40', 'start', 'format', '-']);
   });
 
   test('cancel, default confirmation, persistent id, account isolation and busy', () async {

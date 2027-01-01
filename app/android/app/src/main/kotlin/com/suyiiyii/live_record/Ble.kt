@@ -942,7 +942,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
 
     /** A CTRL command and its reply (op), other replies passed over; null: none in [waitMs]. */
     private fun reply(g: BluetoothGatt, cmd: ByteArray, op: Int, waitMs: Long = 15_000): ByteArray? {
-        ctrl.removeIf { it[0] == op.toByte() }
+        ctrl.removeIf { it.isNotEmpty() && it[0] == op.toByte() }
         write(g, Ble.STORE, Ble.CTRL, cmd)
         val until = System.currentTimeMillis() + waitMs
         while (System.currentTimeMillis() < until) {
