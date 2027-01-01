@@ -154,9 +154,13 @@ class NativeBridge {
         final action = boardActions.contains(name) || const ['start','stop','resume'].contains(name) ? name : method;
         result = await commands.action(owner, args['command_id'], action, allowed, (commit) async {
           if (beanRequest) {
+            final status = await snapshot();
+            if (status['connected'] != true || status['hw']?['name'] == null) {
+              throw PlatformException(code: 'device_not_connected');
+            }
             if (_verifier.isEmpty || !clicked || tappedDevice == null || !(tappedDevice.startsWith('D3200-')) ||
                 await evaluate('$guard && window.$_verifier?.(${jsonEncode(raw)}) === true') != true ||
-                (await snapshot())['hw']?['name'] != tappedDevice) {
+                status['hw']['name'] != tappedDevice) {
               throw PlatformException(code: 'user_gesture_required');
             }
           }

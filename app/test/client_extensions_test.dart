@@ -21,12 +21,15 @@ void main() {
   final calls = <String>[];
   var device = board;
   var connected = true;
+  var model = 'LR-P2', battery = 88;
   String? nativeFailure;
   var replySize = 2;
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     device = board;
     connected = true;
+    model = 'LR-P2';
+    battery = 88;
     nativeFailure = null;
     replySize = 2;
     calls.clear();
@@ -36,7 +39,13 @@ void main() {
       calls.add(call.method);
       switch (call.method) {
         case 'status':
-          return {'connected': connected, 'source': 'ble', 'hw': {'name': device, 'battery': 88, 'private': 'hidden'}};
+          return {'connected': connected, 'source': 'ble', 'hw': {'name': device, 'battery': battery, 'model': model, 'private': 'hidden'}};
+        case 'recorder':
+          return {'name': device};
+        case 'boardAction':
+          return {};
+        case 'deviceName':
+          return 'phone';
         case 'deviceCommand':
           final args = call.arguments as Map;
           if (nativeFailure != null) throw PlatformException(code: nativeFailure!);
@@ -244,6 +253,28 @@ void main() {
     }
   });
 
+  testWidgets('web DFU blocks USB-only and low power before prompting and checks again after consent', (tester) async {
+    await tester.pumpWidget(const MaterialApp(localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales, home: Scaffold(body: Text('device'))));
+    final context = tester.element(find.text('device'));
+    Future<Map> prepare() => prepareBoardAction(context, board, 'firmware_update', () async => true, firmwareModel: model);
+    model = 'LR-P1';
+    await expectLater(prepare(), fails('device_not_supported'));
+    model = 'LR-P2';
+    battery = 19;
+    await expectLater(prepare(), fails('busy'));
+    expect(find.byType(AlertDialog), findsNothing);
+    battery = 90;
+    final check = expectLater(prepare(), fails('busy'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsOneWidget);
+    battery = 15;
+    await tester.tap(find.byType(FilledButton));
+    await tester.pumpAndSettle();
+    await check;
+    expect(calls, isNot(contains('dfu')));
+  });
+
   test('bean requires a visible native tap and matching click once, bound to this device and document', () async {
     device = 'D3200-ABCD';
     var visible = true, click = false, executed = 0;
@@ -262,6 +293,11 @@ void main() {
     await bridge.receive(jsonEncode({'method':'capabilities','id':'init'}));
     bridge.installClick();
     expect(replies.last, contains('"device_actions":[]'));
+    connected = false;
+    await send('offline-01');
+    expect(replies.last, contains('device_not_connected'));
+    expect(executed, 0);
+    connected = true;
     for (final action in ['start','pause','resume','stop']) {
       await send('auto-$action', action);
       expect(replies.last, contains('user_gesture_required'));

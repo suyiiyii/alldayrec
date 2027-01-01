@@ -120,6 +120,18 @@ bool isDfuBatteryTooLow({int? battery, int? mv, String? charge}) {
   return false;
 }
 
+// Web requests cannot opt into a low-battery override or use a USB-only model.
+void checkBridgeDfu(Map? hw, {Object? expectedModel}) {
+  final model = hw?['model'];
+  if (model is! String || model.isEmpty || model == 'LR-P1') {
+    throw PlatformException(code: 'device_not_supported');
+  }
+  if (expectedModel != null && model != expectedModel) throw PlatformException(code: 'cancelled');
+  if (isDfuBatteryTooLow(battery: hw!['battery'], mv: hw['mv'], charge: hw['charge'])) {
+    throw PlatformException(code: 'busy');
+  }
+}
+
 Future<http.Response> _get(String path, [Settings? account]) async {
   final s = account ?? await Settings.load();
   return http.get(Uri.parse('${s.server}$path'), headers: {'Authorization': 'Bearer ${s.token}'}).timeout(const Duration(seconds: 60));
@@ -401,6 +413,7 @@ Future<void> installFirmware(Map m, int? battery, int? mv, String? charge,
   if (current != null) {
     final hw = (await Recorder.status())['hw'] as Map?;
     if (hw?['model'] != m['model'] || !await current()) throw PlatformException(code: 'cancelled');
+    checkBridgeDfu(hw, expectedModel: m['model']);
     battery = hw?['battery']; mv = hw?['mv']; charge = hw?['charge'];
   }
   // Both platform implementations independently check SHA-256, model and battery.

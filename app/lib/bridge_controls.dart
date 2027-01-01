@@ -95,6 +95,7 @@ extension _BridgeControls on _HomeState {
           !const ['phone', 'ble', 'bean'].contains(source)) {
         fail();
       }
+      if (source == 'bean' && (summary['connected'] != true || device == null)) fail('device_not_connected');
       if (source != summary['source'] || (source == 'phone') == ble) {
         fail('device_not_supported');
       }
@@ -131,7 +132,7 @@ extension _BridgeControls on _HomeState {
         return recorderSummary(await _bridgeState());
       }
       if (source == 'bean') {
-        if (device == null || device != args['_clicked'] || device != (await Recorder.recorder())['name']) {
+        if (device != args['_clicked'] || device != (await Recorder.recorder())['name']) {
           fail('user_gesture_required');
         }
         await commit();
@@ -170,7 +171,8 @@ extension _BridgeControls on _HomeState {
     Map? firmware;
     if (op == 'firmware_update') {
       if (version is! String || version.trim().isEmpty) fail();
-      if (hw['model'] is! String || (Platform.isAndroid && (await Recorder.recorder())['bootloader'] == '0.6.0')) {
+      checkBridgeDfu(hw);
+      if (Platform.isAndroid && (await Recorder.recorder())['bootloader'] == '0.6.0') {
         fail('device_not_supported');
       }
       firmware = await boardFirmware(hw['model'], version, settings!);
@@ -185,6 +187,7 @@ extension _BridgeControls on _HomeState {
       account: settings,
       file: file,
       force: force,
+      firmwareModel: firmware?['model'],
       detail: switch (op) {
         'gain' => '$gain dB',
         'firmware_update' => '$version',
@@ -192,9 +195,6 @@ extension _BridgeControls on _HomeState {
         _ => '',
       },
     );
-    if (firmware != null && isDfuBatteryTooLow(battery: hw['battery'], mv: hw['mv'], charge: hw['charge'])) {
-      fail('busy');
-    }
     await commit();
     if (!mounted) fail('cancelled');
     final l = AppLocalizations.of(context);

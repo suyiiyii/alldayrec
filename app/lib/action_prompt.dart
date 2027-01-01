@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'firmware.dart' show checkBridgeDfu;
 import 'l10n/app_localizations.dart';
 import 'recorder.dart';
 import 'recorder_status.dart';
@@ -118,6 +119,7 @@ Future<Map> prepareBoardAction(
   bool connected = true,
   bool bean = false,
   Settings? account,
+  String? firmwareModel,
 }) async {
   final l = AppLocalizations.of(context);
   final zh = l.localeName.startsWith('zh');
@@ -137,11 +139,14 @@ Future<Map> prepareBoardAction(
   }
   if (!await trusted()) throw PlatformException(code: 'untrusted_origin');
   final facts = connected && !bean
-      ? await Recorder.boardAction(device, 'inspect', {'file': ?file, 'delete': action == 'delete'})
+      ? await Recorder.boardAction(device, 'inspect', {'file': ?file})
       : <String, dynamic>{};
   if (action == 'format' &&
       (facts['kb'] is! int || facts['kb'] <= 0 || !const {'ok', 'blank'}.contains(facts['card']))) {
     throw PlatformException(code: 'invalid_params');
+  }
+  if (action == 'firmware_update') {
+    checkBridgeDfu((await Recorder.status())['hw'], expectedModel: firmwareModel);
   }
   final prompts = config?['action_prompts'];
   final pause = config?['capture_upload'];
@@ -189,6 +194,7 @@ Future<Map> prepareBoardAction(
       !await trusted()) {
     throw PlatformException(code: 'cancelled');
   }
+  if (action == 'firmware_update') checkBridgeDfu(after['hw'], expectedModel: firmwareModel);
   return {...facts, 'force': force, 'file': ?file, 'defaultPause': defaultPause};
 }
 
