@@ -358,32 +358,89 @@ def _write_private_json(path: Path, data: dict[str, Any]) -> None:
         pass
 
 
-def load_cached_auth(cache_path: Path, *, expected_server: str | None = None, now: int | None = None) -> AuthMaterial | None:
+def _token_fingerprint(server: str, token: str) -> str:
+    """One-way domain-separated fingerprint scoping cached certs to (server, bearer token); never stores raw tokens."""
+    return hashlib.sha256(b"LR2/cache-token\0" + server.rstrip("/").encode("utf-8") + b"\0" + token.encode("utf-8")).hexdigest()
+
+
+def _parse_cached_entry(raw: dict[str, Any], *, expected_server: str | None = None, now: int | None = None) -> AuthMaterial | None:
+    cached_server = str(raw.get("server") or "").rstrip("/")
+    if expected_server and cached_server and cached_server != expected_server.rstrip("/"):
+        return None
+    priv = bytes.fromhex(raw["phone_priv"])
+    cert = bytes.fromhex(raw["cert"])
+    Ed25519PrivateKey, _ = _ed25519()
+    pub = Ed25519PrivateKey.from_private_bytes(priv).public_key().public_bytes_raw()
+    info = parse_cert(cert, verify_sig=True, now=int(time.time()) if now is None else now)
+    if info["phone_pub"] != pub:
+        raise AuthError("cached private key does not match cached certificate phone_pub")
+    return AuthMaterial(
+        phone_priv=priv,
+        phone_pub=pub,
+        cert=cert,
+        tenant_id=str(raw.get("tenant_id") or ""),
+        tenant_id_hash=info["tenant_id_hash"],
+        tenant_root_pub=info["tenant_root_pub"],
+        issued_at=info["issued_at"],
+        expires_at=info["expires_at"],
+        server=cached_server,
+    )
+
+
+def _read_cache_doc(cache_path: Path) -> dict[str, Any] | None:
     if not cache_path.is_file():
         return None
+    raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise AuthError(f"auth cache {cache_path} is not a JSON object")
+    return raw
+
+
+def load_cached_auth(
+    cache_path: Path,
+    *,
+    expected_server: str | None = None,
+    token: str | None = None,
+    now: int | None = None,
+) -> AuthMaterial | None:
+    """Load a cached v2 cert. When `token` is supplied, only an entry bound to that exact (server, token) matches."""
     try:
-        raw = json.loads(cache_path.read_text(encoding="utf-8"))
-        cached_server = str(raw.get("server") or "").rstrip("/")
-        if expected_server and cached_server and cached_server != expected_server.rstrip("/"):
+        doc = _read_cache_doc(cache_path)
+        if doc is None:
             return None
-        priv = bytes.fromhex(raw["phone_priv"])
-        cert = bytes.fromhex(raw["cert"])
-        Ed25519PrivateKey, _ = _ed25519()
-        pub = Ed25519PrivateKey.from_private_bytes(priv).public_key().public_bytes_raw()
-        info = parse_cert(cert, verify_sig=True, now=int(time.time()) if now is None else now)
-        if info["phone_pub"] != pub:
-            raise AuthError("cached private key does not match cached certificate phone_pub")
-        return AuthMaterial(
-            phone_priv=priv,
-            phone_pub=pub,
-            cert=cert,
-            tenant_id=str(raw.get("tenant_id") or ""),
-            tenant_id_hash=info["tenant_id_hash"],
-            tenant_root_pub=info["tenant_root_pub"],
-            issued_at=info["issued_at"],
-            expires_at=info["expires_at"],
-            server=cached_server,
-        )
+        entries = doc.get("entries") if isinstance(doc.get("entries"), dict) else {}
+        if token:
+            if expected_server:
+                fp = _token_fingerprint(expected_server, token)
+                entry = entries.get(fp)
+                if entry is None and doc.get("token_fp") == fp:
+                    entry = doc
+                return _parse_cached_entry(entry, expected_server=expected_server, now=now) if entry else None
+            # Token supplied without --server: match only an entry whose (entry.server, token) fingerprint matches
+            candidates = list(entries.values()) or ([doc] if "cert" in doc else [])
+            for entry in candidates:
+                srv = str(entry.get("server") or "").rstrip("/")
+                if srv and entry.get("token_fp") == _token_fingerprint(srv, token):
+                    return _parse_cached_entry(entry, now=now)
+            return None
+
+        # Offline mode (no token supplied): use the active entry (or top-level legacy single-entry format)
+        active_fp = doc.get("active")
+        if active_fp and active_fp in entries:
+            mat = _parse_cached_entry(entries[active_fp], expected_server=expected_server, now=now)
+            if mat is not None:
+                return mat
+        if expected_server and entries:
+            matches = [
+                e for e in entries.values()
+                if str(e.get("server") or "").rstrip("/") == expected_server.rstrip("/")
+            ]
+            if len(matches) == 1:
+                return _parse_cached_entry(matches[0], expected_server=expected_server, now=now)
+            return None
+        if "cert" in doc:
+            return _parse_cached_entry(doc, expected_server=expected_server, now=now)
+        return None
     except AuthError:
         raise
     except Exception as e:
@@ -391,17 +448,24 @@ def load_cached_auth(cache_path: Path, *, expected_server: str | None = None, no
 
 
 def fetch_cert(server: str, token: str, cache_path: Path | None = None, *, timeout: float = 15.0) -> AuthMaterial:
-    """Generate/reuse a local Ed25519 keypair, request a 100-year v2 tenant cert, verify it, and cache it (0600)."""
+    """Generate/reuse a per-tenant Ed25519 keypair, request a 100-year v2 tenant cert, verify it, and cache it (0600)."""
     Ed25519PrivateKey, _ = _ed25519()
     base = server.rstrip("/")
+    tok_fp = _token_fingerprint(base, token)
     priv_bytes: bytes | None = None
+    existing_doc: dict[str, Any] = {}
     if cache_path and cache_path.is_file():
         try:
-            old = json.loads(cache_path.read_text(encoding="utf-8"))
-            if str(old.get("server") or "").rstrip("/") == base and old.get("phone_priv"):
-                priv_bytes = bytes.fromhex(old["phone_priv"])
+            existing_doc = _read_cache_doc(cache_path) or {}
+            entries = existing_doc.get("entries") if isinstance(existing_doc.get("entries"), dict) else {}
+            prev = entries.get(tok_fp)
+            if prev is None and existing_doc.get("token_fp") == tok_fp:
+                prev = existing_doc
+            if prev and prev.get("phone_priv"):
+                priv_bytes = bytes.fromhex(prev["phone_priv"])
         except Exception:
             priv_bytes = None
+            existing_doc = {}
     if priv_bytes is None:
         key = Ed25519PrivateKey.generate()
         priv_bytes = key.private_bytes_raw()
@@ -460,22 +524,23 @@ def fetch_cert(server: str, token: str, cache_path: Path | None = None, *, timeo
         server=base,
     )
     if cache_path:
-        _write_private_json(
-            cache_path,
-            {
-                "protocol_version": PROTO_V2,
-                "cert_version": CERT_VERSION,
-                "server": base,
-                "tenant_id": tenant_id,
-                "tenant_id_hash": info["tenant_id_hash"].hex(),
-                "tenant_root_pub": info["tenant_root_pub"].hex(),
-                "phone_pub": pub_bytes.hex(),
-                "phone_priv": priv_bytes.hex(),
-                "cert": cert.hex(),
-                "issued_at": info["issued_at"],
-                "expires_at": info["expires_at"],
-            },
-        )
+        entry = {
+            "protocol_version": PROTO_V2,
+            "cert_version": CERT_VERSION,
+            "server": base,
+            "token_fp": tok_fp,
+            "tenant_id": tenant_id,
+            "tenant_id_hash": info["tenant_id_hash"].hex(),
+            "tenant_root_pub": info["tenant_root_pub"].hex(),
+            "phone_pub": pub_bytes.hex(),
+            "phone_priv": priv_bytes.hex(),
+            "cert": cert.hex(),
+            "issued_at": info["issued_at"],
+            "expires_at": info["expires_at"],
+        }
+        entries = dict(existing_doc.get("entries")) if isinstance(existing_doc.get("entries"), dict) else {}
+        entries[tok_fp] = entry
+        _write_private_json(cache_path, {**entry, "active": tok_fp, "entries": entries})
     return mat
 
 
@@ -485,11 +550,16 @@ def resolve_auth(opts: AuthOptions | None = None) -> AuthMaterial:
     token = o.token or os.environ.get("LR_TOKEN") or None
     cache = o.auth_cache or (Path(os.environ["LR_AUTH_CACHE"]).expanduser() if os.environ.get("LR_AUTH_CACHE") else DEFAULT_CACHE)
 
-    cached = load_cached_auth(cache, expected_server=server)
+    cached = load_cached_auth(cache, expected_server=server, token=token)
     if cached is not None:
         return cached
     if server and token:
         return fetch_cert(server, token, cache)
+    if token and not server:
+        raise AuthError(
+            f"no cached v2 cert in {cache} matches the supplied --token; "
+            f"also pass --server URL to fetch a certificate for this tenant"
+        )
     raise AuthError(
         f"board requires LR v2 tenant-certificate auth, but no valid cert was found at {cache}. "
         f"Fetch one once with: python3 lr_auth.py fetch --server URL --token TOKEN "
@@ -720,13 +790,14 @@ class BumbleLink:
             await asyncio.wait_for(self._conn.encrypt(), timeout=12.0)
         except InvalidOperationError:
             await asyncio.wait_for(self._conn.pair(), timeout=20.0)
-        except BaseException:
+        except BaseException as e:
+            if not isinstance(e, asyncio.TimeoutError):
+                try:
+                    await self._dev.keystore.delete(str(self._conn.peer_address))
+                except Exception:
+                    pass
             if not self.is_connected:
                 raise
-            try:
-                await self._dev.keystore.delete(str(self._conn.peer_address))
-            except Exception:
-                pass
             await asyncio.wait_for(self._conn.pair(), timeout=20.0)
 
     async def read_gatt_char(self, char_uuid: str) -> bytes:
@@ -1292,14 +1363,46 @@ def selftest() -> None:
 
     asyncio.run(run_async())
 
-    # 4) Verify lr_status decoding including BIT(5..7) (LR_AUTHS, LR_CLAIMED, LR_DEBUG)
+    # 4) Verify cache isolation by (server, token) so tenant B never reuses tenant A's cached cert
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        cp = Path(td) / "auth.json"
+        srv = "http://127.0.0.1:8770"
+        fp_a, fp_b = _token_fingerprint(srv, "tok-a"), _token_fingerprint(srv, "tok-b")
+        entry_a = {
+            "server": srv, "token_fp": fp_a, "tenant_id": "tenant_a",
+            "phone_priv": mat_a1.phone_priv.hex(), "cert": mat_a1.cert.hex(),
+        }
+        entry_b = {
+            "server": srv, "token_fp": fp_b, "tenant_id": "tenant_b",
+            "phone_priv": mat_b1.phone_priv.hex(), "cert": mat_b1.cert.hex(),
+        }
+        _write_private_json(cp, {**entry_a, "active": fp_a, "entries": {fp_a: entry_a}})
+        now_t = vec["issued_at"]
+        # Same server + tenant A token -> hits tenant A cache
+        hit_a = load_cached_auth(cp, expected_server=srv, token="tok-a", now=now_t)
+        assert hit_a and hit_a.tenant_id_hash == mat_a1.tenant_id_hash
+        # Same server + tenant B token -> MUST NOT return tenant A's cert
+        assert load_cached_auth(cp, expected_server=srv, token="tok-b", now=now_t) is None
+        # Tenant B token without server -> MUST NOT fall back to tenant A
+        assert load_cached_auth(cp, token="tok-b", now=now_t) is None
+        # Both tenants cached under the same server -> each token selects its own cert; offline uses active
+        _write_private_json(cp, {**entry_b, "active": fp_b, "entries": {fp_a: entry_a, fp_b: entry_b}})
+        got_a = load_cached_auth(cp, expected_server=srv, token="tok-a", now=now_t)
+        got_b = load_cached_auth(cp, expected_server=srv, token="tok-b", now=now_t)
+        got_off = load_cached_auth(cp, now=now_t)
+        assert got_a and got_a.tenant_id_hash == mat_a1.tenant_id_hash
+        assert got_b and got_b.tenant_id_hash == mat_b1.tenant_id_hash
+        assert got_off and got_off.tenant_id_hash == mat_b1.tenant_id_hash
+
+    # 5) Verify lr_status decoding including BIT(5..7) (LR_AUTHS, LR_CLAIMED, LR_DEBUG)
     st_dbg = parse_status(bytes([0xE3, 189, 0]))
     assert st_dbg and st_dbg["bound"] and st_dbg["connected"] and st_dbg["auths"] and st_dbg["claimed"] and st_dbg["debug"]
     assert st_dbg["mv20_mv"] == 3780 and st_dbg["store_err"] == 0 and "DEBUG!" in format_status(st_dbg)
     st_ok = parse_status(bytes([0x63, 189, 0]))
     assert st_ok and not st_ok["debug"] and "DEBUG!" not in format_status(st_ok)
 
-    print(f"lr_auth.py selftest ok ({case_count} shared vectors + 8 link checks)")
+    print(f"lr_auth.py selftest ok ({case_count} shared vectors + 8 link checks + tenant cache isolation)")
 
 
 def main() -> int:
