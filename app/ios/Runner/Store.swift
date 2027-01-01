@@ -888,3 +888,173 @@ struct MicInput {
     quietSamples = energy < Float(pcm.count) * 3.16228e-9 ? min(80000, quietSamples + pcm.count) : 0
   }
 }
+
+/// Foreground away probe candidate: same full LR name, unbound (`LR_BOUND == 0`), and a new peripheral UUID.
+struct BleRepairCandidate: Equatable {
+  let name: String
+  let id: String
+  let rssi: Int
+  let discoveredAt: TimeInterval
+}
+
+/// Pure state machine for bounded foreground short-scans while a bound LR recorder stays `away` on an old `bleId`.
+/// Never scans in background, when connected, when unbound/kicked, or without a stored `bleId`; cools down between
+/// scans and only emits a candidate for an exact same-name, unbound (`state >= 0 && state & 1 == 0`), connectable
+/// peripheral whose identifier differs from the stored `bleId`.
+struct BleRepairProbe {
+  static let defaultAwayDelay: TimeInterval = 6
+  static let defaultScanDuration: TimeInterval = 5
+  static let defaultCooldown: TimeInterval = 30
+  static let defaultCandidateTtl: TimeInterval = 90
+
+  enum Action: Equatable {
+    case none
+    case scheduleStart(after: TimeInterval)
+    case startScan(duration: TimeInterval)
+    case stopScan
+  }
+
+  let awayDelay: TimeInterval
+  let scanDuration: TimeInterval
+  let cooldown: TimeInterval
+  let candidateTtl: TimeInterval
+
+  private(set) var foreground = false
+  private(set) var away = false
+  private(set) var eligibleSince: TimeInterval?
+  private(set) var scanning = false
+  private(set) var scanStartedAt: TimeInterval?
+  private(set) var lastScanEndedAt: TimeInterval?
+  private(set) var candidate: BleRepairCandidate?
+
+  init(awayDelay: TimeInterval = defaultAwayDelay,
+       scanDuration: TimeInterval = defaultScanDuration,
+       cooldown: TimeInterval = defaultCooldown,
+       candidateTtl: TimeInterval = defaultCandidateTtl) {
+    self.awayDelay = awayDelay
+    self.scanDuration = scanDuration
+    self.cooldown = cooldown
+    self.candidateTtl = candidateTtl
+  }
+
+  /// Strict candidate filter: exact same full LR name, scan-response manufacturer state present with `LR_BOUND == 0`
+  /// (bit 0 clear) and not busy (bit 1 clear, connectable != false), and a different identifier from `currentId`.
+  static func match(boundName: String?, currentId: String?, discoveredId: String, advertisedName: String?,
+                    state: Int, connectable: Bool?) -> Bool {
+    guard let bound = boundName, Store.fullName(bound) else { return false }
+    guard let cur = currentId?.trimmingCharacters(in: .whitespacesAndNewlines), !cur.isEmpty else { return false }
+    let disc = discoveredId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !disc.isEmpty, disc.caseInsensitiveCompare(cur) != .orderedSame else { return false }
+    guard advertisedName == bound, Store.fullNameConfirmed(advertisedName, state: state) else { return false }
+    guard (state & 1) == 0, (state & 2) == 0, connectable != false else { return false }
+    return true
+  }
+
+  /// Validates an explicit user tap to switch `bleId` to `targetId` for `expectedName`.
+  static func validSwitch(boundName: String?, expectedName: String, currentId: String?, targetId: String,
+                          candidate: BleRepairCandidate?) -> String? {
+    guard let bound = boundName, Store.fullName(bound), bound == expectedName else { return nil }
+    guard let cur = currentId?.trimmingCharacters(in: .whitespacesAndNewlines), !cur.isEmpty else { return nil }
+    let next = targetId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !next.isEmpty, next.caseInsensitiveCompare(cur) != .orderedSame else { return nil }
+    guard let cand = candidate, cand.name == bound,
+          cand.id.caseInsensitiveCompare(next) == .orderedSame else { return nil }
+    return next
+  }
+
+  mutating func update(foreground: Bool, away: Bool, hasBoundDevice: Bool, now: TimeInterval) -> Action {
+    self.foreground = foreground
+    self.away = away
+    if !hasBoundDevice {
+      let wasScanning = scanning
+      scanning = false
+      scanStartedAt = nil
+      eligibleSince = nil
+      candidate = nil
+      if !away { lastScanEndedAt = nil }
+      return wasScanning ? .stopScan : .none
+    }
+    if let cand = candidate, now - cand.discoveredAt >= candidateTtl {
+      candidate = nil
+    }
+    let eligible = foreground && away
+    if !eligible {
+      let wasScanning = scanning
+      if wasScanning {
+        scanning = false
+        scanStartedAt = nil
+        lastScanEndedAt = now
+      }
+      eligibleSince = nil
+      return wasScanning ? .stopScan : .none
+    }
+    if candidate != nil {
+      if scanning {
+        scanning = false
+        scanStartedAt = nil
+        lastScanEndedAt = now
+        return .stopScan
+      }
+      return .none
+    }
+    if eligibleSince == nil { eligibleSince = now }
+    if scanning {
+      if now - (scanStartedAt ?? now) >= scanDuration {
+        scanning = false
+        scanStartedAt = nil
+        lastScanEndedAt = now
+        return .stopScan
+      }
+      return .none
+    }
+    let readyByAway = (eligibleSince ?? now) + awayDelay
+    let readyByCooldown = lastScanEndedAt.map { $0 + cooldown } ?? -.infinity
+    let nextStart = max(readyByAway, readyByCooldown)
+    if now >= nextStart {
+      scanning = true
+      scanStartedAt = now
+      return .startScan(duration: scanDuration)
+    }
+    return .scheduleStart(after: nextStart - now)
+  }
+
+  mutating func finishScan(now: TimeInterval) -> Action {
+    guard scanning else { return .none }
+    scanning = false
+    scanStartedAt = nil
+    lastScanEndedAt = now
+    return .stopScan
+  }
+
+  mutating func onDiscover(boundName: String?, currentId: String?, discoveredId: String, advertisedName: String?,
+                           state: Int, connectable: Bool?, rssi: Int, now: TimeInterval) -> BleRepairCandidate? {
+    guard scanning, foreground, away else { return nil }
+    guard Self.match(boundName: boundName, currentId: currentId, discoveredId: discoveredId,
+                     advertisedName: advertisedName, state: state, connectable: connectable) else { return nil }
+    let cand = BleRepairCandidate(name: boundName!, id: discoveredId, rssi: rssi, discoveredAt: now)
+    candidate = cand
+    scanning = false
+    scanStartedAt = nil
+    lastScanEndedAt = now
+    return cand
+  }
+
+  mutating func onConnected() {
+    away = false
+    eligibleSince = nil
+    scanning = false
+    scanStartedAt = nil
+    lastScanEndedAt = nil
+    candidate = nil
+  }
+
+  mutating func consumeCandidate() -> BleRepairCandidate? {
+    let cand = candidate
+    candidate = nil
+    scanning = false
+    scanStartedAt = nil
+    eligibleSince = nil
+    lastScanEndedAt = nil
+    return cand
+  }
+}
