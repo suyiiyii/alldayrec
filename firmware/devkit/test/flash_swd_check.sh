@@ -56,6 +56,11 @@ for t in pyocd nrfjprog probe-rs; do
   chip 00052840 41414430 ffffff00; refuses "put UICR.APPROTECT right first" $S --flash "$HEX" --id $ID
   chip 00052832 41414430 ffffffff; refuses "not an nRF52840" $S --flash "$HEX" --id $ID
   chip 00052840 41414630 0000005a; $S --flash "$HEX" --id $ID >/dev/null
+  if [ "$t" = pyocd ]; then
+    grep -q -- '-O resume_on_disconnect=false .*-c load ' "$T/log" || { echo "pyocd load must stay halted on failure"; cat "$T/log"; exit 1; }
+    grep -q -- '-O resume_on_disconnect=true -c reset$' "$T/log" || { echo "pyocd final reset must release debug mode"; cat "$T/log"; exit 1; }
+    grep -q -- '-O resume_on_disconnect=true -c read32 ' "$T/log" || { echo "pyocd read32 must release debug mode"; cat "$T/log"; exit 1; }
+  fi
   # all of the 1 MB, nothing of the UICR (one 04 record per 64 KB, none of them 0x1000)
   [ "$(grep -c '^:02000004' "$T/written")" = 16 ] && ! grep -q '^:020000041000' "$T/written" && [ "$(grep -c '^:20' "$T/written")" = 32768 ]
   ! grep -qE -- 'recover|mass|erase-all|chiperase|chip-erase|eraseall' "$T/log" || { echo "$t: mass erase"; exit 1; }

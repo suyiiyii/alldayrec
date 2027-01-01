@@ -33,6 +33,8 @@ bool lr_battery_sampled(void);
 void lr_pof_mask(void);
 void lr_pof_unmask(void);
 int lr_pof_mask_count(void);
+/* Reset the pairing-mode idle auto-off counter (called on BLE activity or key press). */
+void lr_power_reset_pairing_idle(void);
 
 /* Below this filtered voltage, VBUS=1 + /CHG High-Z after a valid SAADC sample indicates USB connected but not charging
  * (e.g. precharge/safety timeout, NTC thermal pause, open cell/protector) rather than a full battery (>= 4.0 V). */
@@ -199,6 +201,17 @@ static inline bool lr_adc_cache_fresh(uint16_t cached_mv, bool cached_usb, int64
 {
     int64_t age = now_ms - cached_at;
     return cached_mv > 0 && !cached_usb && age >= 0 && age <= max_age_ms && cached_at != last_used_at;
+}
+
+/* Pairing-mode idle auto-off (CONFIG_LR_PAIRING_IDLE_OFF_MIN): count consecutive on-battery minutes while ready
+ * and unbound with no active BLE connection; any other state (USB, bound, wiping, connected, or limit == 0) resets
+ * the counter to 0. Caller powers off once count reaches limit. */
+static inline uint16_t lr_pairing_idle_step(uint16_t count, bool pairing, bool usb, bool connected, uint16_t limit)
+{
+    if (!limit || !pairing || usb || connected) {
+        return 0;
+    }
+    return count < limit ? (uint16_t)(count + 1u) : limit;
 }
 
 #endif

@@ -26,6 +26,7 @@
 
 #include "config.h"
 #include "lib/battery/battery.h"
+#include "lr_auth.h"
 #include "lr_log.h"
 #include "lr_store.h"
 #include "lr_switch.h"
@@ -198,6 +199,12 @@ static atomic_t batt_sampled = ATOMIC_INIT(0);
 
 static atomic_t lr_charge_cached = ATOMIC_INIT(LR_ON_BATTERY);
 static struct lr_charge_debounce charge_deb;
+static atomic_t pairing_idle_mins = ATOMIC_INIT(0);
+
+void lr_power_reset_pairing_idle(void)
+{
+    atomic_set(&pairing_idle_mins, 0);
+}
 
 uint16_t lr_power_note_mv(uint16_t raw_mv)
 {
@@ -344,6 +351,20 @@ static void minute(struct k_work *w)
         lr_log_sync();
         NVIC_SystemReset();
     }
+#if defined(CONFIG_LR_PAIRING_IDLE_OFF_MIN) && CONFIG_LR_PAIRING_IDLE_OFF_MIN > 0
+    {
+        uint8_t of = lr_owner_flags();
+        bool pairing = (of & LR_OWNER_READY) && !(of & LR_OWNER_BOUND);
+        bool connected = get_current_connection() != NULL;
+        uint16_t next = lr_pairing_idle_step((uint16_t)atomic_get(&pairing_idle_mins), pairing, usb, connected,
+                                             CONFIG_LR_PAIRING_IDLE_OFF_MIN);
+        atomic_set(&pairing_idle_mins, next);
+        if (next >= CONFIG_LR_PAIRING_IDLE_OFF_MIN) {
+            lr_switch_idle_off();
+            return;
+        }
+    }
+#endif
     k_work_reschedule(k_work_delayable_from_work(w), K_MINUTES(1));
 }
 static K_WORK_DELAYABLE_DEFINE(minute_work, minute);

@@ -147,6 +147,14 @@ int main(void)
     assert(!lr_adc_cache_fresh(3850, true, 60000, 61000, 75000, 0));         // sampled while on USB: force fresh read
     assert(!lr_adc_cache_fresh(0, false, 60000, 61000, 75000, 0));           // invalid 0 mV
     assert(!lr_adc_cache_fresh(3850, false, 70000, 65000, 75000, 0));        // negative age
+    // Pairing-mode idle auto-off counter: counts only ready+unbound+battery+disconnected, resets otherwise
+    assert(lr_pairing_idle_step(0, true, false, false, 0) == 0);             // disabled
+    assert(lr_pairing_idle_step(0, true, false, false, 30) == 1);
+    assert(lr_pairing_idle_step(29, true, false, false, 30) == 30);
+    assert(lr_pairing_idle_step(30, true, false, false, 30) == 30);          // saturates at limit
+    assert(lr_pairing_idle_step(15, false, false, false, 30) == 0);          // bound or wiping (!pairing)
+    assert(lr_pairing_idle_step(15, true, true, false, 30) == 0);            // on USB
+    assert(lr_pairing_idle_step(15, true, false, true, 30) == 0);            // BLE connected
     puts("power_check ok");
     return 0;
 }

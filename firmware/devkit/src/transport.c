@@ -256,7 +256,7 @@ static char lr_name[CONFIG_BT_DEVICE_NAME_MAX + 1];
 
 // The recorder's state for a phone that is only scanning (the app's device list): company 0xFFFF (for tests), then
 // bit 0 bound to a phone, bit 1 a phone connected, bit 2 recording paused, bits 3-4 lr_charge() (0 on battery,
-// 1 charging, 2 full, 3 usb_idle), bits 5-6 below; the battery, mV / 20 (BAS's ~1 minute average; 0: not read yet); the card, the store's error
+// 1 charging, 2 full, 3 usb_idle), bits 5-7 below; the battery, mV / 20 (BAS's ~1 minute average; 0: not read yet); the card, the store's error
 // negated (lr_store_err: 0 recording to it, 19 none, 28 full, 16 busy/legacy, others failed). A phone that cannot
 // connect still sees it alive, and how; one that reads only the first byte (apps before it) is not affected
 #define LR_BOUND BIT(0)
@@ -264,6 +264,7 @@ static char lr_name[CONFIG_BT_DEVICE_NAME_MAX + 1];
 #define LR_PAUSED BIT(2)
 #define LR_AUTHS BIT(5)    // CONFIG_LR_TENANT_AUTH: the handshake first (lr_auth.h)
 #define LR_CLAIMED BIT(6)  // and it has, or had, an owner
+#define LR_DEBUG BIT(7)    // CoreDebug->DHCSR.C_DEBUGEN: chip in SWD debug mode
 static uint8_t lr_status[5] = {0xFF, 0xFF};
 static uint8_t lr_mv20;  // the battery work's
 
@@ -378,6 +379,11 @@ static bool status_now(void)
                    (lr_paused() ? LR_PAUSED : 0) | lr_charge() << 3;
 #ifdef CONFIG_LR_TENANT_AUTH
     lr_status[2] |= LR_AUTHS | (lr_owner_flags() & LR_OWNER_CLAIMED ? LR_CLAIMED : 0);
+#endif
+#ifdef CoreDebug
+    if (CoreDebug->DHCSR & CoreDebug_DHCSR_C_DEBUGEN_Msk) {
+        lr_status[2] |= LR_DEBUG;
+    }
 #endif
     lr_status[3] = lr_mv20;
     lr_status[4] = MIN(-lr_store_err(), 255);
@@ -798,6 +804,7 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
     k_work_reschedule(&unencrypted_work, K_SECONDS(UNENCRYPTED_S));
 #endif
     lr_auth_connected();
+    lr_power_reset_pairing_idle();
 
     is_connected = true;
     lr_link_connected(conn, info.le.interval, info.le.latency, info.le.timeout);
@@ -811,6 +818,7 @@ static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
     is_connected = false;
     lr_cancel_sec_req();
     lr_auth_disconnected(conn);
+    lr_power_reset_pairing_idle();
     lr_link_disconnected();
 
     LOG_INF("Transport disconnected");
