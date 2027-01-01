@@ -701,6 +701,7 @@ class TenantCertificate:
     phone_pub: bytes
     issued_at: int
     expires_at: int
+    cert_hash: bytes
 
     @property
     def anchor(self) -> tuple[bytes, bytes]:
@@ -734,14 +735,19 @@ def issue_certificate(root_private: bytes, tenant_uid: str, phone_pub: bytes, is
     return header + ed25519_sign(root_private, b"LR2/CERT" + header)
 
 
+def _certificate_hash(cert: bytes) -> bytes:
+    if len(cert) != CERT_LEN:
+        raise WireError("invalid certificate length")
+    return sha256(cert)
+
+
 def verify_certificate(cert: bytes, *, now: int | None) -> TenantCertificate:
     """Check internal validity. Callers must compare BOTH anchor fields before authorizing.
     Only a verifier without a trusted clock may pass now=None.
     """
-    if len(cert) != CERT_LEN:
-        raise WireError("invalid certificate length")
+    cert_hash = _certificate_hash(cert)
     version, *fields = _CERT_HEADER.unpack_from(cert)
-    parsed = TenantCertificate(*fields)
+    parsed = TenantCertificate(*fields, cert_hash=cert_hash)
     if version != CERT_VERSION or parsed.expires_at - parsed.issued_at != CERT_LIFETIME:
         raise WireError("invalid certificate header")
     validate_v2_public(parsed.tenant_root_pub)
@@ -814,35 +820,36 @@ def decode_v2_frames(frames: Iterable[bytes], *, expected_type: int) -> bytes:
     return bytes(body)
 
 
-def _proof_input(challenge: bytes) -> bytes:
+def _proof_input(challenge: bytes, cert_hash: bytes) -> bytes:
     decode_v2_message(MSG_CHALLENGE, challenge)
-    return b"LR2/PROOF" + challenge
+    return b"LR2/PROOF" + challenge + cert_hash
 
 
-def _secure_input(challenge: bytes, ready: bytes) -> bytes:
+def _secure_input(challenge: bytes, ready: bytes, cert_hash: bytes) -> bytes:
     decode_v2_message(MSG_CHALLENGE, challenge)
     decode_v2_message(MSG_READY, ready)
-    return b"LR2/SEC" + challenge + ready
+    return b"LR2/SEC" + challenge + ready + cert_hash
 
 
 def make_cert_proof(phone_private: bytes, cert: bytes, challenge: bytes) -> bytes:
-    signature = ed25519_sign(phone_private, _proof_input(challenge))
+    signature = ed25519_sign(phone_private, _proof_input(challenge, _certificate_hash(cert)))
     return encode_v2_message(MSG_CERT_PROOF, cert, signature)
 
 
 def verify_cert_proof(body: bytes, challenge: bytes, *, now: int | None) -> TenantCertificate:
     cert, signature = decode_v2_message(MSG_CERT_PROOF, body)
     parsed = verify_certificate(cert, now=now)
-    if not ed25519_verify(parsed.phone_pub, signature, _proof_input(challenge)):
+    if not ed25519_verify(parsed.phone_pub, signature, _proof_input(challenge, parsed.cert_hash)):
         raise WireError("invalid phone proof")
     return parsed
 
 
-def make_prove_secure(phone_private: bytes, challenge: bytes, ready: bytes) -> bytes:
-    return ed25519_sign(phone_private, _secure_input(challenge, ready))
+def make_prove_secure(phone_private: bytes, cert: bytes, challenge: bytes, ready: bytes) -> bytes:
+    return ed25519_sign(phone_private, _secure_input(challenge, ready, _certificate_hash(cert)))
 
 
-def verify_prove_secure(body: bytes, phone_pub: bytes, challenge: bytes, ready: bytes) -> None:
+def verify_prove_secure(body: bytes, verified: TenantCertificate, challenge: bytes, ready: bytes) -> None:
+    """Use the key and digest from this connection's verified CERT_PROOF."""
     decode_v2_message(MSG_PROVE_SECURE, body)
-    if not ed25519_verify(phone_pub, body, _secure_input(challenge, ready)):
+    if not ed25519_verify(verified.phone_pub, body, _secure_input(challenge, ready, verified.cert_hash)):
         raise WireError("invalid secure proof")

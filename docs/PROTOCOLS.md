@@ -1001,10 +1001,12 @@
 | `06 RESULT` 板 → AUTH | `status:u8=0, outcome:u8`，加密指示 | 2 |
 | `07 ERROR` 板 → AUTH | `status:u8, failed_type:u8` | 2 |
 
+`H(cert) = SHA-256(cert)`，输入是本轮完整的 177 B 原始证书（含 cert_sig）。32 B 摘要只参与签名，不上链路。手机两次签名使用同一份证书。板端从收到的 03 计算摘要，验签通过后将摘要和 phone_pub 一起保留在本连接，05 必须用这对值验签。即便公钥相同也不能替换证书。
+
 ```text
 cert_sig   = Sign(tenant_root_priv, "LR2/CERT"  || cert[0:113])
-proof_sig  = Sign(phone_priv,       "LR2/PROOF" || CHALLENGE)
-secure_sig = Sign(phone_priv,       "LR2/SEC"   || CHALLENGE || READY)
+proof_sig  = Sign(phone_priv,       "LR2/PROOF" || CHALLENGE || H(cert))
+secure_sig = Sign(phone_priv,       "LR2/SEC"   || CHALLENGE || READY || H(cert))
 ```
 
 ### 9.C 每次连接的顺序与拒绝条件
@@ -1033,7 +1035,7 @@ ERROR 的 failed_type 是失败对应的消息编号。沿用 §9.3 的 1–11�
 
 ### 9.E 跨端互通
 
-[共享向量](test-vectors/tenant_cert_auth_v2.json) 的二进制均为小写十六进制。按 `cases` 七组逐条回放，每条从独立的 state、anchor 开始。messages 给出完整消息体和 ATT 帧，expected 规定配对、擦除、业务和最终状态。负例中的 signed_challenge 或 signed_ready 仅用于重造错误签名，验签必须用原消息。A_prime 与 A 复用租户 ID 和手机 A1，仅换根。
+[共享向量](test-vectors/tenant_cert_auth_v2.json) 的二进制均为小写十六进制。按 `cases` 七组逐条回放，每条从独立的 state、anchor 开始。messages 给出完整消息体和 ATT 帧，expected 规定配对、擦除、业务和最终状态。负例中的 signed_challenge、signed_ready 或 signed_cert 仅用于复现签名，验签必须用本轮实际消息。A_prime 与 A 复用租户 ID 和手机 A1，仅换根。`replace_cert` 中手机签的是新根证书，03 携带旧根证书，须在比较锚点之前返回 `ERROR(5,3)` 并保持 REBIND_PENDING。
 
 从仓库根执行 `uv run --locked --project server python docs/test-vectors/generate_tenant_cert_auth_v2.py`。测试专用 Ed25519 种子为 UTF-8 字符串 `LR2/test/root/<租户标签>` 或 `LR2/test/phone/<device>` 的 SHA-256，绝不能作真实密钥。Python、Kotlin、Swift、C 均须对齐字节、错误分支及旧板分流。仿真和实板另验拒配不占槽、断电恢复、全盘擦除和同户保留录音，向量通过不能替代这些测试。
 

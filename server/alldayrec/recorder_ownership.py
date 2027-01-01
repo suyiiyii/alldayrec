@@ -946,6 +946,14 @@ class OwnershipStore:
             ).fetchone()
             if registered is None or registered["tenant_id"] != principal.tenant_obj.id:
                 raise OwnershipDeny(403, "forbidden")
+            if sys.platform != "win32":
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+                # Tighten existing directories too, without following a symlink.
+                fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fchmod(fd, 0o700)
+                finally:
+                    os.close(fd)
             # Only the public key goes in the index. Never silently rotate a lost or replaced root.
             row = c.execute("SELECT value FROM instance_meta WHERE key = ?", (pin,)).fetchone()
             if row is None and not path.exists():

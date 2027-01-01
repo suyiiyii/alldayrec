@@ -63,10 +63,14 @@ def generate():
             signed_challenge = bytes([1, state]) + digest("board/second_phone")
         if name == "tamper_link":
             signed_ready = ready[:-1] + bytes([ready[-1] ^ 1])
-        proof = bytes.fromhex(entry["cert"]) + signing.sign(b"LR2/PROOF" + signed_challenge)
+        cert = bytes.fromhex(entry["cert"])
+        signed_cert = bytes.fromhex(phones["A1_prime"]["cert"]) if name == "replace_cert" else cert
+        cert_hash = hashlib.sha256(signed_cert).digest()
+        proof = cert + signing.sign(b"LR2/PROOF" + signed_challenge + cert_hash)
         messages = [message(1, b"\x00"), message(2, challenge), message(3, proof)]
         if not error or error[1] == 5:
-            messages += [message(4, ready), message(5, signing.sign(b"LR2/SEC" + challenge + signed_ready))]
+            secure = signing.sign(b"LR2/SEC" + challenge + signed_ready + cert_hash)
+            messages += [message(4, ready), message(5, secure)]
         before = None if state == 0 else "A"
         messages.append(message(7, bytes(error)) if error else message(6, bytes([0, outcome])))
         result = {
@@ -83,6 +87,8 @@ def generate():
             result["signed_challenge"] = signed_challenge.hex()
         if signed_ready != ready:
             result["signed_ready"] = signed_ready.hex()
+        if signed_cert != cert:
+            result["signed_cert"] = signed_cert.hex()
         return result
 
     return {
@@ -95,7 +101,11 @@ def generate():
             "deny_instance": [trace("other_root", 1, "A1_prime", error=(8, 3))],
             "preserve": [trace("same_owner", 2, "A2", outcome=2)],
             "wipe": [trace("new_tenant", 2, "B1", outcome=3), trace("new_root", 2, "A1_prime", outcome=3)],
-            "invalid_proof": [trace("replay", 1, "A2", error=(5, 3)), trace("tamper_link", 1, "A2", error=(5, 5))],
+            "invalid_proof": [
+                trace("replay", 1, "A2", error=(5, 3)),
+                trace("tamper_link", 1, "A2", error=(5, 5)),
+                trace("replace_cert", 2, "A1", error=(5, 3)),
+            ],
         },
     }
 

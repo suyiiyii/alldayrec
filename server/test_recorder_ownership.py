@@ -1921,6 +1921,7 @@ def test_certificate_concurrent_issuance_and_isolation(env, caplog):
     roots = env["tmp"] / "recorder_ownership.db.roots"
     path, = roots.glob("*.key")
     if sys.platform != "win32":
+        assert stat.S_IMODE(roots.stat().st_mode) == 0o700
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     public = crypto.public_from_private(crypto.load_private_key_file(path))
     now = env["clock"]()
@@ -1942,7 +1943,11 @@ def test_certificate_concurrent_issuance_and_isolation(env, caplog):
 
     data = {"phone_pub": crypto.b64url_encode(phones[0])}
     env["clock"].advance(1)
+    if sys.platform != "win32":
+        roots.chmod(0o755)
     again = env["client_a"].post(CERT_PATH, json=data).json()
+    if sys.platform != "win32":
+        assert stat.S_IMODE(roots.stat().st_mode) == 0o700
     assert again["tenant_root_pub"] == body["tenant_root_pub"] and again["issued_at"] == now + 1
     other = env["client_b"].post(CERT_PATH, json=data).json()
     assert other["tenant_id"] == _cfg(env["client_b"])["tenant_uid"] != uid
@@ -2025,6 +2030,33 @@ def test_v2_handshake_vectors():
             _verify_v2_trace(vec, trace, generator["fixture_key"])
 
 
+def test_v2_both_proofs_bind_the_same_certificate():
+    vec = json.loads(V2_PATH.read_text())
+    now = vec["issued_at"]
+    trace = next(t for t in vec["cases"]["invalid_proof"] if t["name"] == "replace_cert")
+    assert trace["state"] == 2 and trace["anchor"] == "A"
+    assert trace["messages"][-1]["body"] == "0503"
+    _, challenge, proof, _ = (bytes.fromhex(m["body"]) for m in trace["messages"])
+    old_cert, signature = crypto.decode_v2_message(3, proof)
+    new_cert = bytes.fromhex(trace["signed_cert"])
+    assert old_cert.hex() == vec["phones"]["A1"]["cert"]
+    assert new_cert.hex() == vec["phones"]["A1_prime"]["cert"]
+    old = crypto.verify_certificate(old_cert, now=now)
+    new = crypto.verify_cert_proof(new_cert + signature, challenge, now=now)
+    assert old.phone_pub == new.phone_pub and old.tenant_id_hash == new.tenant_id_hash
+    assert old.tenant_root_pub != new.tenant_root_pub
+    with pytest.raises(crypto.WireError, match="invalid phone proof"):
+        crypto.verify_cert_proof(proof, challenge, now=now)
+
+    # Hold CHALLENGE, READY and phone key fixed. Only the certificate changes.
+    valid = next(t for t in vec["cases"]["wipe"] if t["name"] == "new_root")
+    _, challenge, proof, ready, secure, _ = (bytes.fromhex(m["body"]) for m in valid["messages"])
+    verified = crypto.verify_cert_proof(proof, challenge, now=now)
+    crypto.verify_prove_secure(secure, verified, challenge, ready)
+    with pytest.raises(crypto.WireError, match="invalid secure proof"):
+        crypto.verify_prove_secure(secure, old, challenge, ready)
+
+
 def _verify_v2_trace(vec, trace, fixture_key):
     messages = trace["messages"]
     bodies = {}
@@ -2044,7 +2076,11 @@ def _verify_v2_trace(vec, trace, fixture_key):
     cert = bytes.fromhex(phone["cert"])
     challenge = bodies[2]
     signed = bytes.fromhex(trace["signed_challenge"]) if "signed_challenge" in trace else challenge
-    assert crypto.make_cert_proof(signing_key, cert, signed) == bodies[3]
+    signed_cert = bytes.fromhex(trace.get("signed_cert", phone["cert"]))
+    proof = crypto.make_cert_proof(signing_key, signed_cert, signed)
+    if "signed_cert" in trace:
+        proof = cert + proof[crypto.CERT_LEN:]
+    assert proof == bodies[3]
 
     # Replay each transcript against the board's ORIGINAL challenge, ready and prior anchor.
     before = trace["anchor"]
@@ -2065,9 +2101,9 @@ def _verify_v2_trace(vec, trace, fixture_key):
             erase = int(state == 2 and not same)
             assert bodies[4][0] == erase
             ready = bytes.fromhex(trace["signed_ready"]) if "signed_ready" in trace else bodies[4]
-            assert crypto.make_prove_secure(signing_key, challenge, ready) == bodies[5]
+            assert crypto.make_prove_secure(signing_key, cert, challenge, ready) == bodies[5]
             try:
-                crypto.verify_prove_secure(bodies[5], parsed.phone_pub, challenge, bodies[4])
+                crypto.verify_prove_secure(bodies[5], parsed, challenge, bodies[4])
             except crypto.WireError:
                 status, failed = 5, 5
             else:
