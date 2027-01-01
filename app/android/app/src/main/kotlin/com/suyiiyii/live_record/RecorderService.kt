@@ -611,7 +611,7 @@ class RecorderService : Service() {
         val fromTalk = LiveSummaryPayload.fromTalkJson(talk, nowSec, talkAt)
         if (fromTalk != null) {
             if (fromTalk.going || fromTalk.pendingSummary) return fromTalk
-            LiveSummaryStore.applyActive(fromTalk, nowSec)
+            LiveSummaryStore.applyActive(fromTalk, nowSec, source = LiveSummaryStore.Source.TALK)
         }
         return LiveSummaryStore.current(nowSec)
     }

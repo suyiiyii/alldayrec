@@ -197,6 +197,33 @@ void main() {
     expect((calls.last.arguments as Map)['uploadToken'], 'up-1');
     expect((calls.last.arguments as Map)['accountId'], 'user-1');
 
+    // P1-2: Managed account missing accountId must still pass pollTalk=false even if caller asks for pollTalk=true.
+    await Recorder.start(
+      server: 'https://cloud.example.invalid',
+      token: 'jwt-1',
+      uploadToken: 'up-1',
+      accountId: null,
+      pollTalk: true,
+      device: 'TestPhone',
+      source: 'mic',
+      slices: defaultSlices,
+    );
+    expect((calls.last.arguments as Map)['pollTalk'], isFalse);
+    expect((calls.last.arguments as Map)['uploadToken'], 'up-1');
+    expect((calls.last.arguments as Map).containsKey('accountId'), isFalse);
+
+    // Explicit self-hosted start passes pollTalk=true.
+    await Recorder.start(
+      server: 'https://self.example.invalid',
+      token: 'static-tok',
+      pollTalk: true,
+      device: 'TestPhone',
+      source: 'mic',
+      slices: defaultSlices,
+    );
+    expect((calls.last.arguments as Map)['pollTalk'], isTrue);
+    expect((calls.last.arguments as Map).containsKey('uploadToken'), isFalse);
+
     // Settings.save(persistToken: false) removes plain SharedPreferences token.
     SharedPreferences.setMockInitialValues({'server': 'https://old.example.invalid', 'token': 'plain-1'});
     final s = Settings()
@@ -558,7 +585,7 @@ void main() {
     expect(prefs.getString('server'), 'https://old-selfhosted.example.invalid');
     expect(prefs.getString('token'), 'old-key');
     // The native process could still point at a previous account after a killed settings save.
-    expect(accountCalls.single, {'server': 'https://old-selfhosted.example.invalid', 'token': 'old-key'});
+    expect(accountCalls.single, {'server': 'https://old-selfhosted.example.invalid', 'token': 'old-key', 'pollTalk': true});
 
     // Me tab shows the existing self-hosted server's host; its page offers the managed account.
     await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
@@ -658,7 +685,7 @@ void main() {
     expect(find.text('Connect to a server'), findsOneWidget);
     expect(find.byKey(const Key('empty_switch_to_managed_button')), findsNothing);
     // the native side leaves the old account's queue instead of uploading to it
-    expect(accountCalls.single, {'server': '', 'token': ''});
+    expect(accountCalls.single, {'server': '', 'token': '', 'pollTalk': false});
 
     // someone without a server gets a way on
     for (final link in ['View demo', 'Setup guide']) {

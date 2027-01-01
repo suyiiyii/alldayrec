@@ -597,30 +597,266 @@ class LiveSummaryNotificationTest {
         )
         assertNull(RecorderService.liveSummary)
 
-        // 4. Signed-in + glance=true stores payload, then dismiss clears liveSummary and talk.
+        // 4. Signed-in + glance=true rejects pre-clear push, accepts post-clear push, then dismiss clears it.
         RecorderService.glance = true
         RecorderService.glanceKnown = true
         LiveSummaryPushReceiver.onRemotePayload(
             ctx,
             activeDataMap + ("updated_at" to "$freshNow") + ("stale_after" to "${freshNow + 1800}"),
+            freshNow,
+        )
+        assertNull("pre-clear push must be rejected", RecorderService.liveSummary)
+
+        val postClearNow = freshNow + 2
+        LiveSummaryPushReceiver.onRemotePayload(
+            ctx,
+            activeDataMap + ("updated_at" to "$postClearNow") + ("stale_after" to "${postClearNow + 1800}"),
+            postClearNow,
         )
         assertNotNull(RecorderService.liveSummary)
         assertEquals("c2026123001", RecorderService.liveSummary!!.conversationId)
 
         LiveSummaryPushReceiver.onRemotePayload(
             ctx,
-            mapOf("type" to "live_summary", "event" to "dismiss", "conversation_id" to "c2026123001", "updated_at" to "$freshNow"),
+            mapOf("type" to "live_summary", "event" to "dismiss", "conversation_id" to "c2026123001", "updated_at" to "$postClearNow"),
+            postClearNow,
         )
         assertNull(RecorderService.liveSummary)
 
         // 5. Account detach (logout / account switch) clears liveSummary immediately.
         LiveSummaryPushReceiver.onRemotePayload(
             ctx,
-            activeDataMap + ("conversation_id" to "c2026123002") + ("updated_at" to "${freshNow + 5}") + ("stale_after" to "${freshNow + 1805}"),
+            activeDataMap + ("conversation_id" to "c2026123002") + ("updated_at" to "${postClearNow + 5}") + ("stale_after" to "${postClearNow + 1805}"),
+            postClearNow + 5,
         )
         assertNotNull(RecorderService.liveSummary)
         RecorderService.detach()
         assertNull(RecorderService.liveSummary)
+    }
+
+    @Test
+    fun delayedPushAfterAccountSwitchLogoutReloginOrClearIsRejected() {
+        val prefs = fakePrefs()
+        val ctx = fakeContext(prefs)
+        val t0 = nowSec
+        // 1. Account A active at t0.
+        prefs.edit()
+            .putString("scope", "scope-a")
+            .putString("server", "https://cloud-a.example.invalid")
+            .putString("accountId", "user-a")
+            .putLong(QueueIdentity.EPOCH, 1L)
+            .apply()
+        RecorderService.glance = true
+        RecorderService.glanceKnown = true
+        LiveSummaryPushReceiver.onSessionChanged(ctx, "scope-a", "https://cloud-a.example.invalid", "user-a", 1L, nowSec = t0)
+        LiveSummaryPushReceiver.onRemotePayload(
+            ctx,
+            activeDataMap + mapOf(
+                "conversation_id" to "c-a1",
+                "account_id" to "user-a",
+                "server" to "https://cloud-a.example.invalid",
+                "updated_at" to "${t0 + 10}",
+                "stale_after" to "${t0 + 1810}",
+            ),
+            t0 + 10,
+        )
+        assertEquals("c-a1", RecorderService.liveSummary?.conversationId)
+
+        // 2. Switch A -> B at t0 + 20.
+        val tSwitch = t0 + 20
+        prefs.edit()
+            .putString("scope", "scope-b")
+            .putString("server", "https://cloud-b.example.invalid")
+            .putString("accountId", "user-b")
+            .putLong(QueueIdentity.EPOCH, 2L)
+            .apply()
+        LiveSummaryPushReceiver.onSessionChanged(ctx, "scope-b", "https://cloud-b.example.invalid", "user-b", 2L, nowSec = tSwitch)
+        assertNull(RecorderService.liveSummary)
+
+        // Delayed push from Account A carrying A's account_id (even with newer timestamp) MUST be rejected.
+        LiveSummaryPushReceiver.onRemotePayload(
+            ctx,
+            activeDataMap + mapOf(
+                "conversation_id" to "c-a-late",
+                "account_id" to "user-a",
+                "server" to "https://cloud-a.example.invalid",
+                "updated_at" to "${tSwitch + 5}",
+                "stale_after" to "${tSwitch + 1805}",
+            ),
+            tSwitch + 5,
+        )
+        assertNull("delayed A push with mismatched account_id must be rejected on B", RecorderService.liveSummary)
+
+        // Delayed push from Account A without account_id but created before switch (updated_at <= tSwitch) MUST be rejected.
+        LiveSummaryPushReceiver.onRemotePayload(
+            ctx,
+            activeDataMap + mapOf(
+                "conversation_id" to "c-a-unscoped",
+                "updated_at" to "${tSwitch - 1}",
+                "stale_after" to "${tSwitch + 1799}",
+            ),
+            tSwitch + 5,
+        )
+        assertNull("pre-switch delayed push without account_id must be rejected on B", RecorderService.liveSummary)
+
+        // Valid push for Account B after switch succeeds.
+        LiveSummaryPushReceiver.onRemotePayload(
+            ctx,
+            activeDataMap + mapOf(
+                "conversation_id" to "c-b1",
+                "account_id" to "user-b",
+                "server" to "https://cloud-b.example.invalid",
+                "updated_at" to "${tSwitch + 10}",
+                "stale_after" to "${tSwitch + 1810}",
+            ),
+            tSwitch + 10,
+        )
+        assertEquals("c-b1", RecorderService.liveSummary?.conversationId)
+
+        // 3. Logout B -> re-login B at tSwitch + 30: pre-logout push for B MUST be rejected even though account_id matches.
+        val tRelogin = tSwitch + 30
+        LiveSummaryPushReceiver.onSessionChanged(ctx, QueueIdentity.OFF, null, null, 3L, nowSec = tRelogin)
+        prefs.edit().putLong(QueueIdentity.EPOCH, 4L).apply()
+        LiveSummaryPushReceiver.onSessionChanged(ctx, "scope-b", "https://cloud-b.example.invalid", "user-b", 4L, nowSec = tRelogin)
+        LiveSummaryPushReceiver.onRemotePayload(
+            ctx,
+            activeDataMap + mapOf(
+                "conversation_id" to "c-b-prelogout",
+                "account_id" to "user-b",
+                "server" to "https://cloud-b.example.invalid",
+                "updated_at" to "${tRelogin - 2}",
+                "stale_after" to "${tRelogin + 1798}",
+            ),
+            tRelogin + 1,
+        )
+        assertNull("pre-logout push must be rejected after re-login to same account", RecorderService.liveSummary)
+
+        // 4. Mid-clear race: a payload captured at an older generation is rejected after clearAll().
+        val genBeforeClear = LiveSummaryStore.currentSession().generation
+        LiveSummaryStore.clearAll(tRelogin + 5)
+        val latePayload = LiveSummaryPayload.fromDataMap(
+            activeDataMap + mapOf(
+                "conversation_id" to "c-b-midclear",
+                "account_id" to "user-b",
+                "updated_at" to "${tRelogin + 10}",
+                "stale_after" to "${tRelogin + 1810}",
+            ),
+        )!!
+        assertFalse(
+            LiveSummaryStore.applyActive(
+                latePayload,
+                tRelogin + 10,
+                source = LiveSummaryStore.Source.PUSH,
+                expectedGeneration = genBeforeClear,
+            ),
+        )
+        assertNull(LiveSummaryStore.current(tRelogin + 10))
+    }
+
+    @Test
+    fun failedEmptyAndLegacyTalkSummariesAreDistinguishedCorrectly() {
+        // 1. P1-5: summary_status="failed" returns null and is NEVER treated as pending ("纪要生成中").
+        val failedTalk = JSONObject(
+            mapOf(
+                "state" to "done",
+                "summarized" to false,
+                "summary_status" to "failed",
+                "updated_at" to nowSec,
+                "stale_after" to nowSec + 1800,
+            ),
+        )
+        assertNull(LiveSummaryPayload.fromTalkJson(failedTalk, nowSec))
+
+        // 2. summary_status="done" with empty summary returns null (silent skip).
+        val emptyDoneTalk = JSONObject(
+            mapOf(
+                "state" to "done",
+                "summarized" to true,
+                "summary_status" to "done",
+                "summary" to "",
+                "updated_at" to nowSec,
+                "stale_after" to nowSec + 1800,
+            ),
+        )
+        assertNull(LiveSummaryPayload.fromTalkJson(emptyDoneTalk, nowSec))
+
+        // 3. summary_status="pending" parses as pendingSummary=true ("纪要生成中").
+        val pendingTalk = JSONObject(
+            mapOf(
+                "state" to "done",
+                "summarized" to false,
+                "summary_status" to "pending",
+                "conversation_id" to "c-pend",
+                "updated_at" to nowSec,
+                "stale_after" to nowSec + 1800,
+                "display_title" to "纪要生成中",
+            ),
+        )
+        val pending = LiveSummaryPayload.fromTalkJson(pendingTalk, nowSec)
+        assertNotNull(pending)
+        assertTrue(pending!!.pendingSummary)
+
+        // 4. Legacy server payload without `summarized` or `summary_status` but WITH summary text renders summary.
+        val legacyTalk = JSONObject(
+            mapOf(
+                "state" to "done",
+                "conversation_id" to "c-legacy",
+                "title" to "旧服纪要",
+                "summary" to "旧服没有 summarized 字段，但有完整摘要内容。",
+                "updated_at" to nowSec,
+                "stale_after" to nowSec + 1800,
+            ),
+        )
+        val legacy = LiveSummaryPayload.fromTalkJson(legacyTalk, nowSec)
+        assertNotNull(legacy)
+        assertFalse("legacy summary must not be misclassified as pending", legacy!!.pendingSummary)
+        assertEquals("旧服没有 summarized 字段，但有完整摘要内容。", legacy.summary)
+
+        // 5. P2-1: clearTalkSynced clears talk-sourced cache when server stops returning `talk`,
+        //    without wiping an independent FCM push summary.
+        LiveSummaryStore.bindSession("self", "https://self.invalid", null, 1L, nowSec = nowSec - 10)
+        assertTrue(LiveSummaryStore.applyActive(legacy, nowSec, source = LiveSummaryStore.Source.TALK))
+        assertNotNull(LiveSummaryStore.current(nowSec))
+        LiveSummaryStore.clearTalkSynced()
+        assertNull(LiveSummaryStore.current(nowSec))
+
+        val pushPayload = LiveSummaryPayload.fromDataMap(activeDataMap)!!
+        assertTrue(LiveSummaryStore.applyActive(pushPayload, nowSec, source = LiveSummaryStore.Source.PUSH))
+        LiveSummaryStore.clearTalkSynced()
+        assertEquals("c2026123001", LiveSummaryStore.current(nowSec)?.conversationId)
+    }
+
+    @Test
+    fun emojiBodyCountsUnicodeCodePointsAndPreservesTrailingMetaLine() {
+        // P2-2: 280 Unicode code points containing emojis (> 280 UTF-16 code units) must stay intact.
+        val metaLine = "2 人 · 已说 12 分钟 · 更新 14:30"
+        val emojis = "🚀".repeat(30) // 30 code points, 60 UTF-16 code units
+        val fillerLen = LiveSummaryPayload.MAX_DISPLAY_BODY_CHARS -
+            LiveSummaryPayload.codePointLength(emojis) - 1 - LiveSummaryPayload.codePointLength(metaLine)
+        val exactBody = emojis + "测".repeat(fillerLen) + "\n" + metaLine
+        assertEquals(LiveSummaryPayload.MAX_DISPLAY_BODY_CHARS, LiveSummaryPayload.codePointLength(exactBody))
+        assertTrue("UTF-16 length exceeds 280 because of surrogate pairs", exactBody.length > LiveSummaryPayload.MAX_DISPLAY_BODY_CHARS)
+        val cleanedExact = LiveSummaryPayload.cleanMultiline(exactBody)
+        assertEquals(exactBody, cleanedExact)
+        assertTrue(cleanedExact.endsWith(metaLine))
+
+        // Oversized emoji body truncates the head by code points and STILL preserves the trailing meta line.
+        val overBody = "🎉".repeat(160) + "会议重点内容".repeat(30) + "\n" + metaLine
+        val cleanedOver = LiveSummaryPayload.cleanMultiline(overBody)
+        assertTrue(LiveSummaryPayload.codePointLength(cleanedOver) <= LiveSummaryPayload.MAX_DISPLAY_BODY_CHARS)
+        assertTrue("trailing meta line must survive truncation", cleanedOver.endsWith("\n$metaLine"))
+        // Ensure no lone UTF-16 surrogate was produced by mid-emoji truncation.
+        assertFalse(cleanedOver.any { Character.isHighSurrogate(it) } &&
+            cleanedOver.indices.any { i ->
+                val c = cleanedOver[i]
+                (Character.isHighSurrogate(c) && (i + 1 >= cleanedOver.length || !Character.isLowSurrogate(cleanedOver[i + 1]))) ||
+                    (Character.isLowSurrogate(c) && (i == 0 || !Character.isHighSurrogate(cleanedOver[i - 1])))
+            })
+
+        // Chip truncation with emojis also respects code points without splitting surrogates.
+        val chip = LiveSummaryNotificationPlanner.truncateChip("🚀🔥🎯🎉✨🌟💡📌🔔📝📣🎬🏆", 6)
+        assertEquals(6, LiveSummaryPayload.codePointLength(chip))
+        assertTrue(chip.endsWith("…"))
     }
 
     private fun fakePrefs(): SharedPreferences {
@@ -633,6 +869,7 @@ class LiveSummaryNotificationTest {
             when (m.name) {
                 "putString" -> { store[args[0] as String] = args[1]; editor }
                 "putBoolean" -> { store[args[0] as String] = args[1]; editor }
+                "putLong" -> { store[args[0] as String] = args[1]; editor }
                 "remove" -> { store.remove(args[0] as String); editor }
                 "clear" -> { store.clear(); editor }
                 "apply" -> Unit
@@ -647,6 +884,7 @@ class LiveSummaryNotificationTest {
             when (m.name) {
                 "getString" -> store[args[0] as String] as? String ?: args[1]
                 "getBoolean" -> store[args[0] as String] as? Boolean ?: args[1]
+                "getLong" -> store[args[0] as String] as? Long ?: args[1]
                 "edit" -> editor
                 "getAll" -> store.toMap()
                 else -> null

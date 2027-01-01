@@ -32,9 +32,14 @@ data class LiveSummaryPayload(
     val pendingSummary: Boolean = false,
     val topic: String = "",
     val speechMinutes: Int = 0,
+    val summaryStatus: String = "",
+    val ownerAccountId: String = "",
+    val ownerServer: String = "",
+    val ownerScope: String = "",
 ) {
     fun isActive(nowSec: Long): Boolean {
         if (event != EVENT_ACTIVE) return false
+        if (summaryStatus == "failed") return false
         if (staleAfter > 0L && nowSec >= staleAfter) return false
         if (going || pendingSummary) return true
         if (cleanText(summary).isEmpty()) return false
@@ -54,18 +59,45 @@ data class LiveSummaryPayload(
         private val inlineSpace = Regex("[ \\t\\r]+")
         private val shellTexts = setOf("无", "暂无", "无内容", "无摘要", "none", "n/a", "null", "empty")
 
-        /** Strips whitespace and rejects placeholder/punctuation-only shells (aligned with Server & iOS). */
+        internal fun normalizeServer(raw: String?): String = raw?.trim()?.trimEnd('/').orEmpty()
+
+        internal fun codePointLength(text: String): Int = text.codePointCount(0, text.length)
+
+        internal fun takeCodePoints(text: String, maxCodePoints: Int): String {
+            if (maxCodePoints <= 0) return ""
+            val total = codePointLength(text)
+            if (total <= maxCodePoints) return text
+            val endIdx = text.offsetByCodePoints(0, maxCodePoints)
+            return text.substring(0, endIdx)
+        }
+
+        internal fun truncateCodePoints(text: String, maxCodePoints: Int): String {
+            if (maxCodePoints <= 0) return ""
+            if (codePointLength(text) <= maxCodePoints) return text
+            if (maxCodePoints == 1) return "…"
+            return takeCodePoints(text, maxCodePoints - 1).trimEnd() + "…"
+        }
+
+        private fun hasLetterOrDigit(text: String): Boolean =
+            text.codePoints().anyMatch { Character.isLetterOrDigit(it) }
+
+        /** Strips whitespace and rejects placeholder/punctuation-only shells (aligned with Server & iOS).
+         *  Truncates by Unicode code points (matching server Python `len()`) so emoji never split surrogates. */
         fun cleanText(raw: String?, maxChars: Int = Int.MAX_VALUE): String {
             val cleaned = raw?.replace(whitespace, " ")?.trim().orEmpty()
             if (cleaned.isEmpty()) return ""
             if (cleaned.lowercase(Locale.ROOT) in shellTexts) return ""
-            if (cleaned.none { Character.isLetterOrDigit(it) }) return ""
-            if (cleaned.length <= maxChars) return cleaned
-            return cleaned.take(maxOf(1, maxChars - 1)).trimEnd() + "…"
+            if (!hasLetterOrDigit(cleaned)) return ""
+            return truncateCodePoints(cleaned, maxChars)
         }
 
-        /** Preserves explicit newlines in server-rendered display bodies while enforcing strict length caps. */
-        fun cleanMultiline(raw: String?, maxChars: Int = MAX_DISPLAY_BODY_CHARS): String {
+        /** Preserves explicit newlines in server-rendered display bodies while enforcing strict Unicode
+         *  code-point caps and preserving the trailing metadata line (people · duration · updated time). */
+        fun cleanMultiline(
+            raw: String?,
+            maxChars: Int = MAX_DISPLAY_BODY_CHARS,
+            preserveLastLine: Boolean = true,
+        ): String {
             if (raw.isNullOrBlank()) return ""
             val lines = raw.split('\n')
                 .map { it.replace(inlineSpace, " ").trim() }
@@ -73,9 +105,19 @@ data class LiveSummaryPayload(
             if (lines.isEmpty()) return ""
             val joined = lines.joinToString("\n")
             if (joined.lowercase(Locale.ROOT) in shellTexts) return ""
-            if (joined.none { Character.isLetterOrDigit(it) }) return ""
-            if (joined.length <= maxChars) return joined
-            return joined.take(maxOf(1, maxChars - 1)).trimEnd() + "…"
+            if (!hasLetterOrDigit(joined)) return ""
+            if (codePointLength(joined) <= maxChars) return joined
+            if (preserveLastLine && lines.size >= 2) {
+                val tail = lines.last()
+                val tailLen = codePointLength(tail)
+                if (tailLen >= maxChars) return truncateCodePoints(tail, maxChars)
+                val budget = maxChars - tailLen - 1 // 1 code point for '\n'
+                if (budget <= 1) return tail
+                val head = lines.dropLast(1).joinToString("\n")
+                val truncatedHead = if (codePointLength(head) > budget) truncateCodePoints(head, budget) else head
+                return if (truncatedHead.isNotEmpty()) "$truncatedHead\n$tail" else tail
+            }
+            return truncateCodePoints(joined, maxChars)
         }
 
         fun defaultDeepLink(conversationId: String): String {
@@ -121,8 +163,9 @@ data class LiveSummaryPayload(
         fun fromDataMap(dataMap: Map<String, String?>): LiveSummaryPayload? {
             val type = dataMap["type"]?.trim().orEmpty()
             if (type.isNotEmpty() && type != MESSAGE_TYPE) return null
-            val event = dataMap["event"]?.trim()?.lowercase().orEmpty()
+            val event = dataMap["event"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
             if (event != EVENT_ACTIVE && event != EVENT_DISMISS) return null
+            val summaryStatus = dataMap["summary_status"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val conversationId = dataMap["conversation_id"]?.trim().orEmpty()
             val title = cleanText(dataMap["title"], MAX_DISPLAY_TITLE_CHARS)
             val summary = cleanMultiline(dataMap["summary"], MAX_DISPLAY_BODY_CHARS)
@@ -136,6 +179,11 @@ data class LiveSummaryPayload(
             val schemaVersion = dataMap["schema_version"]?.trim()?.toIntOrNull() ?: SCHEMA_VERSION
             val deepLink = dataMap["deep_link"]?.trim()?.takeIf { it.startsWith("alldayrec://") }
                 ?: defaultDeepLink(conversationId)
+            val goingRaw = dataMap["going"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val going = goingRaw == "true" || goingRaw == "1"
+            val ownerAccountId = (dataMap["account_id"] ?: dataMap["tenant_id"])?.trim().orEmpty()
+            val ownerServer = normalizeServer(dataMap["server"] ?: dataMap["server_url"])
+            val ownerScope = dataMap["owner_scope"]?.trim().orEmpty()
             return LiveSummaryPayload(
                 schemaVersion = schemaVersion,
                 event = event,
@@ -149,6 +197,11 @@ data class LiveSummaryPayload(
                 deepLink = deepLink,
                 displayTitle = displayTitle,
                 displayBody = displayBody,
+                going = going,
+                summaryStatus = summaryStatus,
+                ownerAccountId = ownerAccountId,
+                ownerServer = ownerServer,
+                ownerScope = ownerScope,
             )
         }
 
@@ -209,6 +262,17 @@ data class LiveSummaryPayload(
                     ).takeIf { it.isActive(nowSec) }
                 }
                 "done" -> {
+                    val summaryStatus = talk.optString("summary_status", "")
+                        .takeUnless { talk.isNull("summary_status") }
+                        .orEmpty()
+                        .ifBlank {
+                            talk.optString("summaryStatus", "")
+                                .takeUnless { talk.isNull("summaryStatus") }
+                                .orEmpty()
+                        }
+                        .trim()
+                        .lowercase(Locale.ROOT)
+                    if (summaryStatus == "failed") return null
                     val summarized = talk.optBoolean("summarized", false)
                     val nowMs = nowSec * 1000L
                     if (rawStaleAfter > 0L) {
@@ -216,11 +280,17 @@ data class LiveSummaryPayload(
                     } else if (talkAtMs > 0L && nowMs - talkAtMs > RecorderService.TALK_MS) {
                         return null
                     }
-                    if (!summarized) {
+                    val title = cleanText(talk.optString("title", "").takeUnless { talk.isNull("title") }, MAX_DISPLAY_TITLE_CHARS)
+                    val summary = cleanMultiline(talk.optString("summary", "").takeUnless { talk.isNull("summary") }, MAX_DISPLAY_BODY_CHARS)
+                    // P1-5: Legacy payloads with non-empty summary text (even when `summarized` was omitted)
+                    // are treated as ready finalized summaries instead of "generating".
+                    if (summary.isNotEmpty()) {
                         return LiveSummaryPayload(
                             schemaVersion = SCHEMA_VERSION,
                             event = EVENT_ACTIVE,
                             conversationId = conversationId,
+                            title = title,
+                            summary = summary,
                             speakers = speakers,
                             speakerCount = count,
                             updatedAt = updatedAt,
@@ -228,18 +298,19 @@ data class LiveSummaryPayload(
                             deepLink = deepLink,
                             displayTitle = displayTitle,
                             displayBody = displayBody,
-                            pendingSummary = true,
+                            summaryStatus = summaryStatus.ifEmpty { "done" },
                         ).takeIf { it.isActive(nowSec) }
                     }
-                    val title = cleanText(talk.optString("title", "").takeUnless { talk.isNull("title") }, MAX_DISPLAY_TITLE_CHARS)
-                    val summary = cleanMultiline(talk.optString("summary", "").takeUnless { talk.isNull("summary") }, MAX_DISPLAY_BODY_CHARS)
-                    if (summary.isEmpty()) return null
+                    val isPending = when (summaryStatus) {
+                        "pending" -> true
+                        "done" -> false
+                        else -> !summarized
+                    }
+                    if (!isPending) return null
                     LiveSummaryPayload(
                         schemaVersion = SCHEMA_VERSION,
                         event = EVENT_ACTIVE,
                         conversationId = conversationId,
-                        title = title,
-                        summary = summary,
                         speakers = speakers,
                         speakerCount = count,
                         updatedAt = updatedAt,
@@ -247,6 +318,8 @@ data class LiveSummaryPayload(
                         deepLink = deepLink,
                         displayTitle = displayTitle,
                         displayBody = displayBody,
+                        pendingSummary = true,
+                        summaryStatus = "pending",
                     ).takeIf { it.isActive(nowSec) }
                 }
                 else -> null
@@ -255,20 +328,132 @@ data class LiveSummaryPayload(
     }
 }
 
-/** Monotonic version store unifying FCM push and Uploader.talk fallback by `(conversationId, updatedAt)` and
- *  a global high-water mark so dismissed summaries and older cross-conversation `Uploader.talk` snapshots cannot
- *  resurrect after a newer conversation was shown or dismissed. */
+/** Monotonic version store unifying FCM push and Uploader.talk fallback by `(conversationId, updatedAt)`,
+ *  a global high-water mark, and explicit session ownership `(scope, server, accountId, generation, floorSec)`
+ *  so delayed pushes from a prior account/server or pre-logout session can never resurrect (P1-1), and an
+ *  expired self-hosted `talk` response clears talk-sourced cache cleanly (P2-1). */
 object LiveSummaryStore {
+    enum class Source { NONE, TALK, PUSH }
+
+    data class SessionBinding(
+        val scope: String = "",
+        val server: String = "",
+        val accountId: String = "",
+        val generation: Long = 0L,
+        val floorSec: Long = 0L,
+    )
+
     private const val MAX_DISMISSED_KEYS = 64
     private var activePayload: LiveSummaryPayload? = null
+    private var activeSource: Source = Source.NONE
     private var globalMinUpdatedAt: Long = 0L
     private val dismissedVersions = LinkedHashMap<String, Long>()
+    private var session = SessionBinding()
+
+    @Synchronized
+    fun currentSession(): SessionBinding = session
+
+    /** Binds a new account/server session, clearing any prior account's display and advancing
+     *  both `generation` and `floorSec` monotonically so delayed pushes from before the switch
+     *  or from the prior account are permanently rejected. */
+    @Synchronized
+    fun bindSession(
+        scope: String,
+        server: String?,
+        accountId: String?,
+        generation: Long,
+        nowSec: Long = System.currentTimeMillis() / 1000L,
+    ) {
+        val nextFloor = maxOf(session.floorSec, nowSec)
+        val nextGen = maxOf(generation, session.generation + 1L)
+        session = SessionBinding(
+            scope = scope,
+            server = LiveSummaryPayload.normalizeServer(server),
+            accountId = accountId?.trim().orEmpty(),
+            generation = nextGen,
+            floorSec = nextFloor,
+        )
+        activePayload = null
+        activeSource = Source.NONE
+        globalMinUpdatedAt = maxOf(globalMinUpdatedAt, nextFloor)
+        dismissedVersions.clear()
+        RecorderService.liveSummary = null
+        RecorderService.talk = null
+        RecorderService.talkAt = 0L
+    }
+
+    /** Ensures session ownership metadata is populated for the active account without clearing an
+     *  already-valid summary for the same session. If the scope/server/account/generation actually
+     *  changed, delegates to [bindSession]. */
+    @Synchronized
+    fun ensureSession(
+        scope: String,
+        server: String?,
+        accountId: String?,
+        generation: Long,
+        persistedFloorSec: Long = 0L,
+        nowSec: Long = System.currentTimeMillis() / 1000L,
+    ) {
+        val normServer = LiveSummaryPayload.normalizeServer(server)
+        val normAccount = accountId?.trim().orEmpty()
+        if (session.scope.isEmpty() && session.generation == 0L) {
+            val floor = maxOf(session.floorSec, persistedFloorSec)
+            session = SessionBinding(
+                scope = scope,
+                server = normServer,
+                accountId = normAccount,
+                generation = generation,
+                floorSec = floor,
+            )
+            if (floor > globalMinUpdatedAt) globalMinUpdatedAt = floor
+            return
+        }
+        val sameOwner = session.scope == scope &&
+            (normServer.isEmpty() || session.server.isEmpty() || session.server == normServer) &&
+            (normAccount.isEmpty() || session.accountId.isEmpty() || session.accountId == normAccount)
+        if (!sameOwner || (generation > 0L && generation != session.generation)) {
+            bindSession(scope, server, accountId, generation, nowSec = maxOf(nowSec, persistedFloorSec))
+            return
+        }
+        val mergedFloor = maxOf(session.floorSec, persistedFloorSec)
+        session = session.copy(
+            server = if (normServer.isNotEmpty()) normServer else session.server,
+            accountId = if (normAccount.isNotEmpty()) normAccount else session.accountId,
+            floorSec = mergedFloor,
+        )
+        if (mergedFloor > globalMinUpdatedAt) globalMinUpdatedAt = mergedFloor
+    }
+
+    @Synchronized
+    fun matchesSession(
+        payload: LiveSummaryPayload,
+        source: Source = Source.PUSH,
+        expectedGeneration: Long? = null,
+    ): Boolean {
+        if (expectedGeneration != null && expectedGeneration != session.generation) return false
+        if (session.scope == QueueIdentity.OFF) return false
+        if (payload.ownerScope.isNotEmpty() && session.scope.isNotEmpty() && payload.ownerScope != session.scope) {
+            return false
+        }
+        if (payload.ownerServer.isNotEmpty() && session.server.isNotEmpty() && payload.ownerServer != session.server) {
+            return false
+        }
+        if (payload.ownerAccountId.isNotEmpty()) {
+            if (session.accountId.isEmpty() && session.scope.isNotEmpty()) return false
+            if (session.accountId.isNotEmpty() && payload.ownerAccountId != session.accountId) return false
+        }
+        if (source == Source.PUSH && session.floorSec > 0L) {
+            if (payload.updatedAt <= 0L || payload.updatedAt <= session.floorSec) return false
+        }
+        return true
+    }
 
     @Synchronized
     fun current(nowSec: Long): LiveSummaryPayload? {
         val cur = activePayload ?: return null
         if (!cur.isActive(nowSec)) {
             activePayload = null
+            activeSource = Source.NONE
             RecorderService.liveSummary = null
             return null
         }
@@ -276,16 +461,23 @@ object LiveSummaryStore {
     }
 
     @Synchronized
-    fun applyActive(payload: LiveSummaryPayload, nowSec: Long): Boolean {
+    fun applyActive(
+        payload: LiveSummaryPayload,
+        nowSec: Long,
+        source: Source = Source.PUSH,
+        expectedGeneration: Long? = null,
+    ): Boolean {
         if (!payload.isActive(nowSec)) return false
-        if (payload.updatedAt < globalMinUpdatedAt) return false
+        if (!matchesSession(payload, source = source, expectedGeneration = expectedGeneration)) return false
+        if (source == Source.PUSH && payload.updatedAt < globalMinUpdatedAt) return false
         val cid = payload.conversationId.trim()
         val dismissedAt = if (cid.isNotEmpty()) dismissedVersions[cid] else null
         if (dismissedAt != null && payload.updatedAt <= dismissedAt) return false
         val cur = current(nowSec)
         if (cur != null && payload.updatedAt < cur.updatedAt) return false
         activePayload = payload
-        if (payload.updatedAt > globalMinUpdatedAt) {
+        activeSource = source
+        if (source == Source.PUSH && payload.updatedAt > globalMinUpdatedAt) {
             globalMinUpdatedAt = payload.updatedAt
         }
         RecorderService.liveSummary = payload
@@ -294,7 +486,18 @@ object LiveSummaryStore {
 
     /** Applies a `dismiss` event monotonically. Returns true if the active display was cleared (or none was active). */
     @Synchronized
-    fun applyDismiss(conversationId: String, updatedAt: Long, nowSec: Long): Boolean {
+    fun applyDismiss(
+        conversationId: String,
+        updatedAt: Long,
+        nowSec: Long,
+        payload: LiveSummaryPayload? = null,
+        expectedGeneration: Long? = null,
+    ): Boolean {
+        if (payload != null && !matchesSession(payload, source = Source.PUSH, expectedGeneration = expectedGeneration)) {
+            return false
+        } else if (expectedGeneration != null && expectedGeneration != session.generation) {
+            return false
+        }
         val cid = conversationId.trim()
         val cur = current(nowSec)
         if (cid.isEmpty()) {
@@ -305,6 +508,7 @@ object LiveSummaryStore {
             }
             if (floor > globalMinUpdatedAt) globalMinUpdatedAt = floor
             activePayload = null
+            activeSource = Source.NONE
             RecorderService.liveSummary = null
             RecorderService.talk = null
             RecorderService.talkAt = 0L
@@ -325,16 +529,48 @@ object LiveSummaryStore {
         if (cur.updatedAt > dismissVersion) return false
         if (dismissVersion > globalMinUpdatedAt) globalMinUpdatedAt = dismissVersion
         activePayload = null
+        activeSource = Source.NONE
         RecorderService.liveSummary = null
         return true
     }
 
-    /** Unconditional clear (glance turned off, logout, or account switch). */
+    /** Clears talk-sourced cached summary when `/api/chunks?glance=1` returns no `talk` (e.g. past 30 min)
+     *  or an empty/failed shell, preventing `RecorderService.activeLiveSummary` from falling back to stale cache (P2-1). */
     @Synchronized
-    fun clearAll() {
+    fun clearTalkSynced() {
+        if (activeSource == Source.TALK) {
+            activePayload = null
+            activeSource = Source.NONE
+            RecorderService.liveSummary = null
+        }
+    }
+
+    /** Unconditional clear (glance turned off, logout, or account switch). Advances floor & generation
+     *  rather than zeroing them so delayed pushes from before the clear cannot resurrect (P1-1). */
+    @Synchronized
+    fun clearAll(nowSec: Long = System.currentTimeMillis() / 1000L) {
+        val nextFloor = maxOf(session.floorSec, nowSec)
+        session = session.copy(
+            generation = session.generation + 1L,
+            floorSec = nextFloor,
+        )
         activePayload = null
+        activeSource = Source.NONE
+        globalMinUpdatedAt = maxOf(globalMinUpdatedAt, nextFloor)
+        dismissedVersions.clear()
+        RecorderService.liveSummary = null
+        RecorderService.talk = null
+        RecorderService.talkAt = 0L
+    }
+
+    /** Hard reset strictly for JVM unit-test isolation between tests. */
+    @Synchronized
+    internal fun resetForTest() {
+        activePayload = null
+        activeSource = Source.NONE
         globalMinUpdatedAt = 0L
         dismissedVersions.clear()
+        session = SessionBinding()
         RecorderService.liveSummary = null
         RecorderService.talk = null
         RecorderService.talkAt = 0L
@@ -406,8 +642,7 @@ object LiveSummaryNotificationPlanner {
 
     fun truncateChip(text: String, maxChars: Int = MAX_CHIP_CHARS): String {
         val cleaned = text.trim().replace(Regex("\\s+"), " ")
-        if (cleaned.length <= maxChars) return cleaned
-        return cleaned.take(maxChars - 1).trimEnd() + "…"
+        return LiveSummaryPayload.truncateCodePoints(cleaned, maxChars)
     }
 
     fun build(
@@ -578,9 +813,62 @@ object LiveSummaryPushReceiver {
     const val EXTRA_DEEP_LINK = "alldayrec_deep_link"
     private const val PREF_PUSH = "live_summary_push"
     private const val KEY_FCM_REG = "fcm_reg"
+    private const val KEY_SESSION_FLOOR = "session_floor_sec"
 
     @Volatile private var cachedFcmEvent: Map<String, Any?>? = null
     @Volatile private var flutterEmitter: ((Map<String, Any?>) -> Unit)? = null
+
+    private fun readPersistedFloor(context: Context): Long =
+        runCatching {
+            context.getSharedPreferences(PREF_PUSH, Context.MODE_PRIVATE).getLong(KEY_SESSION_FLOOR, 0L)
+        }.getOrDefault(0L)
+
+    private fun persistFloor(context: Context, floorSec: Long) {
+        runCatching {
+            val prefs = context.getSharedPreferences(PREF_PUSH, Context.MODE_PRIVATE)
+            val prev = prefs.getLong(KEY_SESSION_FLOOR, 0L)
+            if (floorSec > prev) prefs.edit().putLong(KEY_SESSION_FLOOR, floorSec).apply()
+        }
+    }
+
+    /** Called by [RecordingAccount.bind] on account/server switch or logout. */
+    @JvmStatic
+    fun onSessionChanged(
+        context: Context,
+        scope: String,
+        server: String?,
+        accountId: String?,
+        generation: Long,
+        nowSec: Long = System.currentTimeMillis() / 1000L,
+    ) {
+        val appCtx = context.applicationContext ?: context
+        val floor = maxOf(readPersistedFloor(appCtx), nowSec)
+        persistFloor(appCtx, floor)
+        LiveSummaryStore.bindSession(scope = scope, server = server, accountId = accountId, generation = generation, nowSec = floor)
+        cancelStandalone(appCtx)
+        RecorderService.refreshLiveSummary()
+    }
+
+    /** Ensures session binding reflects the current account without clearing active same-session state. */
+    @JvmStatic
+    fun syncSession(
+        context: Context,
+        scope: String,
+        server: String?,
+        accountId: String?,
+        generation: Long,
+        nowSec: Long = System.currentTimeMillis() / 1000L,
+    ) {
+        val appCtx = context.applicationContext ?: context
+        LiveSummaryStore.ensureSession(
+            scope = scope,
+            server = server,
+            accountId = accountId,
+            generation = generation,
+            persistedFloorSec = readPersistedFloor(appCtx),
+            nowSec = nowSec,
+        )
+    }
 
     /** Attaches MainActivity's MethodChannel callback so live FCM token updates reach Flutter immediately. */
     @JvmStatic
@@ -610,19 +898,42 @@ object LiveSummaryPushReceiver {
     /** Called by an optional FirebaseMessagingService overlay in `onMessageReceived(remoteMessage)`. */
     @JvmStatic
     fun onRemotePayload(context: Context, dataMap: Map<String, String?>) {
+        onRemotePayload(context, dataMap, System.currentTimeMillis() / 1000L)
+    }
+
+    internal fun onRemotePayload(context: Context, dataMap: Map<String, String?>, nowSec: Long) {
         val payload = LiveSummaryPayload.fromDataMap(dataMap) ?: return
         val appCtx = context.applicationContext ?: context
-        val signedIn = runCatching { RecordingAccount.scope(appCtx) != QueueIdentity.OFF }.getOrDefault(false)
+        val scope = runCatching { RecordingAccount.scope(appCtx) }.getOrDefault(QueueIdentity.OFF)
+        val signedIn = scope != QueueIdentity.OFF
         val glanceEnabled = signedIn && (!RecorderService.glanceKnown || RecorderService.glance)
-        val nowSec = System.currentTimeMillis() / 1000L
 
         if (!glanceEnabled) {
-            clear(appCtx)
+            clear(appCtx, nowSec)
             return
         }
 
+        val server = runCatching { RecordingAccount.server(appCtx) }.getOrNull()
+        val accountId = runCatching { RecordingAccount.accountId(appCtx) }.getOrNull()
+        val epochBefore = runCatching { RecordingAccount.epoch(appCtx) }.getOrDefault(0L)
+        LiveSummaryStore.ensureSession(
+            scope = scope,
+            server = server,
+            accountId = accountId,
+            generation = epochBefore,
+            persistedFloorSec = readPersistedFloor(appCtx),
+            nowSec = nowSec,
+        )
+        val capturedGen = LiveSummaryStore.currentSession().generation
+
         if (payload.event == LiveSummaryPayload.EVENT_DISMISS) {
-            val cleared = LiveSummaryStore.applyDismiss(payload.conversationId, payload.updatedAt, nowSec)
+            val cleared = LiveSummaryStore.applyDismiss(
+                payload.conversationId,
+                payload.updatedAt,
+                nowSec,
+                payload = payload,
+                expectedGeneration = capturedGen,
+            )
             if (cleared) {
                 cancelStandalone(appCtx)
                 RecorderService.refreshLiveSummary()
@@ -638,7 +949,14 @@ object LiveSummaryPushReceiver {
             return
         }
 
-        if (!LiveSummaryStore.applyActive(payload, nowSec)) return
+        if (!LiveSummaryStore.applyActive(payload, nowSec, source = LiveSummaryStore.Source.PUSH, expectedGeneration = capturedGen)) {
+            return
+        }
+        // Re-verify generation before posting standalone notification in case a concurrent switch/clear won.
+        if (LiveSummaryStore.currentSession().generation != capturedGen) {
+            cancelStandalone(appCtx)
+            return
+        }
         if (RecorderService.refreshLiveSummary()) {
             cancelStandalone(appCtx)
             return
@@ -649,8 +967,14 @@ object LiveSummaryPushReceiver {
     /** Clears active live summary state, cancels any standalone summary notification, and restores minimal FGS copy. */
     @JvmStatic
     fun clear(context: Context) {
-        LiveSummaryStore.clearAll()
+        clear(context, System.currentTimeMillis() / 1000L)
+    }
+
+    internal fun clear(context: Context, nowSec: Long) {
         val appCtx = context.applicationContext ?: context
+        val floor = maxOf(readPersistedFloor(appCtx), nowSec)
+        persistFloor(appCtx, floor)
+        LiveSummaryStore.clearAll(floor)
         cancelStandalone(appCtx)
         RecorderService.refreshLiveSummary()
     }
@@ -675,7 +999,7 @@ object LiveSummaryPushReceiver {
         cachedFcmEvent = null
         flutterEmitter = null
         RecorderService.glanceKnown = false
-        LiveSummaryStore.clearAll()
+        LiveSummaryStore.resetForTest()
     }
 
     private fun buildTokenEvent(context: Context, token: String): Map<String, Any?> {

@@ -59,6 +59,7 @@ internal object QueueIdentity {
 
     fun bind(state: SharedPreferences, previous: String, prefs: (String) -> SharedPreferences,
              target: UploadTarget?, accountId: String?, hasDirectory: (String) -> Boolean = { false },
+             allowGlancePoll: Boolean? = null, hasUploadToken: Boolean = false,
              detach: () -> Unit): String {
         val old = prefs(previous)
         val selection = QueueIdentity.select(state.getString("original", null),
@@ -79,10 +80,30 @@ internal object QueueIdentity {
         }
         if (changed) old.edit().remove("token").remove("server").putBoolean("active", false).apply()
         val selected = prefs(binding.scope)
-        selected.edit().putString("server", target?.server).putString("token", target?.token)
-            // Only self-hosted sessions (no managed accountId) poll /api/chunks?glance=1.
-            .putBoolean("glancePollTalk", target != null && accountId.isNullOrBlank())
-            .remove("haltedAt").apply()
+        val cleanedAccountId = accountId?.trim()?.takeIf { it.isNotEmpty() }
+        val priorManaged = !changed && selected.getBoolean("managedAuth", false)
+        // Explicit auth mode separation (P1-2): never guess self-hosted from an empty accountId.
+        // Separate uploadToken, non-blank accountId, explicit pollTalk=false, or a prior managed binding
+        // all keep glancePollTalk=false so upload-only credentials never send &glance=1 (HTTP 403).
+        val managedAuth = target != null && (
+            cleanedAccountId != null ||
+            hasUploadToken ||
+            allowGlancePoll == false ||
+            (allowGlancePoll == null && priorManaged)
+        )
+        val pollTalk = when {
+            target == null || managedAuth -> false
+            allowGlancePoll != null -> allowGlancePoll
+            else -> !changed && selected.getBoolean("glancePollTalk", false)
+        }
+        selected.edit()
+            .putString("server", target?.server)
+            .putString("token", target?.token)
+            .putString("accountId", cleanedAccountId)
+            .putBoolean("managedAuth", managedAuth)
+            .putBoolean("glancePollTalk", pollTalk)
+            .remove("haltedAt")
+            .apply()
         return binding.scope
     }
 }
@@ -126,16 +147,22 @@ internal object RecordingAccount {
         }
     }
 
+    fun server(ctx: Context): String? = prefs(ctx).getString("server", null)
+    fun accountId(ctx: Context): String? = prefs(ctx).getString("accountId", null)
+
     /** Called only on the main thread. Keep the old namespace on disk even on logout. */
-    fun bind(ctx: Context, target: UploadTarget?, accountId: String?): String {
+    fun bind(ctx: Context, target: UploadTarget?, accountId: String?,
+             allowGlancePoll: Boolean? = null, hasUploadToken: Boolean = false): String {
         val previous = scope(ctx)
         val next = QueueIdentity.bind(index(ctx), previous, { prefs(ctx, it) }, target, accountId,
-            { key -> QueueIdentity.root(ctx.filesDir, key).exists() }) { RecorderService.detach() }
+            { key -> QueueIdentity.root(ctx.filesDir, key).exists() },
+            allowGlancePoll = allowGlancePoll, hasUploadToken = hasUploadToken) { RecorderService.detach() }
+        val gen = epoch(ctx)
         if (previous != next) {
-            // Immediately clear the previous account's conversation content on switch/logout;
-            // default notifications/live summaries ON for the newly signed-in account (OFF when signed out).
+            // Immediately clear the previous account's conversation content on switch/logout and
+            // advance the session binding/floor so delayed pushes from the prior account cannot resurrect.
             val signedIn = target != null
-            LiveSummaryPushReceiver.clear(ctx)
+            LiveSummaryPushReceiver.onSessionChanged(ctx, scope = next, server = target?.server, accountId = accountId, generation = gen)
             RecorderService.glance = signedIn
             RecorderService.glanceKnown = true
             prefs(ctx, next).edit().putBoolean("glance", signedIn).apply()
@@ -143,6 +170,7 @@ internal object RecordingAccount {
             AllDayRecWidgetUpdater.clearAndRefresh(ctx, freeze = true)
             DeviceLog.selectAccount(ctx)
         } else {
+            LiveSummaryPushReceiver.syncSession(ctx, scope = next, server = target?.server, accountId = accountId, generation = gen)
             if (target != null) {
                 RecorderService.glance = true
                 RecorderService.glanceKnown = true

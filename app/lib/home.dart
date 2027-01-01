@@ -484,7 +484,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         await _homeWidget.freezeAndClear();
         final previous = await Recorder.status();
         if (mounted && (previous['running'] == true || previous['micRecovery'] != null)) await _stop();
-        await Recorder.account('', '', uploadToken: '');
+        await Recorder.account('', '', uploadToken: '', pollTalk: false);
         await Recorder.glance(false, pollTalk: false);
         await Recorder.clearLiveSummary();
         unawaited(LiveSummaryPushBridge.instance.notifyAccountCleared());
@@ -1887,8 +1887,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       final s = settings!;
       final slices = shortcut ? await Slices.cached() : await Slices.fetch(s, stillCurrent: current) ?? await Slices.cached();
       if (blocked() case final String reason) return reason;
-      await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, accountId: _sessions.accountId, device: s.device, source: s.source,
-          slices: slices);
+      await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, accountId: _sessions.accountId,
+          pollTalk: _activeMode == AuthMode.selfHosted && s.uploadToken.trim().isEmpty,
+          device: s.device, source: s.source, slices: slices);
       return null;
     } on PlatformException catch (e) {
       if (!mounted) return null;

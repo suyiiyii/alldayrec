@@ -261,7 +261,13 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     // A delayed or redelivered intent must never restore credentials cleared by logout.
-                    RecordingAccount.bind(this, account, call.argument("accountId"))
+                    RecordingAccount.bind(
+                        this,
+                        account,
+                        call.argument("accountId"),
+                        allowGlancePoll = call.argument<Boolean>("pollTalk"),
+                        hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
+                    )
                     val i = RecordingAccount.intent(this)
                     for (k in listOf("device", "source")) i.putExtra(k, call.argument<String>(k))
                     for (k in listOf("foreground", "background", "screenOff")) i.putExtra(k, call.argument<Int>(k)!!)
@@ -298,7 +304,13 @@ class MainActivity : FlutterActivity() {
                         RecordingAccount.verify(this, call.argument("server"), call.argument("accountId"))
                     } else {
                         val account = UploadTarget.from(call.argument("server"), call.argument("token"))
-                        RecordingAccount.bind(this, account, call.argument("accountId"))
+                        RecordingAccount.bind(
+                            this,
+                            account,
+                            call.argument("accountId"),
+                            allowGlancePoll = call.argument<Boolean>("pollTalk"),
+                            hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
+                        )
                     }
                     result.success(null)
                 }
@@ -555,8 +567,11 @@ class MainActivity : FlutterActivity() {
                 }
                 "glance" -> {  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too
                     val on = call.argument<Boolean>("on") == true
-                    RecordingAccount.prefs(this).edit().putBoolean("glance", on)
-                        .putBoolean("glancePollTalk", call.argument<Boolean>("pollTalk") == true).apply()
+                    val p = RecordingAccount.prefs(this)
+                    val isManaged = p.getBoolean("managedAuth", false) || !p.getString("accountId", null).isNullOrBlank()
+                    val allowPoll = !isManaged && call.argument<Boolean>("pollTalk") == true
+                    p.edit().putBoolean("glance", on)
+                        .putBoolean("glancePollTalk", allowPoll).apply()
                     RecorderService.glance = on
                     RecorderService.glanceKnown = true
                     if (!on) LiveSummaryPushReceiver.clear(this) else RecorderService.refreshLiveSummary()

@@ -1252,4 +1252,173 @@ do {
   )
 }
 
+// MARK: P1-1 session ownership / floor rejection & P1-5 failed/empty/legacy decoding
+
+do {
+  let nowSec: Int64 = 1_767_034_800
+  let decoder = JSONDecoder()
+
+  // P1-5: failed summary is NEVER treated as pending ("纪要生成中") and never activates.
+  let failedJson = #"{"going":false,"summarized":false,"summary_status":"failed","updated_at":1767034800,"stale_after":1767036600}"#
+  let failedTalk = try! decoder.decode(GlanceTalk.self, from: Data(failedJson.utf8))
+  check(failedTalk.isFailedSummary, true, "P1-5: failed status detected")
+  check(failedTalk.isPendingSummary, false, "P1-5: failed is not pending")
+  check(failedTalk.hasLiveSummary, false, "P1-5: failed has no live summary")
+
+  // P1-5: empty done shell stays silent.
+  let emptyDoneJson = #"{"going":false,"summarized":true,"summary_status":"done","summary":"","updated_at":1767034800,"stale_after":1767036600}"#
+  let emptyDoneTalk = try! decoder.decode(GlanceTalk.self, from: Data(emptyDoneJson.utf8))
+  check(emptyDoneTalk.isPendingSummary, false, "P1-5: empty done is not pending")
+  check(emptyDoneTalk.hasLiveSummary, false, "P1-5: empty done has no live summary")
+
+  // P1-5: explicit pending summary shows pending.
+  let pendingJson = #"{"going":false,"summarized":false,"summary_status":"pending","conversation_id":"c-pend","updated_at":1767034800,"stale_after":1767036600}"#
+  let pendingTalk = try! decoder.decode(GlanceTalk.self, from: Data(pendingJson.utf8))
+  check(pendingTalk.isPendingSummary, true, "P1-5: pending status is pending")
+  check(pendingTalk.hasLiveSummary, true, "P1-5: pending has live summary")
+
+  // P1-5: legacy payload omitting `summarized` & `summary_status` but carrying `summary` renders summary (NOT pending).
+  let legacyJson = #"{"going":false,"conversation_id":"c-old","title":"旧服纪要","summary":"旧服没有 summarized 字段，但摘要正文完整。","updated_at":1767034800,"stale_after":1767036600}"#
+  let legacyTalk = try! decoder.decode(GlanceTalk.self, from: Data(legacyJson.utf8))
+  check(legacyTalk.isPendingSummary, false, "P1-5: legacy summary with text is not pending")
+  check(legacyTalk.hasLiveSummary, true, "P1-5: legacy summary with text activates")
+  check(legacyTalk.effectiveSummary, "旧服没有 summarized 字段，但摘要正文完整。", "P1-5: legacy summary text preserved")
+
+  // P1-1: Account A -> B switch rejects delayed remote card from Account A (both by accountId/server and by floorSec).
+  let sessionB = GlanceModel.SessionScope(
+    ownerKey: "owner-b",
+    server: "https://cloud-b.example.invalid",
+    accountId: "user-b",
+    generation: 2,
+    floorSec: nowSec
+  )
+  let remoteFromA = GlanceState(
+    mode: .recording,
+    talk: GlanceTalk(
+      going: false,
+      summarized: true,
+      conversationId: "c-a-late",
+      title: "账号 A 的迟到推送",
+      summary: "绝不能出现在账号 B 锁屏上。",
+      updatedAt: nowSec + 10,
+      staleAfter: nowSec + 1810,
+      accountId: "user-a",
+      server: "https://cloud-a.example.invalid"
+    )
+  )
+  check(
+    GlanceModel.resolveLiveSummaryState(
+      localState: nil,
+      existingRemoteState: remoteFromA,
+      glanceEnabled: true,
+      nowSec: nowSec + 10,
+      session: sessionB
+    ),
+    nil,
+    "P1-1: mismatched accountId/server remote card rejected on account B"
+  )
+
+  let unscopedPreSwitch = GlanceState(
+    mode: .recording,
+    talk: GlanceTalk(
+      going: false,
+      summarized: true,
+      conversationId: "c-pre-switch",
+      title: "换号前旧卡",
+      summary: "换号前的旧远端卡不得重新显示。",
+      updatedAt: nowSec - 1,
+      staleAfter: nowSec + 1799
+    )
+  )
+  check(
+    GlanceModel.resolveLiveSummaryState(
+      localState: nil,
+      existingRemoteState: unscopedPreSwitch,
+      glanceEnabled: true,
+      nowSec: nowSec + 10,
+      session: sessionB
+    ),
+    nil,
+    "P1-1: pre-switch/pre-logout remote card with updatedAt <= floorSec rejected"
+  )
+
+  // P1-1: Logout -> re-login same account B rejects pre-logout card (updatedAt <= floorSec), accepts post-login card.
+  let preLogoutB = GlanceState(
+    mode: .recording,
+    talk: GlanceTalk(
+      going: false,
+      summarized: true,
+      conversationId: "c-b-old",
+      title: "退登前卡片",
+      summary: "退登再登录后旧卡不得复活。",
+      updatedAt: nowSec,
+      staleAfter: nowSec + 1800,
+      accountId: "user-b",
+      server: "https://cloud-b.example.invalid"
+    )
+  )
+  check(
+    GlanceModel.resolveLiveSummaryState(
+      localState: nil,
+      existingRemoteState: preLogoutB,
+      glanceEnabled: true,
+      nowSec: nowSec + 10,
+      session: sessionB
+    ),
+    nil,
+    "P1-1: pre-logout card for same account rejected when updatedAt <= floorSec"
+  )
+
+  let postLoginB = GlanceState(
+    mode: .recording,
+    talk: GlanceTalk(
+      going: false,
+      summarized: true,
+      conversationId: "c-b-new",
+      title: "重新登录后新卡",
+      summary: "属于当前会话的新摘要正常显示。",
+      updatedAt: nowSec + 5,
+      staleAfter: nowSec + 1805,
+      accountId: "user-b",
+      server: "https://cloud-b.example.invalid"
+    )
+  )
+  check(
+    GlanceModel.resolveLiveSummaryState(
+      localState: nil,
+      existingRemoteState: postLoginB,
+      glanceEnabled: true,
+      nowSec: nowSec + 10,
+      session: sessionB
+    )?.talk?.conversationId,
+    "c-b-new",
+    "P1-1: post-login card for current account accepted"
+  )
+
+  // P1-1: Stale local snapshot carrying old generation during clear is rejected.
+  let staleLocalGen = GlanceState(
+    mode: .recording,
+    talk: GlanceTalk(
+      going: true,
+      conversationId: "going-1",
+      title: "清理前本地卡",
+      updatedAt: nowSec + 5,
+      staleAfter: nowSec + 185
+    ),
+    ownerKey: "owner-b",
+    sessionGen: 1
+  )
+  check(
+    GlanceModel.resolveLiveSummaryState(
+      localState: staleLocalGen,
+      existingRemoteState: nil,
+      glanceEnabled: true,
+      nowSec: nowSec + 10,
+      session: sessionB
+    ),
+    nil,
+    "P1-1: local state with stale generation rejected after clear"
+  )
+}
+
 print("livecheck ok")

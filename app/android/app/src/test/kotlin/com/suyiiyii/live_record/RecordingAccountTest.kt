@@ -63,6 +63,46 @@ class RecordingAccountTest {
         assertEquals("", Uploader.glanceQuery(true, prefs))
     }
 
+    @Test fun managedAccountWithoutAccountIdNeverEnablesGlancePollOnStartOrColdStart() {
+        val state = preferences()
+        val stores = mutableMapOf<String, SharedPreferences>()
+        fun prefs(scope: String) = stores.getOrPut(scope) { preferences() }
+        val target = endpoint("upload-only-tok", "https://cloud.invalid")
+
+        // 1. Managed login with empty accountId + separate uploadToken (pollTalk=false).
+        val managedScope = QueueIdentity.bind(
+            state, QueueIdentity.OFF, ::prefs, target, null,
+            allowGlancePoll = false, hasUploadToken = true,
+        ) {}
+        assertTrue(prefs(managedScope).getBoolean("managedAuth", false))
+        assertFalse(prefs(managedScope).getBoolean("glancePollTalk", true))
+        assertEquals("", Uploader.glanceQuery(true, prefs(managedScope)))
+
+        // 2. Restarting recording (`start` rebind) without accountId still keeps managedAuth=true & no &glance=1.
+        val rebound = QueueIdentity.bind(
+            state, managedScope, ::prefs, target, null,
+            allowGlancePoll = null, hasUploadToken = false,
+        ) {}
+        assertEquals(managedScope, rebound)
+        assertTrue(prefs(rebound).getBoolean("managedAuth", false))
+        assertEquals("", Uploader.glanceQuery(true, prefs(rebound)))
+
+        // 3. Cold-start Uploader reads persisted prefs directly: even if glancePollTalk were toggled stale,
+        //    managedAuth=true prevents &glance=1 (avoiding upload HTTP 403).
+        prefs(rebound).edit().putBoolean("glancePollTalk", true).apply()
+        assertEquals("", Uploader.glanceQuery(true, prefs(rebound)))
+
+        // 4. Self-hosted account with explicit allowGlancePoll=true enables &glance=1.
+        val selfTarget = endpoint("static-tok", "https://self.invalid")
+        val selfScope = QueueIdentity.bind(
+            state, rebound, ::prefs, selfTarget, null,
+            allowGlancePoll = true, hasUploadToken = false,
+        ) {}
+        assertFalse(prefs(selfScope).getBoolean("managedAuth", true))
+        assertTrue(prefs(selfScope).getBoolean("glancePollTalk", false))
+        assertEquals("&glance=1", Uploader.glanceQuery(true, prefs(selfScope)))
+    }
+
     @Test fun verifiedMoveKeepsTheQueueAcrossRestartOnlyForTheSameCredential() {
         val state = preferences()
         val stores = mutableMapOf<String, SharedPreferences>()

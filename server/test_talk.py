@@ -6,12 +6,15 @@ import datetime as dt
 import json
 import time
 
+import anyio
 from starlette.testclient import TestClient
 
 from alldayrec import audio
 from alldayrec import core
 from alldayrec import db
 from alldayrec import device_pipeline
+from alldayrec import live
+from alldayrec import model_client
 from alldayrec import pipeline_state
 from alldayrec import push_dispatch
 from alldayrec import server
@@ -127,16 +130,25 @@ def test_talk(tmp_path, monkeypatch):
     assert pending_done["state"] == "done"
     assert pending_done["end"] == end
     assert pending_done["summarized"] is False
+    assert pending_done["summary_status"] == "pending"
     assert pending_done["todos"] == 0
     assert pending_done["display_title"] == "纪要生成中"
     assert pending_done["conversation_id"] == "c1"
     assert pending_done["deep_link"] == "alldayrec://conversation/c1"
 
-    # Short/empty done summary keeps legacy keys but omits display_title/display_body (silent skip).
+    # Failed summary explicitly marks summary_status="failed" and omits display_title/display_body (P1-5).
+    db.put_summary({"conversation": "c1", "status": "failed", "error": "timeout"})
+    conn.commit()
+    failed_done = up()["talk"]
+    assert failed_done == {"state": "done", "end": end, "summarized": False, "summary_status": "failed", "todos": 0}
+    assert "display_title" not in failed_done
+    assert "display_body" not in failed_done
+
+    # Short/empty done summary keeps legacy keys + summary_status="done" and omits display_title/display_body (silent skip).
     db.put_summary({"conversation": "c1", "status": "done", "todos": [{"owner": "老王", "text": "写文档"}, {"owner": "我", "text": "订会议室"}]})
     conn.commit()
     empty_done = up()["talk"]
-    assert empty_done == {"state": "done", "end": end, "summarized": True, "todos": 2}
+    assert empty_done == {"state": "done", "end": end, "summarized": True, "summary_status": "done", "todos": 2}
 
     # Valid done summary carries both structured fields and server-rendered display fields.
     db.put_summary({
@@ -250,3 +262,103 @@ def test_glance_every_s_zero_disables_glance_analysis_and_never_runs_draft(tmp_p
     assert "Decisions: Go" in fields["display_body"]
     assert "To-dos: Bob：Tag" in fields["display_body"] or "To-dos: Bob" in fields["display_body"]
     assert "3 people · 6 min · Updated " in fields["display_body"]
+
+
+def test_draft_on_live_page_never_leaks_to_notification_and_final_correction_at_same_start_runs(tmp_path, monkeypatch):
+    """P1-3 regression: opening /live produces a drafted st.live with fed_to at T0; closing /live and
+    receiving finalized correction at the EXACT SAME timestamp T0 must not reuse st.live or skip T0,
+    and /api/chunks?glance=1 must never expose drafted /live topics."""
+    t = db.open_db(tmp_path / "live.db")
+    monkeypatch.setattr(core, "TENANTS", [t])
+    monkeypatch.setattr(audio, "save_file", lambda *a: 2.0)
+    c = TestClient(server.app)
+
+    now = dt.datetime.now()
+    iso = lambda d: d.isoformat(timespec="milliseconds")
+    t0 = iso(now - dt.timedelta(minutes=2))
+    t1 = iso(now - dt.timedelta(minutes=1))
+
+    draft_rows = [
+        {"start": t0, "end": t1, "speaker": "我", "text": "初稿误识别：把服务器删掉", "state": "draft"},
+    ]
+    final_rows = [
+        {"start": t0, "end": t1, "speaker": "我", "text": "定稿更正：保留服务器并加监控", "state": "final"},
+    ]
+    draft_view = {"start": t0, "end": t1, "sentences": draft_rows, "speech_s": 90.0, "people": 1}
+    final_view = {"start": t0, "end": t1, "sentences": final_rows, "speech_s": 90.0, "people": 1}
+
+    seen_prompts: list[str] = []
+
+    async def fake_complete(messages, **kwargs):
+        user_msg = messages[-1]["content"]
+        seen_prompts.append(user_msg)
+        if "初稿误识别" in user_msg:
+            ops = [{"op": "add", "title": "初稿错误话题", "start": t0[11:19], "points": ["误识别内容"]}]
+        else:
+            ops = [{"op": "add", "title": "定稿正确话题", "start": t0[11:19], "points": ["保留服务器并加监控"]}]
+        raw_content = json.dumps({"ops": ops}, ensure_ascii=False)
+        return {"ops": ops}, {"model": "fake-live", "usage": {}, "choices": [{"message": {"content": raw_content}}]}
+
+    monkeypatch.setattr(live, "complete", fake_complete)
+
+    st = t.devices["phone"] = pipeline_state.PipelineState()
+    st.edge_end = now
+    st.conversation = {"start": t0, "end": t1, "sentences": 1, "speech_s": 90, "people": 1, "device": "phone"}
+
+    # Step 1: /live is open -> live.analyze runs on draft rows, producing st.live with drafted=True & fed_to=t0.
+    lv_draft = live.new(t0, "phone", [])
+    res_draft = anyio.run(live.analyze, lv_draft, draft_rows)
+    res_draft.update(speech_s=90.0, wall=time.time(), upto=t0)
+    assert res_draft["drafted"] is True
+    assert res_draft["fed_to"] == t0
+    st.live = res_draft
+
+    # Even while st.live overlaps st.conversation, notification talk() MUST NOT show drafted topic!
+    up = lambda: c.post("/api/chunks", params={"device": "phone", "start": int(time.time() * 1000), "glance": "true"},
+                        content=b"x", headers={"content-type": "audio/ogg"}).json()["talk"]
+    while_draft = up()
+    assert while_draft["state"] == "going"
+    assert while_draft["topic"] is None
+    assert "初稿错误话题" not in while_draft["display_title"]
+    assert "误识别内容" not in while_draft["display_body"]
+
+    # Step 2: /live closes (watch_until=0) and finalized correction arrives at the SAME timestamp t0.
+    # live_analysis_due MUST return True (cannot consider drafted st.live as already covering final_view).
+    now_ts = time.time()
+    assert device_pipeline.live_analysis_due(
+        now=now_ts, watch_until=0, glance_until=now_ts + 60, live_failed=0, wake_at=0,
+        st=st, open_view_fn=lambda: draft_view, final_open_view_fn=lambda: final_view, gap=180,
+    ) is True
+
+    # select_live_base(watched=False) MUST return None instead of drafted st.live, so live.analyze does NOT
+    # skip t0 via draft fed_to and does NOT inherit draft messages.
+    assert device_pipeline.select_live_base(st, final_view, watched=False) is None
+    lv_final = live.new(t0, "phone", [])
+    res_final = anyio.run(live.analyze, lv_final, final_rows)
+    res_final.update(speech_s=90.0, wall=time.time(), upto=t0)
+    assert res_final["drafted"] is False
+    st.final_live = res_final
+
+    # Verify the finalized prompt actually contained the corrected text at t0 (not skipped by fed_to=t0).
+    assert any("定稿更正：保留服务器并加监控" in p for p in seen_prompts)
+
+    # Step 3: talk() now shows ONLY the finalized topic and points.
+    after_final = up()
+    assert after_final["topic"] == "定稿正确话题"
+    assert after_final["display_title"] == "定稿正确话题"
+    assert "保留服务器并加监控" in after_final["display_body"]
+    assert "初稿错误话题" not in after_final["display_title"]
+
+    # Step 4: When a concrete PushDispatcher is registered, glance cadence runs even when glance_until == 0
+    # (locked iOS / managed account push-to-start path, P1-4), and GLANCE_EVERY_S=0 still disables it.
+    st_push = pipeline_state.PipelineState(edge_end=now)
+    assert device_pipeline.live_analysis_due(
+        now=now_ts, watch_until=0, glance_until=0, live_failed=0, wake_at=0,
+        st=st_push, open_view_fn=lambda: final_view, final_open_view_fn=lambda: final_view, gap=180,
+        push_enabled=True,
+    ) is True
+    assert device_pipeline.live_analysis_due(
+        now=now_ts, watch_until=0, glance_until=0, live_failed=0, wake_at=0,
+        st=st_push, open_view_fn=lambda: final_view, final_open_view_fn=lambda: final_view, gap=180,
+        push_enabled=True, glance_every_s=0,
+    ) is False

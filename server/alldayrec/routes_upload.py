@@ -86,7 +86,13 @@ def talk(device: str) -> dict | None:
     lang = T().lang
     st = T().devices.get(device)
     if st and (c := st.conversation) and device_pipeline.present(st, c, GAP_S):  # not the old one a backlog's final layer is on
-        lv = st.live if st.live and overlaps(st.live, c) else None
+        flv = getattr(st, "final_live", None)
+        if flv and not flv.get("drafted") and overlaps(flv, c):
+            lv = flv
+        elif st.live and not st.live.get("drafted") and overlaps(st.live, c):
+            lv = st.live
+        else:
+            lv = None
         out = {
             "state": "going",
             "start": c["start"],
@@ -100,8 +106,16 @@ def talk(device: str) -> dict | None:
     if not c or (dt.datetime.now() - dt.datetime.fromisoformat(c["end"])).total_seconds() > TALK_DONE_S:
         return None
     s = c["summary"] or {}
-    out = {"state": "done", "end": c["end"], "summarized": s.get("status") == "done", "todos": len(s.get("todos") or [])}
-    live_payload = push_dispatch.build_live_summary_payload(c, s) if s.get("status") == "done" else None
+    raw_status = s.get("status")
+    summary_status = "done" if raw_status == "done" else ("failed" if raw_status == "failed" else "pending")
+    out = {
+        "state": "done",
+        "end": c["end"],
+        "summarized": summary_status == "done",
+        "summary_status": summary_status,
+        "todos": len(s.get("todos") or []),
+    }
+    live_payload = push_dispatch.build_live_summary_payload(c, s) if summary_status == "done" else None
     if live_payload is not None:
         out.update({
             "conversation_id": live_payload.conversation_id,

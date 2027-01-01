@@ -29,12 +29,17 @@ struct GlanceTalk: Codable, Hashable {
   var displayTitle: String?
   var displayBody: String?
   var deepLink: String?
+  var summaryStatus: String?
+  var accountId: String?
+  var server: String?
+  var ownerKey: String?
 
   init(going: Bool = false, people: Int = 0, minutes: Int = 0, topic: String? = nil,
        summarized: Bool = false, todos: Int = 0, conversationId: String? = nil,
        title: String? = nil, summary: String? = nil, speakers: [String]? = nil,
        updatedAt: Int64? = nil, staleAfter: Int64? = nil,
-       displayTitle: String? = nil, displayBody: String? = nil, deepLink: String? = nil) {
+       displayTitle: String? = nil, displayBody: String? = nil, deepLink: String? = nil,
+       summaryStatus: String? = nil, accountId: String? = nil, server: String? = nil, ownerKey: String? = nil) {
     self.going = going
     self.people = people
     self.minutes = minutes
@@ -50,14 +55,20 @@ struct GlanceTalk: Codable, Hashable {
     self.displayTitle = displayTitle
     self.displayBody = displayBody
     self.deepLink = deepLink
+    self.summaryStatus = summaryStatus
+    self.accountId = accountId
+    self.server = server
+    self.ownerKey = ownerKey
   }
 
   enum CodingKeys: String, CodingKey {
     case going, people, minutes, topic, summarized, todos
     case conversationId, title, summary, speakers, updatedAt, staleAfter
-    case displayTitle, displayBody, deepLink
+    case displayTitle, displayBody, deepLink, summaryStatus
+    case accountId, server, ownerKey
     case conversation_id, speaker_count, updated_at, stale_after
-    case display_title, display_body, deep_link
+    case display_title, display_body, deep_link, summary_status
+    case account_id, tenant_id, server_url, owner_key
   }
 
   /// Accepts both camelCase APNs/local keys and snake_case server JSON keys without failing on omitted optional fields.
@@ -86,6 +97,15 @@ struct GlanceTalk: Codable, Hashable {
       ?? c.decodeIfPresent(String.self, forKey: .display_body)
     deepLink = try c.decodeIfPresent(String.self, forKey: .deepLink)
       ?? c.decodeIfPresent(String.self, forKey: .deep_link)
+    summaryStatus = try c.decodeIfPresent(String.self, forKey: .summaryStatus)
+      ?? c.decodeIfPresent(String.self, forKey: .summary_status)
+    accountId = try c.decodeIfPresent(String.self, forKey: .accountId)
+      ?? c.decodeIfPresent(String.self, forKey: .account_id)
+      ?? c.decodeIfPresent(String.self, forKey: .tenant_id)
+    server = try c.decodeIfPresent(String.self, forKey: .server)
+      ?? c.decodeIfPresent(String.self, forKey: .server_url)
+    ownerKey = try c.decodeIfPresent(String.self, forKey: .ownerKey)
+      ?? c.decodeIfPresent(String.self, forKey: .owner_key)
   }
 
   func encode(to encoder: Encoder) throws {
@@ -105,6 +125,10 @@ struct GlanceTalk: Codable, Hashable {
     try c.encodeIfPresent(displayTitle, forKey: .displayTitle)
     try c.encodeIfPresent(displayBody, forKey: .displayBody)
     try c.encodeIfPresent(deepLink, forKey: .deepLink)
+    try c.encodeIfPresent(summaryStatus, forKey: .summaryStatus)
+    try c.encodeIfPresent(accountId, forKey: .accountId)
+    try c.encodeIfPresent(server, forKey: .server)
+    try c.encodeIfPresent(ownerKey, forKey: .ownerKey)
   }
 
   var effectiveDisplayTitle: String? {
@@ -115,8 +139,25 @@ struct GlanceTalk: Codable, Hashable {
     GlanceModel.cleanDisplayBody(displayBody, maxChars: GlanceModel.maxDisplayBodyChars)
   }
 
+  var normalizedSummaryStatus: String? {
+    guard let raw = summaryStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+          !raw.isEmpty else { return nil }
+    return raw
+  }
+
+  var isFailedSummary: Bool {
+    normalizedSummaryStatus == "failed"
+  }
+
+  /// P1-5: Explicitly distinguishes failed, ready/legacy summaries (non-empty summary text even when
+  /// old servers omit `summarized`), empty done shells, and genuinely pending summaries.
   var isPendingSummary: Bool {
-    !going && !summarized
+    guard !going, !isFailedSummary else { return false }
+    if effectiveSummary != nil { return false }
+    if let status = normalizedSummaryStatus {
+      return status == "pending"
+    }
+    return !summarized
   }
 
   var effectiveTitle: String? {
@@ -147,8 +188,9 @@ struct GlanceTalk: Codable, Hashable {
   }
 
   /// True for ongoing conversations, just-ended conversations generating a summary, or finalized
-  /// conversations with a non-empty summary body (title-only or placeholder finalized shells stay silent).
+  /// conversations with a non-empty summary body (failed, title-only, or placeholder shells stay silent).
   var hasLiveSummary: Bool {
+    if isFailedSummary { return false }
     if going || isPendingSummary { return true }
     return effectiveSummary != nil
   }
@@ -184,11 +226,14 @@ struct GlanceState: Codable, Hashable {
   var dfuStage: GlanceDfuStage?  // OTA/DFU phase while mode == .updating
   var dfuPct: Int?               // 0...100 while uploading (or 100 on done)
   var dfuKbps: Double?           // average transfer rate in KB/s while uploading
+  var ownerKey: String?          // local session scope binding (P1-1)
+  var sessionGen: UInt64?        // monotonic session generation (P1-1)
 
   init(mode: GlanceMode, source: String = "mic", deviceName: String? = nil, pausedUntil: Date? = nil, battery: Int? = nil,
        behindS: Int = 0, pendingPieces: Int = 0, pendingAgeS: Int = 0, uploadIssue: GlanceIssue? = nil,
        pausable: Bool = false, markedAt: Date? = nil, talk: GlanceTalk? = nil, todayS: Int = 0,
-       behindDeferred: Bool = false, dfuStage: GlanceDfuStage? = nil, dfuPct: Int? = nil, dfuKbps: Double? = nil) {
+       behindDeferred: Bool = false, dfuStage: GlanceDfuStage? = nil, dfuPct: Int? = nil, dfuKbps: Double? = nil,
+       ownerKey: String? = nil, sessionGen: UInt64? = nil) {
     self.mode = mode
     self.source = source
     self.deviceName = deviceName
@@ -206,11 +251,13 @@ struct GlanceState: Codable, Hashable {
     self.dfuStage = dfuStage
     self.dfuPct = dfuPct
     self.dfuKbps = dfuKbps
+    self.ownerKey = ownerKey
+    self.sessionGen = sessionGen
   }
 
   enum CodingKeys: String, CodingKey {
     case mode, source, deviceName, pausedUntil, battery, behindS, pendingPieces, pendingAgeS, uploadIssue, pausable,
-         markedAt, talk, todayS, behindDeferred, dfuStage, dfuPct, dfuKbps
+         markedAt, talk, todayS, behindDeferred, dfuStage, dfuPct, dfuKbps, ownerKey, sessionGen
   }
 
   /// Missing keys default to the calm recording state, so an activity from the first version still decodes after an
@@ -235,6 +282,8 @@ struct GlanceState: Codable, Hashable {
     dfuStage = try c.decodeIfPresent(String.self, forKey: .dfuStage).flatMap(GlanceDfuStage.init(rawValue:))
     dfuPct = try c.decodeIfPresent(Int.self, forKey: .dfuPct)
     dfuKbps = try c.decodeIfPresent(Double.self, forKey: .dfuKbps)
+    ownerKey = try c.decodeIfPresent(String.self, forKey: .ownerKey)
+    sessionGen = try c.decodeIfPresent(UInt64.self, forKey: .sessionGen)
   }
 
   /// Neutral snapshot stripping any conversation, device, queue or OTA fields.
@@ -256,6 +305,8 @@ struct GlanceState: Codable, Hashable {
     n.dfuStage = nil
     n.dfuPct = nil
     n.dfuKbps = nil
+    n.ownerKey = nil
+    n.sessionGen = nil
     return n
   }
 }
@@ -621,22 +672,78 @@ enum GlanceModel {
     return true
   }
 
+  /// Account, server, generation and monotonic clear floor binding for Live Activity ownership checks (P1-1).
+  struct SessionScope: Equatable {
+    var ownerKey: String
+    var server: String?
+    var accountId: String?
+    var generation: UInt64
+    var floorSec: Int64
+  }
+
+  static func normalizeServer(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    while s.hasSuffix("/") { s.removeLast() }
+    return s.isEmpty ? nil : s
+  }
+
+  /// Verifies that a local or remote Live Activity state belongs to the active session and predates neither
+  /// the latest account/server switch nor an explicit clear/logout (P1-1).
+  static func matchesSession(_ state: GlanceState, scope: SessionScope, isRemote: Bool) -> Bool {
+    if state.mode == .updating { return true }
+    guard !scope.ownerKey.isEmpty else { return false }
+    if let stOwner = state.ownerKey, !stOwner.isEmpty, stOwner != scope.ownerKey { return false }
+    if let stGen = state.sessionGen, stGen != scope.generation { return false }
+    if let talk = state.talk {
+      if let tOwner = talk.ownerKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+         !tOwner.isEmpty, tOwner != scope.ownerKey {
+        return false
+      }
+      if let tServer = normalizeServer(talk.server),
+         let sServer = normalizeServer(scope.server),
+         tServer != sServer {
+        return false
+      }
+      if let tAcc = talk.accountId?.trimmingCharacters(in: .whitespacesAndNewlines), !tAcc.isEmpty {
+        let sAcc = scope.accountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if sAcc.isEmpty || tAcc != sAcc { return false }
+      }
+    }
+    if isRemote && scope.floorSec > 0 {
+      let ts = state.talk?.updatedAt ?? 0
+      if ts <= scope.floorSec { return false }
+    }
+    return true
+  }
+
   /// Resolve what Live Activity content should remain active, preserving a valid non-stale remote APNs Push-to-Start
-  /// summary when local upload memory has no newer summary, while immediately dismissing on privacy off, stale, or expiry.
+  /// summary when local upload memory has no newer summary, while immediately dismissing on privacy off, stale,
+  /// expiry, or mismatched account/server/generation/floor (P1-1).
   static func resolveLiveSummaryState(localState: GlanceState?, existingRemoteState: GlanceState?,
                                       existingRemoteStale: Bool = false,
-                                      glanceEnabled: Bool, nowSec: Int64) -> GlanceState? {
+                                      glanceEnabled: Bool, nowSec: Int64,
+                                      session: SessionScope? = nil) -> GlanceState? {
     if let local = localState, local.mode == .updating { return local }
     guard glanceEnabled else { return nil }
-    let localValid = shouldShowLiveActivity(state: localState, glanceEnabled: true, nowSec: nowSec, stale: false)
-    let remoteCandidate = existingRemoteState?.mode == .updating ? nil : existingRemoteState
+    let localCandidate: GlanceState? = {
+      guard let local = localState else { return nil }
+      if let session, !matchesSession(local, scope: session, isRemote: false) { return nil }
+      return local
+    }()
+    let localValid = shouldShowLiveActivity(state: localCandidate, glanceEnabled: true, nowSec: nowSec, stale: false)
+    let remoteCandidate: GlanceState? = {
+      guard let remote = existingRemoteState, remote.mode != .updating else { return nil }
+      if let session, !matchesSession(remote, scope: session, isRemote: true) { return nil }
+      return remote
+    }()
     let remoteValid = shouldShowLiveActivity(state: remoteCandidate, glanceEnabled: true, nowSec: nowSec, stale: existingRemoteStale)
     if localValid && remoteValid {
-      let localUpdated = localState?.talk?.updatedAt ?? 0
+      let localUpdated = localCandidate?.talk?.updatedAt ?? 0
       let remoteUpdated = remoteCandidate?.talk?.updatedAt ?? 0
-      return remoteUpdated > localUpdated ? remoteCandidate : localState
+      return remoteUpdated > localUpdated ? remoteCandidate : localCandidate
     }
-    if localValid { return localState }
+    if localValid { return localCandidate }
     if remoteValid { return remoteCandidate }
     return nil
   }

@@ -53,7 +53,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
     companion object {
         // Use this queue's permission even when a background service starts before Flutter.
         internal fun glanceQuery(glance: Boolean, prefs: SharedPreferences): String =
-            if (glance && prefs.getBoolean("glancePollTalk", false)) "&glance=1" else ""
+            if (glance && !prefs.getBoolean("managedAuth", false) && prefs.getBoolean("glancePollTalk", false)) "&glance=1" else ""
 
         const val MAX_BATCH = 30        // pieces in one request
         const val BATCH_GAP_MS = 1500L  // starts further apart than this are not one stretch (only 1 s pieces get batched)
@@ -147,15 +147,16 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                 var got: ByteArray? = null
                 val body = b.fold(ByteArray(0)) { acc, f -> acc + f.readBytes() }
                 if (!current(account)) continue  // account changed during queue or file I/O
+                val gQuery = glanceQuery(RecorderService.glance, prefs)
                 val code = post(account, "/api/chunks?device=${enc(deviceOf(b[0]).ifEmpty { device })}&start=${startMs(b[0])}" +
                                 (held?.let { "&hold=$it" } ?: "") + (if (deviceOf(b[0]).isEmpty()) "&capture_gain_db=${Slicer.CAPTURE_GAIN_DB}" else "") +
-                                glanceQuery(RecorderService.glance, prefs),
+                                gQuery,
                                 body, "audio/ogg") { got = it }
                 // A stale success cannot remove a frozen file or publish its conversation in a new account.
                 if (!current(account)) continue
                 val a = answer(code, got)
                 if (a == Answer.OK) synchronized(changes) {
-                    if (current(account)) got?.let { slices(it); talk(it) }
+                    if (current(account)) got?.let { slices(it); talk(it, polledGlance = gQuery.isNotEmpty()) }
                 }
                 if (!current(account)) continue
                 Log.i("live-record", "upload ${b.size} pieces of ${deviceOf(b[0]).ifEmpty { device }} from ${startMs(b[0])}: HTTP $code $a")
@@ -288,16 +289,22 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
     }
 
     /** The device's conversation in the answer (`talk`, SU-776 / SU-1772), plus upload-response live-summary fallback. */
-    private fun talk(reply: ByteArray) {
+    private fun talk(reply: ByteArray, polledGlance: Boolean = false) {
         val parsed = try { org.json.JSONObject(String(reply)).optJSONObject("talk") } catch (_: Exception) { null }
         RecorderService.talk = parsed
         val nowMs = System.currentTimeMillis()
         RecorderService.talkAt = nowMs
         if (RecorderService.glance) {
             val nowSec = nowMs / 1000L
-            val payload = LiveSummaryPayload.fromTalkJson(parsed, nowSec, nowMs)
-            if (payload != null && !payload.going && !payload.pendingSummary) {
-                LiveSummaryStore.applyActive(payload, nowSec)
+            if (parsed == null) {
+                if (polledGlance) LiveSummaryStore.clearTalkSynced()
+            } else {
+                val payload = LiveSummaryPayload.fromTalkJson(parsed, nowSec, nowMs)
+                if (payload == null) {
+                    if (polledGlance) LiveSummaryStore.clearTalkSynced()
+                } else if (!payload.going && !payload.pendingSummary) {
+                    LiveSummaryStore.applyActive(payload, nowSec, source = LiveSummaryStore.Source.TALK)
+                }
             }
             RecorderService.refreshLiveSummary()
         }
