@@ -1444,6 +1444,8 @@
     "sortTime": "时间",
     "fuzzyMatch": "模糊匹配",
     "ask": "问 AI",
+    "ownAiTip": "习惯用 ChatGPT、Claude？把录音接进去，在那边直接问",
+    "ownAi": "接入自己的 AI",
     "askStats": "查了 {n} 次 · {s} 秒",
     "report": "举报这条回答",
     "reportSubject": "举报 AllDayRec 的 AI 回答",
