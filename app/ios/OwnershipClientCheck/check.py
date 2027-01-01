@@ -84,9 +84,17 @@ business = [session.index(s) for s in ("read(p, Ble.store, Ble.time", "try acces
 assert list(gate) == sorted(gate) and gate[-1] < min(business)
 assert session.index("} else {\n        // the first encrypted read") < min(business)
 with tempfile.TemporaryDirectory() as tmp, Local(("127.0.0.1", 0), Peer) as server:
-    exe = Path(tmp) / "client"
-    subprocess.run(["swiftc", "-o", exe, "ios/Runner/RecorderAuth.swift", "ios/Runner/TenantCertAuth.swift",
-                    "ios/Runner/Ownership.swift", "ios/CertCheck/FakeBoard.swift", "ios/OwnershipClientCheck/main.swift"], check=True)
+    exe, link, radio = Path(tmp) / "client", Path(tmp) / "link", Path(tmp) / "libRadio.a"
+    runner = [f"ios/Runner/{f}.swift" for f in ("RecorderAuth", "TenantCertAuth", "Ownership")] + ["ios/CertCheck/FakeBoard.swift"]
+    builds = [subprocess.Popen(["swiftc", "-o", exe, *runner, "ios/OwnershipClientCheck/main.swift"])]
+    # BleLinkCheck: Ble.swift itself, with a radio in memory in CoreBluetooth's place
+    subprocess.run(["swiftc", "-emit-library", "-static", "-emit-module", "-module-name", "CoreBluetooth", "-emit-module-path",
+                    Path(tmp) / "CoreBluetooth.swiftmodule", "-o", radio, "ios/BleLinkCheck/CoreBluetooth.swift"], check=True)
+    builds.append(subprocess.Popen(["swiftc", "-I", tmp, "-o", link, *runner, radio, "ios/BleLinkCheck/main.swift",
+                                    *(f"ios/Runner/{f}.swift" for f in ("Ble", "Store", "DeviceLog", "Dfu", "Listen", "SmpDfu"))]))
+    assert [b.wait() for b in builds] == [0, 0]
+    links = {s: subprocess.Popen([link, s], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+             for s in ("refused", "stale", "lost", "accepted")}
     worker = threading.Thread(target=server.serve_forever)
     worker.start()
     try:
@@ -95,7 +103,10 @@ with tempfile.TemporaryDirectory() as tmp, Local(("127.0.0.1", 0), Peer) as serv
             requests.clear()
             subprocess.run([exe, f"http://127.0.0.1:{server.server_address[1]}"], check=True, timeout=30)
             assert events == EXPECTED, (versions, events)
+        for scenario, run in links.items():
+            said = run.communicate(timeout=30)[0]
+            assert run.returncode == 0, (scenario, said[-2000:])
     finally:
         server.shutdown()
         worker.join()
-print("ownership client check passed")
+print("ownership client and BLE link checks passed")

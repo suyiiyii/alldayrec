@@ -22,14 +22,17 @@ final class UserDefaults {
 }
 struct UploadTarget: Equatable { let server: String; var token = "example" }
 final class UploadQueue {
-  let prefs = UserDefaults(), support = URL(fileURLWithPath: "."), chunks = URL(fileURLWithPath: ".")
+  let key = "account", prefs = UserDefaults(), support = URL(fileURLWithPath: "."), chunks = URL(fileURLWithPath: ".")
   var target: UploadTarget? = UploadTarget(server: CommandLine.arguments[1])
 }
 enum Recorder {
   static let queue = UploadQueue()
   static func now() -> Int64 { 123456 }
-  static var erase = false, asked = 0
-  static func confirmErase(_ name: String, _ seconds: Double) -> Bool { asked += 1; return erase }
+  static var erase = false, asked = 0, foregroundApp = true
+  static func confirmErase(_ name: String, _ seconds: Double, stillValid: () -> Bool) -> Bool {
+    asked += 1
+    return stillValid() && erase
+  }
 }
 enum Bean { static func isBean(_ n: String) -> Bool { n.hasPrefix("D3200-") } }
 enum Ble {
@@ -107,6 +110,7 @@ func seed(_ tenant: String) {
   let key = testKey("phone", tenant)
   items[server + "\ni/" + tenant] = key.rawRepresentation + issue(testKey("root", tenant), tenant, key.publicKey.rawRepresentation, at: clock - 60)
 }
+var linked = true
 func link(_ board: FakeBoard, explicit: Bool = false) throws -> Ownership {
   let a = try Ownership(prefs, r2c, "peer", 33, explicit: explicit)
   try a.open()
@@ -116,7 +120,7 @@ func link(_ board: FakeBoard, explicit: Bool = false) throws -> Ownership {
   try a.commit(a.prove(send: { type, frame, _ in board.write(type, frame) }, receive: { _ in
     guard let f = board.indication() else { throw OwnershipError.denied }
     return f
-  }))
+  }, alive: { linked }))
   try a.select()
   precondition(a.active && a.floor == 0)
   precondition((try? a.next(clear: false)) == nil && (try? a.next(clear: true)) == nil && a.active)
@@ -147,14 +151,20 @@ board.longPress()
 precondition((try? link(board)) == nil && Recorder.asked == 0)
 precondition((try? link(board, explicit: true)) == nil && Recorder.asked == 1 && !board.paired && board.recordings == ["old"])
 Recorder.erase = true
+linked = false  // the link, or the person, gone while asking: nothing is erased
+precondition((try? link(board, explicit: true)) == nil && Recorder.asked == 2)
+linked = true
+Recorder.foregroundApp = false
+precondition((try? link(board, explicit: true)) == nil && Recorder.asked == 3 && board.recordings == ["old"])
+Recorder.foregroundApp = true
 let taken = try link(board, explicit: true)
-precondition(board.recordings.isEmpty && Recorder.asked == 2 && taken.generation != claimed.generation)
+precondition(board.recordings.isEmpty && Recorder.asked == 4 && taken.generation != claimed.generation)
 prefs.set("i/t", forKey: "certTenant:" + server)
 board.longPress()
 let back = try link(board, explicit: true)
 precondition(back.generation != claimed.generation)  // erased since: not the old mirror
 board.longPress()
-precondition(try! link(board, explicit: true).generation == back.generation && Recorder.asked == 3)  // kept: the same one
+precondition(try! link(board, explicit: true).generation == back.generation && Recorder.asked == 5)  // kept: the same one
 queue.target = nil
 precondition(!back.valid)
 board.connect()

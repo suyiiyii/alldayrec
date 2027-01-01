@@ -87,11 +87,12 @@ final class Ownership {
   private static func tenantKey(_ base: String) -> String { "certTenant:" + base }
   private static func seconds() -> Int64 { Int64(Date().timeIntervalSince1970) }
   private static func trimmed(_ server: String) -> String { server.hasSuffix("/") ? String(server.dropLast()) : server }
-  private static func cached(_ base: String, _ p: UserDefaults) throws -> TenantIdentity? {
+  private typealias Tenant = (who: String, me: TenantIdentity)
+  private static func cached(_ base: String, _ p: UserDefaults) throws -> Tenant? {
     guard let who = p.string(forKey: tenantKey(base)), let tenant = who.split(separator: "/").last else { return nil }
-    return try TenantVault.cached(base + "\n" + who, tenant: String(tenant), now: seconds())
+    return try TenantVault.cached(base + "\n" + who, tenant: String(tenant), now: seconds()).map { (who, $0) }
   }
-  private static func certificate(_ base: String, _ bearer: String, _ p: UserDefaults, _ config: Object? = nil) throws -> TenantIdentity {
+  private static func certificate(_ base: String, _ bearer: String, _ p: UserDefaults, _ config: Object? = nil) throws -> Tenant {
     // The tenant's root is trusted from this answer on: never over plain HTTP.
     try requireOwnership(base.lowercased().hasPrefix("https://"))
     guard let cap = try (config ?? http(base, bearer, "client-config"))["recorder_ownership"] as? Object,
@@ -101,22 +102,22 @@ final class Ownership {
       try http(base, bearer, "recorder-ownership/certificate", $0)
     }
     p.set(who, forKey: tenantKey(base))
-    return me
+    return (who, me)
   }
   private static func versions(_ cap: Object) throws -> [Int] {
     guard let list = cap["protocol_versions"] as? [Any] else { throw OwnershipError.denied }
     return try list.map { try ["v": $0].number("v") }
   }
-  @Shared private static var prepared: UploadQueue? = nil
-  /// At sign-in and each start, once an account: the certificate is there before the first recorder is, and a server
-  /// set up anew under the same address is noticed.
+  @Shared private static var prepared: String? = nil
+  /// At sign-in and each start, once an account and server address (it may move): the certificate is there before the
+  /// first recorder is, and a server set up anew under the same address is noticed.
   private static func prepare(_ queue: UploadQueue) {
-    guard prepared !== queue, let a = queue.target else { return }
-    let p = queue.prefs, base = trimmed(a.server)
-    guard base.lowercased().hasPrefix("https://"), let bearer = p.bool(forKey: "managedAuth") ? login?.bearer : a.token else { return }
-    prepared = queue
+    guard let a = queue.target else { return }
+    let p = queue.prefs, base = trimmed(a.server), id = queue.key + "\n" + base
+    guard prepared != id, base.lowercased().hasPrefix("https://"), let bearer = p.bool(forKey: "managedAuth") ? login?.bearer : a.token else { return }
+    prepared = id
     Thread.detachNewThread {
-      if (try? certificate(base, bearer, p)) == nil, prepared === queue { prepared = nil }  // again at the next sync
+      if (try? certificate(base, bearer, p)) == nil, prepared == id { prepared = nil }  // again at the next sync
     }
   }
 
@@ -267,8 +268,8 @@ final class Ownership {
       try requireOwnership(media == nil)  // v2 has no transfer on the server: a long press, then the other tenant's phone
       let config = config?["recorder_ownership"] == nil ? nil : config  // a server that no longer knows of recorders: as without one
       let known = try config == nil ? Self.cached(base, prefs) : nil
-      guard let id = known ?? bearer.flatMap({ try? Self.certificate(base, $0, prefs, config) }) else { throw TenantAuthError.noCertificate }
-      tenant = prefs.string(forKey: Self.tenantKey(base))
+      guard let (who, id) = known ?? bearer.flatMap({ try? Self.certificate(base, $0, prefs, config) }) else { throw TenantAuthError.noCertificate }
+      tenant = who
       me = id
       deadline = .infinity
       setGeneration()
@@ -387,7 +388,7 @@ final class Ownership {
     committed = false
     try reserve(clear ? "board_clear" : "renew")
   }
-  private func proveOffline(_ me: TenantIdentity, send: (Int, Data, Double) throws -> Void, receive: (Double) throws -> Data) throws -> Data {
+  private func proveOffline(_ me: TenantIdentity, send: (Int, Data, Double) throws -> Void, receive: (Double) throws -> Data, alive: () -> Bool) throws -> Data {
     do {
       let outcome = try TenantCertAuth.exchange(me, clock: { now }, enter: { state in
         try requireOwnership(valid)
@@ -397,7 +398,7 @@ final class Ownership {
         // Before the proof, not after the receipt: a lost receipt must not leave the old mirror in use.
         if state == TenantCertAuth.unbound { setGeneration(fresh: true) }
       }, erase: { seconds in
-        guard Recorder.confirmErase(name, seconds), valid else { throw TenantAuthError.notConfirmed }
+        guard Recorder.confirmErase(name, seconds, stillValid: { alive() && valid && Recorder.foregroundApp }), valid else { throw TenantAuthError.notConfirmed }
         setGeneration(fresh: true)
       }, send: { type, frame, limit in
         try requireOwnership(valid)
@@ -409,8 +410,8 @@ final class Ownership {
       throw error
     }
   }
-  func prove(send: (Int, Data, Double) throws -> Void, receive: (Double) throws -> Data) throws -> Data {
-    if let me { return try proveOffline(me, send: send, receive: receive) }
+  func prove(send: (Int, Data, Double) throws -> Void, receive: (Double) throws -> Data, alive: () -> Bool) throws -> Data {
+    if let me { return try proveOffline(me, send: send, receive: receive, alive: alive) }
     guard let p = pending else { throw OwnershipError.denied }
     let req: Object = ["request_id": p.request]
     return try RecorderAuth.exchange(action: p.op, request: req.binary("request_id", 16),
@@ -481,8 +482,10 @@ final class Ownership {
     DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
       if let self, Self.dfu === self && Self.waiting { Self.finishDfu() }
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + left) { [weak self] in
-      if let self, Self.dfu === self { Self.finishDfu() }
+    if left.isFinite {
+      DispatchQueue.main.asyncAfter(deadline: .now() + left) { [weak self] in
+        if let self, Self.dfu === self { Self.finishDfu() }
+      }
     }
     return true
   }
