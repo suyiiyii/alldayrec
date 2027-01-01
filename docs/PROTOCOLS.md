@@ -816,3 +816,211 @@
 | BLE 命名 | `Ble.kt`, `Ble.swift`, `find_recorders_page.dart`, `add_recorder_page.dart` | 正则支持多连字符型号（如 `LR-N6-2022-XXXX`）；已确认完整名优先，歧义未消除按外设标识分行且暂不按名绑定；固件长型号名须用广播缩写（≤ 8 B）+ 扫描响应全名 |
 | 未知状态透传 | `POST /api/device-status`：`raw_time_b64`, `time_extra_b64`, `raw_adv_b64`, `adv_extra_b64`, `raw_extra` | 基于 59 B `TIME` 与 3 B `0xFFFF` 基线无损透传 |
 | LR 板控制 | `device_action` 与 `device_command` 分流，`action_prompts` 统一确认 | 原始只放行 `0x30–0x7F`，回复 `0xB0–0xFF`。原生动作独占同步通道，强制格式化见 §5.3。防重、超时、审计、不补发 |
+| 录音设备归属 | §7 同服裁决、§8 原生接入、§9 受管 LR | 先取操作许可，再配对。换址、重配、清配对均不释放归属 |
+
+---
+
+## 7. 录音设备归属与操作许可 v1
+
+**目标契约，尚未上线。** 1.10.0 冻结前，服务端实现同服裁决，Android 和 iOS 实现 §7–9 全部客户端行为。§9 的签发服务和受管固件可在冻结后启用，无需再发 App。下文的「配对」指录音设备与手机的 BLE 配对，§1 的手机登录不能代替设备授权。§0 的缺省规则对本功能意味着「没有新增授权」。安全约束见 [SECURITY](SECURITY.md)。
+
+### 7.1 身份、记录与冲突
+
+认证后的 `GET /api/client-config` 增加可选顶层对象 `recorder_ownership`，由认证层生成，不能由租户配置覆盖。示例为单人自部署、尚未启用硬件签发的实例。
+
+```json
+{
+  "recorder_ownership": {
+    "ownership_version": 1,
+    "instance_id": "example_instance",
+    "tenant_uid": "example_tenant",
+    "subject_id": "example_owner",
+    "credential_id": null,
+    "permissions": ["use", "manage"],
+    "protocol_versions": []
+  }
+}
+```
+
+- ID 为区分大小写的 `[A-Za-z0-9_-]{1,64}`。实例、租户及主体 ID 持久、不可回收，重建同名租户必须换 ID。实例身份由首次可信配置固定，保留服务基路径，换址先按 §1.2 验真。发现用的 `server_id`、域名相同均不足以证明实例相同。
+- `principal = (instance_id, tenant_uid, subject_id)`。服务端从当前认证结果映射稳定主体，插件按提供方与稳定 subject 映射。单人租户可显式配置唯一主体。多人共用一枚旧 token 无法区分个人，须明确配置为共享租户主体，不能默认授予个人管理权。无法解析主体即拒绝。换证不换主体，`credential_id` 仅在认证层能区分凭据时返回 ID，否则为 null。权限 `use` 与 `manage` 分别允许使用和管理，互不隐含。每次请求重新计算。
+- 租户记录为 `{family,device_ref,device_name,hardware_id,identity_level,owner_subject,shared_scope,owner_epoch,min_protocol}`。所有者 `owner_subject` 是含 `instance_id,tenant_uid,subject_id` 的对象，`shared_scope` 只取 `private`（默认）或 `tenant`（原主明确授权当前租户内有 use 权限的主体使用）。禁止跨租户共享。实例级唯一索引只保存裁决所需的设备键、归属引用、代次、最低协议与互斥状态，不跨库查音频。索引与租户记录更新必须原子可见，不一致时冻结流转。
+- `family` 为 `lr` 或 `bean`。`device_ref` 为实例生成的稳定 ID，归属键为 `(instance_id,family,device_ref)`。旧 LR 和 D3200 均为 `identity_level=legacy`，`hardware_id=null`，以 §4 确认的完整 `device_name` 作实例内唯一候选索引。首次登记须现场核对。多候选、同名碰撞、既有引用与名字不符均停止，保留分行，不按信号强度或地址另建记录。受管板 `identity_level=verified`，`hardware_id` 为 §9 的 `device_key_id`，另设实例内唯一约束。升级须核对原记录并原位绑定硬件键，不另起时间轴。MAC、系统外设 ID、配对位、序列号、上传来源和历史日志都不能确权。
+- `owner_epoch` 为 u32，从 0 起，每次认领和释放成功各加一，不回绕。保留释放后的空归属记录。换机、共享变化、换址和配对修复不改代次。`min_protocol` 为 0 或 1，升到 1 后在板、服务端与手机持久化，取各方最高值。退出清会话，不得把已受管设备当旧板重新登记。
+
+| 查询 `state` | 证据 | 下一步 |
+|---|---|---|
+| `unowned` | 明确释放完成或可信初始化已核实空归属 | 现场确认后申请认领 |
+| `owned_by_me` | 当前 principal 等于原主 | 按权限使用或管理 |
+| `shared_with_me` | 同租户显式共享且有 use | 可接力，不可再分享、清配对或释放 |
+| `owned_by_other` | 有原主且不满足以上条件 | 提示需原主释放，不返回他人信息 |
+| `unknown` | 无记录、歧义、证据不足或转让中 | 停止自动操作，补证或查原请求结果 |
+
+**未知不等于可认领。** 在可信管理端核对目标和介质后，才可为无记录旧板建立空归属记录。要求原主明确释放的可信交接证明，或现场物理清配对后人工确认并核验残余录音已处理。旧 LR 的 `LR_BOUND=0`、D3200 厂商位和客户端自报均不能单独证明。已有原主时即使长按也不能走此入口。受管板必须走 §9 的可信初始化。管理端与手机申请共用唯一索引，冲突不得覆盖。初始化或转让时，可信管理端将现场核实的接收主体和设备、代次一起登记为一次性认领授权。claim 须匹配该授权，提交成功即消费。该管理步骤可在服务端本机执行，无需向手机开放改写归属的接口。
+
+### 7.2 HTTP 请求与响应
+
+以下均为认证基路径下 `POST /api/recorder-ownership/<操作>`，原生使用当前完整授权的 Bearer，禁止重定向、Cookie 代办、MCP 和仅上传凭据。请求和响应为 UTF-8 JSON 对象，响应含 `Cache-Control: no-store`。以下字段除标明可选外必填。整数不接受布尔、浮点或数字字符串。二进制在 JSON 中统一用无填充 [Base64url](https://www.rfc-editor.org/rfc/rfc4648.html#section-5)。版本 1 忽略无关响应扩展，缺必填、未知决定或枚举一律拒绝。
+
+**共同请求**见下例。服务端核对前三个身份 ID，不能按请求切租户或指定他人为原主。`install_id` 为本安装随机 ID，`session_id` 每次登录、换服、启动恢复重新随机生成。两者及 `request_id` 均为 16 个随机字节编码。一个业务动作从申请到查结果沿用同一请求号。查询、续期和新动作各用新号。
+
+```json
+{
+  "ownership_version": 1,
+  "instance_id": "example_instance",
+  "tenant_uid": "example_tenant",
+  "subject_id": "example_owner",
+  "install_id": "AAAAAAAAAAAAAAAAAAAAAA",
+  "session_id": "BBBBBBBBBBBBBBBBBBBBBA",
+  "request_id": "CCCCCCCCCCCCCCCCCCCCCQ"
+}
+```
+
+**目标**为平铺字段 `family,device_name,device_ref,hardware_id`，query 可用 null 表示未知的 device_ref 或 hardware_id。其他操作使用记录值，旧板的 hardware_id 始终为 null。**前置条件**为目标加 `owner_epoch`，必须与查询结果完全一致。目标、代次和动作均由服务端核对，返回同名字段时类型不变。**许可引用**为 `lease_id,action` 加前置条件。下表仅列共同请求之外的字段。
+
+| 操作 | 增加的请求字段 | 成功效果或额外响应 |
+|---|---|---|
+| `query` | 目标 | 返回下述视图，无写入、不发许可 |
+| `claim` | 前置条件、`confirmed:true` | 仅 manage 且 unowned 并有 §7.1 认领授权，预约 `claim`，默认 private |
+| `share` | 前置条件、`shared_scope` | 仅原主 manage，无在途许可时原子替换共享范围并返回视图 |
+| `lease` | 前置条件、`action` | 只接受 `connect`、`repair`（本人或共享者 use）、`board_clear`（原主 manage，另需 `confirmed:true,previous_lease_id`） |
+| `renew` | 前置条件、当前 `lease_id` | 仅已提交且仍有效的使用会话，重新核权，动作 `renew`，同一链路换发新许可 |
+| `release` | 前置条件、`confirmed:true`、`media` 为 `cleared` 或 `replaced` | 仅原主 manage，核验 §8.3 后预约 `release`。成功提交才释放 |
+| `grant` | 许可引用、`hello,challenge`（§9 完整消息体） | 仅受管板，返回 `grant`。每份许可仅签一份挑战 |
+| `commit` | 许可引用、`outcome`，受管成功另带 `result` | `ok` 提交、`cancelled` 仅限确定未执行、`uncertain` 冻结待核。返回视图 |
+| `result` | 原请求号，无附加字段 | 返回该请求当前状态与视图，不重发指令 |
+| `close` | 当前许可引用及对应原请求号 | 手机停止重连、断开后交还使用许可，保留配对与归属 |
+
+**共同响应**为 HTTP 200，`{ownership_version:1,request_id,action,decision,reason}`。lease 的 action 取申请值，grant、commit、result、close 回显原许可动作，其余取操作名。decision 为 `ok`（查询、共享或关闭成功）、`permitted`（已预约）、`committed`、`cancelled`、`uncertain` 或 `expired`。reason 成功为 null，未决为 `verify_required`，过期为 `lease_expired`。result 只查许可事务，返回当前决定（已关闭返回 ok）和视图，不返回授权材料。所有响应都核对请求与当前会话。
+
+- 视图为顶层 `state` 及 `record`。本人返回 §7.1 记录，共享者省略 owner_subject，空归属的 owner_subject 为 null。unknown 和 owned_by_other 返回 null 记录，无他户 ID、代次、别名或活动信息。本人有未决事务时仅允许按原号核查。
+- claim、lease、renew、release 预约成功及 grant 返回 `decision="permitted"`、目标、`owner_epoch,min_protocol,lease_id,server_time,expires_at`。lease_id 为服务端随机 16 字节编码。时间为 Unix 秒整数，固定有效期 300 秒，含握手时间。手机以请求发出时的单调时钟加两时间之差设上界，重试不延长。使用许可（connect、repair、renew）提交后沿用原截止时间，剩 120 秒发起续期，续期提交前旧截止仍生效。其余许可一次性消耗。
+- 失败为 `{decision:"deny",reason,request_id}`，无法解析请求号时为 null。400 `invalid_request`，401 `unauthenticated`，403 `forbidden`，404 `request_not_found`，409 `unknown_device / owner_conflict / stale_epoch / busy / request_conflict / verify_required`，410 `lease_expired`，422 `invalid_proof`，501 `unsupported_version`，503 `unavailable`。跨主体查请求同不存在。HTTP 超时 10 秒，无可信响应不视为许可或成功。
+
+例如，申请旧板重配时在共同请求中加入以下字段。服务端成功预约后回第二个对象。commit 仍用同一请求号和目标，补上返回的 lease_id 和执行结果 `outcome`。
+
+```json
+{
+  "family":"lr", "device_name":"LR-R2C-A1B2", "device_ref":"example_board",
+  "hardware_id":null, "owner_epoch":3, "action":"repair"
+}
+```
+
+```json
+{
+  "ownership_version":1, "request_id":"CCCCCCCCCCCCCCCCCCCCCQ",
+  "action":"repair", "decision":"permitted", "reason":null,
+  "family":"lr", "device_name":"LR-R2C-A1B2", "device_ref":"example_board",
+  "hardware_id":null, "owner_epoch":3, "min_protocol":0,
+  "lease_id":"DDDDDDDDDDDDDDDDDDDDDA", "server_time":1800000000, "expires_at":1800000300
+}
+```
+
+### 7.3 原子性和恢复
+
+1. 服务端按设备串行比较并更新。许可绑定 principal、当前认证上下文（含可用的 credential_id）、安装、会话、目标、代次、动作与请求号。再次核验权限、撤销、代次和期限后才能签发或提交。不可把 connect 升为清除或释放。两个手机同时申请最多一个成功。对端占线时先在对端暂停重连并交还，不能抢断。
+2. 仅当前会话可在使用许可内串行申请 renew 或 board_clear，携带旧 `lease_id`（board_clear 用 `previous_lease_id`）。新许可提交时替换旧许可，board_clear 结束连接。release 和 claim 要求无活动许可，release 前先停流并交还。撤销后拒绝续期及新动作，未确认断开前保留排他至旧许可到期。服务端重启不能丢失互斥与未决记录。
+3. 同一 principal 与安装下，一个请求号只绑定一次申请。各阶段按请求号和操作名防重。先鉴权，写请求同内容重试返回原结果及原期限，不重复增代次或签发。异内容复用报 request_conflict，终态不可覆盖。仅 result 可由同主体同安装的新会话查旧号，不转移许可。写出后失联先查 result，仅在原会话、原许可仍有效且结果未提交时原样重交回执，不重做硬件动作。使用许可过期停用。受管 claim、release 一旦签发或 board_clear 许可已发且可能执行，不接受客户端单方取消。无确定结果至到期则保持 uncertain，直至可信管理端核对板端持久状态与原请求再完成或撤销，不能靠超时开放下一户。
+
+## 8. 手机接入与配对恢复
+
+### 8.1 所有入口共用的顺序
+
+1. **清旧意图。** Android `MainActivity.kt` / `Ble.kt`、iOS `Recorder.swift` / `Ble.swift` 在首次启动及后台恢复入口先废弃旧 `bindPending`、`bindForce` 及未完成选择，不执行 `forgetOthers`。保存上次有效来源、`bleKicked`、镜像和待传队列。不能辨认上次有效选择时要求重选。Flutter `add_recorder_page.dart` 删除强绑按钮，原生拒绝旧强绑请求 `bind(force:true)`。永不为添加或修复发送单字节 `0x05`。
+2. **扫描与裁决。** 添加、重新添加、后台/系统恢复、自动重连、快捷入口、切源、附近查找、网页、调试、升级后重连均须在原生层校验当前身份、扫描目标、query 与许可。忙碌提示在原机暂停，证据缺失先重扫。此前不得停旧源、写入新偏好、删 bond、主动连目标、发起配对或订阅音频。系统已恢复的链路先隔离，丢弃早到通知，未获准即断开。
+3. **仅按许可接入。** 旧板 claim 只提交登记，受管 claim 按 §9 登记后断开，两者都另取 connect。新 LR 连接发现特征后按 §9 分流。旧 LR 仅在 connect 或 repair 许可下走原有加密配对，先核验设备再提交。受管 LR 还需 §9 的成功回执。未成功提交使用许可前不得切源、订阅 DATA/LIVE、同步、读录音或发业务命令。提交成功后才持久化选择，恢复同户进度并检查录音是否恢复。续期只延长同一使用会话。
+4. **持续复核。** 使用许可仅覆盖同户正常采集、同步、按既有确认规则回收已传文件和 §2–5 已允许的操作，仍需原动作权限、互斥和确认。board_clear 另取许可。退出、换账号、换目标、撤销或过期立即禁止新 I/O，停订阅、断开、清临时材料，丢弃迟到回调。已发出且无法取消的动作记结果未知。断线重连重新取许可，保留合法旧队列。原生拒绝时桥接返回 `permission_denied`，不透露他户信息。
+
+**兼容矩阵**
+
+| 条件 | 行为 |
+|---|---|
+| 旧服务端无归属协议 | 不新增绑定、不重配、不清人。仅限从未见过 v1 且本次认证配置成功、确实无能力块。只允许升级前已核实的原账号、原服、原安装、同一旧设备且配对仍有效的既有使用路径，保留本机录音和队列。无法确认则停止设备接入，提示升级服务端 |
+| 已见 v1 后字段消失、接口 404、认证失败、离线或回包非法 | 不回旧路径。断网时原会话最多用到许可截止，明确拒绝立即停止。手机离线采集和本地保存不依赖新许可 |
+| v1 服务端与旧 LR | 不新增任何必需的固件字段、操作码或特征写入。按 §7 核权，保留原 GATT 流程。无记录走 unknown |
+| D3200（bean） | 同服同样检查，BeanLink 在许可内建立厂商会话，commit 后才能订阅音频、快传、同步与清理。保留 §3.4 点击要求。不写 LR 帧、不改厂商绑定、不支持 board_clear。约束只在本 App，不能阻止其他实例或厂商客户端连接 |
+| 受管 LR 与旧 App、未启用签发的服务端或未知协议版本 | 不开放受保护功能。提示需要兼容的 App 或服务端，禁止静默退回旧协议 |
+
+### 8.2 换机、换址与单边失配
+
+- 同人或显式共享范围内的手机可双向接力，默认保留其他手机配对。旧板名额有限，无法确认剩余名额时不自动新增配对，提示可能挤掉旧记录，用户明确选择后才普通配对。暂停本机重连只交还许可。
+- R2C 全清配对时轮换静态随机地址高 4 字节，低 2 字节固定，`LR-R2C-XXXX` 和 §4 后缀校验不变。地址及 iOS 外设标识仅为定位符。物理操作仍是**单键长按 10 秒**，只清板端配对并换址，绝不清原音、改归属、降低保护级别或免除转让提醒。
+- iOS `Ble.swift` 前台失联后短扫 5–10 秒，唯一同完整名、`LR_BOUND=0` 的新定位符可提示「一键重新配对」。`peerRemovedPairingInformation` 仅表示配对失效。用户点击后对原 device_ref 重查、取得 repair 许可，受管板还要匹配硬件键。成功后仅更新定位符，保留 owner_epoch、队列和旧录音映射。无匹配、歧义或失败不循环抢连，旧固件保留系统设置中忽略设备的指引。
+- Android `Dfu.kt` 按 `00001530` 服务 UUID 兜底发现 bootloader 只用于已授权的升级流程。非 LR 名的引导设备、DFU 地址和同名广播都不能创建或替换归属。升级后按原引用重新验权。
+
+### 8.3 移除、清配对和转让
+
+| 操作 | 可观察的结果 | 归属 |
+|---|---|---|
+| `local_remove` | 仅本机停重连、断开、清本机选择，尽力交还许可。离线可做。不写板、不清系统密钥、不删录音或队列 | 不变 |
+| `board_clear` | 仅当前连接的原主按 §2.6 确认后，用专用许可向加密 LR 发 CTRL `[0x05,0x01]`，清全部手机配对。§3.4 的 unbind 映射到此动作，网页 accepted 仅表示接手 | 不变，录音留在板上 |
+| `release` | 原主在可信管理流程明确发起并确认转让，按下述顺序完成。独立于网页 unbind、掉配对和本机移除 | 成功提交后才变为 unowned |
+
+旧固件 `lr_store.c` 先回 `[0x85,count:u32LE]` 再清配对，count 是清除前数量。必须收到对应回包并在断开后重新扫描，现场核实同一唯一目标已无配对位，才能显示「板端已确认清除（兼容模式）」。此证据不能证明身份或授权转让。受管板以 §9 验签通过的持久清除回执为准。成功提交 board_clear 后同时执行本机移除。只收到 ATT 成功、普通断线、目标不明或 CTRL 发出后 30 秒内未核实，一律显示「板端待确认」，记 uncertain，不补发、不偷偷改成本机移除。
+
+转让时先提示「解除配对不会清除录音」，展示未传数量或未知风险，让原主同步或明确放弃未传部分。停止采集与旧流，在原授权下独立确认清理或更换介质，核实无残留、无新写入及旧配对已处理，再交还使用许可。§5.3 格式化不保证物理覆写。管理端须记录原主对目标、代次、清理结果和交接边界的复核，期间若有新使用许可则作废复核，不能只信请求的 media。无法确保隔离时保持转让未完成。旧板 release 只在服务端提交，受管板另按 §9 清除板端归属后提交。跨实例无共同裁决者，新实例仍须核验交接，不能自动继承旧服记录。
+
+新户从本次交接后建立新的来源映射、时间下界、镜像、游标与 coverage。A → B → A 也不按旧 first_bind 捞取中间一任的文件。跨界分段、时间不可信或归属不明的数据隔离，不上传、不确认、不清理。旧队列只向核实过的原户补传。凭据作废不清配对，无法复核原户时保留并暂停队列。这里不更换登录凭据体系，不迁移历史队列。
+
+## 9. 受管 LR 原生验权 v1
+
+### 9.1 能力与信任起点
+
+- 服务端启用时，§7.1 的 `protocol_versions` 包含整数 1，能力块另含 `issuer_key`（32 B 公钥）。仅在可信配置中固定该键，签发全程走已验证的 HTTPS。未启用时数组为空，省略 issuer_key。板与服务端各持独立签名密钥，手机每轮生成临时密钥，仅在内存保存私钥。使用标准库的 [Ed25519](https://www.rfc-editor.org/rfc/rfc8032.html#section-5.1)（纯模式，原始公钥 32 B、签名 64 B），`H` 表示 SHA-256。
+- 首次启用须在现场经可信管理通道双向登记板公钥和签发公钥，例如本机有线初始化。管理端核对设备、原归属与介质，板固定签发公钥，服务端固定板公钥，双方对齐 owner_epoch 和是否已有原主。未认领时约定空归属，迁入现有设备不得清空原归属。设备键 `device_key_id = H(板公钥)`，与蓝牙密钥分区持久化。禁止从首次 BLE 写入或未经核实的广播采信公钥。释放后再次认领前（含换实例）须现场重新登记签发键，继承板端代次。遗失密钥时停止，不能以换址或回滚固件恢复权限。
+- §5.1 的厂商数据 state **bit5** 为支持验权，bit6 为已认领提示，低 5 位不变。广播不含账号、公钥、指纹或挑战。App 在连接前结合扫描、持久最低版本、服务端记录判断。任一方要求验权而签发不可用时停止。持许可连接后必须完整发现 §5.2 LR 服务的特征，先于 TIME 读写、配对和业务订阅。
+- 新增 `AUTH`（`7c3e0006-…`，Write With Response + Indicate，含 CCC）和 `AUTH_SECURE`（`7c3e0007-…`，仅加密 Write With Response），UUID 后 12 字节与 STORE 相同。前者允许明文启用指示、交换公开证明，后者用于加密链路上的最终持钥确认。两者共用的 UUID 后缀四段依次为 `1a2b`、`4c5d`、`8e9f`、`6c6976657265`。仅当完整发现成功、两者均不存在且无任何受管要求时，旧 LR 原样继续。特征不全、发现失败、受管标志与记录冲突或已见新特征却仍为旧记录时停止并提示核对升级，不能试写旧固件。
+- 所有消息独立于 CTRL、TIME、DATA 和 LIVE。禁止经 §3 网页桥或 §5.2 的 `0x30–0x7F` / `0xB0–0xFF` 转送。不得进入 raw_extra、设备状态、日志或网页。受管固件在授权前关闭业务读写、配对保存、业务通知及旧客户端旁路，已有 bond 或系统先行加密也不放行。
+
+### 9.2 字节布局
+
+所有整数无符号小端，`bN` 为连续 N 字节，不补齐。每个 ATT 值为 `[protocol_version:u8=1,type:u8,offset:u16,total:u16,data...]`。total 为消息体字节数（1–512），offset 从 0 开始，每片固定取剩余与 14 的较小值，整帧最多 20 B。按方向串行逐片等 ATT 确认，每链路仅一轮在途。错序、重复、空片、变更类型或长度、超长或尾随数据均拒绝并清缓冲。下表长度不含 6 B 头，编号均为十六进制。
+
+| type 与方向 | 消息体，按线上顺序 | 长度 |
+|---|---|---|
+| `01 HELLO` 手机 → AUTH | `action:u8, request_id:b16, phone_key:b32` | 49 |
+| `02 CHALLENGE` 板 → AUTH | `capabilities:u8, device_key_id:b32, owner_epoch:u32, nonce:b32, board_sig:b64` | 133 |
+| `03 GRANT` 手机 → AUTH | `action:u8, request_id:b16, device_key_id:b32, owner_epoch:u32, transcript:b32, ttl_s:u16, issuer_sig:b64` | 151 |
+| `04 READY` 板 → AUTH | `grant_hash:b32, link_nonce:b32` | 64 |
+| `05 PROVE` 手机 → AUTH_SECURE | `phone_sig:b64` | 64 |
+| `06 RESULT` 板 → AUTH | `status:u8, request_id:b16, epoch_after:u32, grant_hash:b32, result_sig:b64` | 117 |
+| `07 ERROR` 板 → AUTH | `status:u8, failed_type:u8` | 2 |
+
+action 为 `1 connect / 2 repair / 3 renew / 4 claim / 5 board_clear / 6 release`。capabilities 的 bit0 必须为 1（支持 v1），bit1 表示已有原主，其余位为 0。claim 要求无主，其余动作要求有主。request_id 为 HTTP 字段解码值。nonce 与 link_nonce 均为每轮板端独立生成的 32 个加密随机字节。签名输入用 ASCII 前缀直接拼接下列原始字节，不含引号、终止符、帧头或 JSON。切片右端不含，`||` 表示拼接。
+
+```text
+board_sig  = Sign(board,  "LR1/C" || HELLO || CHALLENGE[0:69])
+transcript = H(HELLO || CHALLENGE)
+issuer_sig = Sign(issuer, "LR1/G" || GRANT[0:87])
+grant_hash = H(GRANT)
+phone_sig  = Sign(phone,  "LR1/P" || READY)
+result_sig = Sign(board,  "LR1/R" || RESULT[0:53])
+```
+
+例如 HELLO 的首片头为 `01 01 00 00 31 00`，第 4 片头为 `01 01 2A 00 31 00`，末片带 7 B。GRANT 共 11 片。AUTH 的编号仅在上述特征内解释。
+
+### 9.3 每次连接与续期
+
+1. **挑战。** 手机持 permitted，开启 AUTH 指示并写 HELLO。板核对动作和当前状态，建立只属于本链路的挑战。手机校验版本、能力、设备键和代次，调用 §7.2 grant。服务端检查许可、HELLO、板签名、受管记录及挑战新鲜性，同一挑战只接受一次（同请求幂等除外）。响应除 grant 外带 `board_key`（32 B），手机按固定的设备键核对其哈希并复验挑战。
+2. **仅开放配对。** 服务端取 `ttl_s = expires_at - 当前服务端整秒 - 1`，仅签 1–299 秒。手机核对全部回显、摘要与签发签名后转发 GRANT。板按固定签发键验证签名，逐项匹配本轮请求、设备、代次、动作与 transcript，拒绝过期或重用。板以发出挑战时的单调时间加 ttl_s 为会话上界，不信任手机壁钟。成功才发 READY，允许本链路建立加密。手机核对 grant_hash 后通过 AUTH_SECURE 写 PROVE，必要时由该写触发系统配对。板核实同一加密连接和 HELLO 公钥的签名，消费挑战。失败不得保留新配对。
+3. **执行与回执。** connect、repair、renew 只授权本链路使用到截止。claim、release 仅原子写入对应归属状态并增加代次，不能读音频。release 同时废止全部配对及旧签发授权，保留设备键、代次和待领取回执。使用会话始终禁止 FORGET。renew、board_clear 另要求同一有效使用链路。board_clear 的 PROVE 验证成功后才确认最后一片写入，只准下一条 CTRL 为 `[0x05,0x01]`，板收到后才执行并出 RESULT。清除全部配对时先持久化失效状态，再在当前加密链路回执并断开，重启必须先完成清除。其他情况 PROVE 后直接回 RESULT，除 claim、release 外 epoch_after 等于原代次。
+4. **提交。** 手机及服务端各自按板公钥验签并核对请求号、grant_hash、状态与预期代次。只有 status=0 且 commit 成功才报告成功。使用会话此时才开放 App 侧同步。管理动作后断开。续期在原加密连接暂停业务并重走全流程，未通过验证不能延长旧授权。续期提交失败时手机立即断开，服务端按已签发的最晚截止保留排他。板在过期、断开或重启时清除临时授权，禁止继续业务。签发密钥和板私钥均不交给 App。
+5. **失败与恢复。** 每片 5 秒、每轮从 HELLO 开始 60 秒（含 HTTP、系统配对和管理动作），同时受许可截止约束。超时、取消、断链、错误帧、校验失败立即停止并销毁临时状态。ERROR 仅用于失败提示，不作为执行证明。执行前失败可取消，执行结果不明按 §7.3 查证。板将 claim、release、board_clear 的最近一次请求号与已签回执和状态原子持久化，掉电后由可信管理通道核对，重启不恢复会话或重放命令。
+
+| status | 含义与处理 |
+|---|---|
+| 0 | 仅 RESULT 成功 |
+| 1 / 2 | `unsupported_version` / `bad_frame`，检查兼容性 |
+| 3 / 4 | `wrong_device` / `stale_epoch`，停止并重查归属 |
+| 5 / 6 | `bad_signature` / `challenge_invalid`，拒绝签名、过期或重复挑战 |
+| 7 / 8 | `encryption_required` / `denied`，不得走明文替代或扩大动作范围 |
+| 9 / 10 | `busy` / `timeout`，不抢占，先查是否执行 |
+| 11 | `storage_failure`，冻结变更并核对持久状态 |
+
+### 9.4 冻结前互通门槛
+
+这份规格不代表功能已经验证。1.10.0 两端须用模拟外设与测试服务跑通以下场景，冻结后的固件和签发端只使用上述 v1 字段、特征和流程。不能把解析能力位或网页命令成功当作握手通过。
+
+- 同一套字节样例验证 20 B 帧、签名与回执、初认领、已有配对、续期、清配对、释放与重新认领。注入错片、换设备、错误密钥、旧代次、过期、断电及回执丢失，验证不放行、不降级、不重复执行。
+- 两部手机正反向接力、并发申请、撤销共享、换号和后台恢复。检查首个配对请求和首个音频订阅的顺序，前置拒绝时两者均为零，配对后失败也不得订阅音频。覆盖旧强绑挂起、同名两板、换址重配、DFU 回连、D3200 两种厂商位和旧服原机。
+- 两租户与另一实例分别验证未知拒绝、转让中断和 A → B → A 的补传边界。后续实板另测配对表容量、掉电持久化、清除后录音恢复及固件回退。引导程序、物理重刷和独立实例间的信任不由 App 保证。
