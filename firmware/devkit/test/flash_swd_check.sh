@@ -14,7 +14,7 @@ back() { while IFS= read -r l; do [ "${l:7:2}" != 00 ] || printf %s "${l:9:64}";
 while [ $# -gt 0 ]; do
   case "$t $1" in
   "pyocd read32 "*) a=${1#read32 }; echo "${a#0x}:  $(w "$a")    |....|" ;;
-  "pyocd load "*) cp "${1#load }" "$FAKE/written" ;;
+  "pyocd load "*) grep -v "^:00000001FF$" "${1#load }" >>"$FAKE/written" ;;
   "pyocd savemem "*) back "$FAKE/written" "${1##* }"; [ -z "${BAD:-}" ] || printf x | dd of="${1##* }" conv=notrunc 2>/dev/null ;;
   "nrfjprog --memrd") echo "0x${2#0x}: $(w "$2")    |....|" ;;
   "nrfjprog --program") cp "$2" "$FAKE/written" ;;
@@ -57,9 +57,14 @@ for t in pyocd nrfjprog probe-rs; do
   chip 00052832 41414430 ffffffff; refuses "not an nRF52840" $S --flash "$HEX" --id $ID
   chip 00052840 41414630 0000005a; $S --flash "$HEX" --id $ID >/dev/null
   if [ "$t" = pyocd ]; then
-    grep -q -- '-O resume_on_disconnect=false .*-c load ' "$T/log" || { echo "pyocd load must stay halted on failure"; cat "$T/log"; exit 1; }
+    grep -q -- '-O cmsis_dap.limit_packets=true' "$T/log" || { echo "pyocd must limit CMSIS-DAP packets"; cat "$T/log"; exit 1; }
+    grep -q -- '-O resume_on_disconnect=false .*-c write32 0x40010600 0x6e524635 -c load ' "$T/log" || { echo "pyocd load must stay halted and feed WDT"; cat "$T/log"; exit 1; }
+    [ "$(grep -o -- '-c write32 0x40010600 0x6e524635' "$T/log" | wc -l)" -eq 17 ] || { echo "pyocd must feed WDT before each 64 KB slice and readback"; cat "$T/log"; exit 1; }
     grep -q -- '-O resume_on_disconnect=true -c reset$' "$T/log" || { echo "pyocd final reset must release debug mode"; cat "$T/log"; exit 1; }
     grep -q -- '-O resume_on_disconnect=true -c read32 ' "$T/log" || { echo "pyocd read32 must release debug mode"; cat "$T/log"; exit 1; }
+  fi
+  if [ "$t" = nrfjprog ]; then
+    grep -q -- '--memwr 0x40010600 --val 0x6e524635' "$T/log" || { echo "nrfjprog must feed WDT before program"; cat "$T/log"; exit 1; }
   fi
   # all of the 1 MB, nothing of the UICR (one 04 record per 64 KB, none of them 0x1000)
   [ "$(grep -c '^:02000004' "$T/written")" = 16 ] && ! grep -q '^:020000041000' "$T/written" && [ "$(grep -c '^:20' "$T/written")" = 32768 ]
