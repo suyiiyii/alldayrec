@@ -71,6 +71,9 @@ Used for conversation summaries, to-dos, "ask AI" and the daily recap. Any OpenA
 | `LLM_BASE_URL` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | required | The endpoint; the server appends `/chat/completions` |
 | `LLM_API_KEY` | empty | required | The endpoint's key; with the example's Bailian compatible mode it is the same key as `DASHSCOPE_API_KEY` |
 | `LLM_MODEL` | `qwen-plus` | required | The model name |
+| `ASK_LLM_BASE_URL`, `ASK_LLM_API_KEY`, `ASK_LLM_MODEL`, `ASK_LLM_EXTRA` | empty | falls back to `LLM_*` / `{}` | Optional dedicated endpoint and extra JSON request fields for "ask AI" (`kind=ask`, e.g. disabling reasoning). Each unset field falls back to `LLM_*` |
+| `SUB_LLM_BASE_URL`, `SUB_LLM_API_KEY`, `SUB_LLM_MODEL`, `SUB_LLM_EXTRA` | empty / `qwen-flash` | falls back to `ASK_LLM_*` → `LLM_*` | Optional lightweight sub-model for multi-day deep ask Map calls (`kind=ask_sub`). Each unset field falls back to `ASK_LLM_*` then `LLM_*` so single-key setups work out of the box |
+| `DEEP_ASK_CONCURRENCY`, `DEEP_ASK_TIMEOUT_S` | `8`, `35` | `8`, `35` | Optional concurrency cap (1–16) and total Map wall-clock timeout (seconds) for multi-day deep ask; unfinished shards cancel cleanly on timeout while completed evidence still synthesizes |
 | `LLM_FALLBACK_BASE_URL`, `LLM_FALLBACK_API_KEY`, `LLM_FALLBACK_MODEL` | `https://api.deepseek.com`, empty, `deepseek-chat` | no fallback | A backup endpoint, used only when all three are set. Any LLM call (summaries, 问 AI, recaps and the rest) that times out, gets a 429 or a 5xx, or cannot connect is tried once more there. A 4xx is not (the request itself is wrong), nor a streamed answer that has started. Each try is its own row in the calls log; the backup's model name is prefixed `fallback:` |
 
 ### Optional
