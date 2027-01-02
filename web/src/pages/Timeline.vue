@@ -47,6 +47,7 @@ import {
   recallAnswer,
   rememberAnswer,
   sanitizeStreamingPreview,
+  shouldShowAskFab,
   type AskMode,
   type AskProgress,
   type AskResult,
@@ -278,6 +279,15 @@ function reaskDeep() {
   void askAI(question.value, nextScope, { keepReply: true });
   void nextTick(() => askCard.value?.scrollIntoView({ block: "start" }));
 }
+const showAskFab = computed(() =>
+  shouldShowAskFab({
+    asking: asking.value,
+    hasReply: !!reply.value,
+    hasErr: !!askErr.value,
+    stopped: askStopped.value,
+  }),
+);
+const askCardOpen = computed(() => !showAskFab.value);
 const answer = computed(() => answerParts(reply.value));
 
 // a phone (and inside the app): asking is a round button that opens a sheet (a modal <dialog>); the answer comes up
@@ -769,7 +779,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
         </DayPicker>
       </div>
       <OwnAiTip v-if="ownAiTip" class="wide-tip" @close="closeOwnAiTip" />
-      <div v-if="asking || reply || askErr || askStopped" ref="askCard" class="card ask">
+      <div v-if="askCardOpen" ref="askCard" class="card ask">
         <div class="meta">
           {{ t("timeline.ask") }}{{ askMetaStats }}
           <button
@@ -810,10 +820,19 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
             >
           </div>
           <p v-if="askPartialNote" class="muted ask-partial">{{ askPartialNote }}</p>
-          <div v-if="reply?.suggestDeep && reply.mode === 'fast'" class="ask-reask-row">
-            <button type="button" class="btn ask-reask" @click="reaskDeep">
+          <div class="ask-actions">
+            <button
+              v-if="reply?.suggestDeep && reply.mode === 'fast'"
+              type="button"
+              class="btn ask-reask"
+              @click="reaskDeep"
+            >
               <Icon name="sparkles" :size="15" />
               {{ t("timeline.deepReask") }}
+            </button>
+            <button type="button" class="btn ask-again-narrow" @click="openSheet">
+              <Icon name="sparkles" :size="15" />
+              {{ t("timeline.askAgain") }}
             </button>
           </div>
         </template>
@@ -897,7 +916,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
         class="sheet"
         :aria-label="t('timeline.ask')"
         @click.self="sheet?.close()"
-        @close="fab?.focus()"
+        @close="showAskFab && fab?.focus()"
       >
         <form @submit.prevent="ask(sq)">
           <OwnAiTip v-if="ownAiTip" @close="closeOwnAiTip" />
@@ -960,7 +979,13 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
           }}</RouterLink>
         </form>
       </dialog>
-      <button ref="fab" class="fab btn-primary" :aria-label="t('timeline.ask')" @click="openSheet">
+      <button
+        ref="fab"
+        v-show="showAskFab"
+        class="fab btn-primary"
+        :aria-label="t('timeline.ask')"
+        @click="openSheet"
+      >
         <Icon name="sparkles" :size="24" />
       </button>
     </template>
@@ -1074,22 +1099,33 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
   margin: 0 0 var(--space-2);
   font-size: var(--fs-xs);
 }
-.ask-reask-row {
+.ask-actions {
   margin-top: var(--space-3);
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
 }
-.ask-reask {
+.ask-actions:not(:has(.ask-reask)) {
+  display: none;
+}
+.ask-reask,
+.ask-again-narrow {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-height: 34px;
   padding: 5px 12px;
   font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.ask-reask {
   border-color: var(--accent);
   color: var(--accent);
   background: var(--accent-soft);
-  white-space: nowrap;
+}
+.ask-again-narrow {
+  display: none;
 }
 /* to one's own AI once the strip is closed: quiet, after the search bar's 问 AI or under the sheet's row */
 .own-ai {
@@ -1439,6 +1475,12 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
   .fab {
     display: inline-flex;
   }
+  .ask-actions:not(:has(.ask-reask)) {
+    display: flex;
+  }
+  .ask-again-narrow {
+    display: inline-flex;
+  }
   main {
     padding-top: var(
       --space-3
@@ -1463,6 +1505,12 @@ html.in-app .wide-scopes {
   display: none;
 }
 html.in-app .fab {
+  display: inline-flex;
+}
+html.in-app .ask-actions:not(:has(.ask-reask)) {
+  display: flex;
+}
+html.in-app .ask-again-narrow {
   display: inline-flex;
 }
 html.in-app main {

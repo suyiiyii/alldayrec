@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import re
 import time
+import urllib.error
 
 import anyio
 import httpx2
@@ -1059,3 +1060,339 @@ def test_ask_eval_q16_to_q20_offline_generation_and_deep_mode(tmp_path, monkeypa
         db.conn = orig_conn
         db.add_call = orig_add_call
         tenant.current.set(tenant.Tenant("local", "", tmp_path, tmp_path, db=db_path))
+
+
+# ---------------------------------------------------------------------------
+# Wave D3 (SU-1936): DSML cleanup, Stage-1 55% budget cap, Reduce 429 retry,
+# known-speaker focus & balanced temporal sampling + person summary fusion
+# ---------------------------------------------------------------------------
+
+def test_wave_d3_fast_ask_rounds_cap_final_prompt_and_dsml_stripping(tmp_path, monkeypatch):
+    """P1: Hitting ROUNDS=8 injects FINAL_ROUND + tool_choice='none', strips half/full-width DSML
+    (prose+DSML and pure-DSML fallback), and never leaks DSML into streaming deltas."""
+    db.open_db(tmp_path / "dsml.db")
+    cid = "c20261110100000"
+    _seed_conv(
+        cid, "2026-11-10T10:00:00.000", "2026-11-10T10:10:00.000",
+        [("2026-11-10T10:01:00.000", "我", "电池容量测试结果是 420mAh")],
+        summ={"title": "电池测试", "summary": "实测电池容量 420mAh"},
+    )
+    now = dt.datetime(2026, 11, 12, 12)
+    tool_round = {"tool_calls": [{"id": "t1", "type": "function", "function": {"name": "search", "arguments": '{"q": "电池"}'}}]}
+
+    # Direct unit checks on strip_dsml across half-width, full-width, single-bar, and truncated tails
+    assert ask.strip_dsml("结论A [c1]。\n<||DSML||calls><||DSML||invoke name=\"grep\">x</||DSML||invoke></||DSML||calls>") == "结论A [c1]。"
+    assert ask.strip_dsml("结论B [c1]。<｜DSML｜function_calls><｜DSML｜invoke name=\"day\">未闭合参数") == "结论B [c1]。"
+    assert ask.strip_dsml("<|DSML|function_calls><|DSML|invoke name=\"grep\">{}</|DSML|invoke></|DSML|function_calls>") == ""
+    assert ask.strip_dsml("正常比较 a < b 且含 | 竖线") == "正常比较 a < b 且含 | 竖线"
+
+    # Case 1: Hit ROUNDS=8 -> FINAL_ROUND + tool_choice="none", model returns prose + half-width DSML
+    # Streamed piece-by-piece across tag boundary: zero DSML reaches on_event deltas.
+    captured_calls: list[tuple[list[dict], dict]] = []
+    call_idx = 0
+
+    async def fake_prose_plus_dsml(msgs, timeout=120, on_delta=None, **extra):
+        nonlocal call_idx
+        captured_calls.append(([dict(m) for m in msgs], dict(extra)))
+        idx = call_idx
+        call_idx += 1
+        if idx < ask.ROUNDS:
+            return {"choices": [{"message": tool_round}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+        pieces = [
+            f"测试结论是电池容量 420mAh [{cid}]。",
+            "<", "||", "DSML", "||calls>",
+            '<||DSML||invoke name="grep">{"q":"电池"}</||DSML||invoke>',
+            "</||DSML||calls>",
+        ]
+        if on_delta:
+            for p in pieces:
+                await on_delta(p)
+        return {"choices": [{"message": {"content": "".join(pieces)}}], "usage": {"prompt_tokens": 20, "completion_tokens": 10}}
+
+    monkeypatch.setattr(model_client, "call", fake_prose_plus_dsml)
+    streamed_events: list[dict] = []
+    async def on_ev(ev):
+        streamed_events.append(ev)
+
+    r1 = anyio.run(lambda: ask.ask("电池容量测试结果是多少？", now, on_event=on_ev))
+    assert len(captured_calls) == ask.ROUNDS + 1
+    final_msgs, final_extra = captured_calls[ask.ROUNDS]
+    assert final_extra.get("tool_choice") == "none"
+    assert final_msgs[-1]["role"] == "user" and final_msgs[-1]["content"] == ask.FINAL_ROUND
+    assert "DSML" not in r1["answer"]
+    assert f"420mAh [{cid}]" in r1["answer"]
+    joined_deltas = "".join(e["delta"] for e in streamed_events if e.get("type") == "delta")
+    assert "DSML" not in joined_deltas and "<||" not in joined_deltas and "420mAh" in joined_deltas
+
+    # Case 2: Hit ROUNDS=8 -> model returns pure full-width DSML -> automatic tool-free plain fallback succeeds
+    fb_calls: list[tuple[list[dict], dict]] = []
+    call_idx = 0
+
+    async def fake_pure_dsml(msgs, timeout=120, on_delta=None, **extra):
+        nonlocal call_idx
+        fb_calls.append(([dict(m) for m in msgs], dict(extra)))
+        idx = call_idx
+        call_idx += 1
+        if idx < ask.ROUNDS:
+            return {"choices": [{"message": tool_round}]}
+        if idx == ask.ROUNDS:
+            raw = '<｜DSML｜function_calls><｜DSML｜invoke name="grep"><｜DSML｜parameter name="q">电池</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>'
+            if on_delta:
+                for p in ["<", "｜", "DSML", "｜function_calls>..."]:
+                    await on_delta(p)
+            return {"choices": [{"message": {"content": raw}}]}
+        # Plain-text fallback call must NOT carry tools or role="tool" messages
+        assert "tools" not in extra
+        assert all(m.get("role") != "tool" for m in msgs)
+        return {"choices": [{"message": {"content": f"实测电池容量为 420mAh [{cid}]。"}}]}
+
+    monkeypatch.setattr(model_client, "call", fake_pure_dsml)
+    streamed_events.clear()
+    r2 = anyio.run(lambda: ask.ask("电池容量？", now, on_event=on_ev))
+    assert "DSML" not in r2["answer"]
+    assert f"420mAh [{cid}]" in r2["answer"]
+    assert [s["id"] for s in r2["sources"]] == [cid]
+    assert "".join(e["delta"] for e in streamed_events if e.get("type") == "delta") == ""
+
+    # Case 3: Pure DSML AND fallback also leaks only DSML -> safe degraded copy, zero DSML
+    call_idx = 0
+    async def fake_always_dsml(msgs, timeout=120, **extra):
+        nonlocal call_idx
+        idx = call_idx
+        call_idx += 1
+        if idx < ask.ROUNDS:
+            return {"choices": [{"message": tool_round}]}
+        return {"choices": [{"message": {"content": "<||DSML||calls>broken"}}]}
+
+    monkeypatch.setattr(model_client, "call", fake_always_dsml)
+    r3 = anyio.run(lambda: ask.ask("电池容量？", now))
+    assert r3["answer"] and "DSML" not in r3["answer"] and "<||" not in r3["answer"]
+
+
+def test_wave_d3_stage1_budget_cap_preserves_stage2_extraction(tmp_path, monkeypatch):
+    """P1: When a slow Stage-1 shard hits the 55% Stage-1 sub-budget, already-screened candidates
+    immediately proceed into Stage-2 extraction (extracted > 0) and complete Reduce, while unscreened
+    shards are counted accurately in skipped_conversations."""
+    db.open_db(tmp_path / "s1_budget.db")
+    ask_deep.clear_catalog_cache()
+    base = dt.datetime(2026, 11, 1, 9, 0, 0)
+    cids = []
+    for i in range(4):
+        st = base + dt.timedelta(days=i)
+        cid = "c" + st.strftime("%Y%m%d%H%M%S")
+        cids.append(cid)
+        _seed_conv(
+            cid, st.isoformat(timespec="milliseconds"),
+            (st + dt.timedelta(minutes=5)).isoformat(timespec="milliseconds"),
+            [(st.isoformat(timespec="milliseconds"), "我", f"第 {i} 天讨论电源功耗指标与结论")],
+            summ={"title": f"功耗讨论 {i}", "summary": f"记录功耗数据 {i} " + "详细说明" * 10},
+        )
+
+    extract_called = 0
+
+    async def fake_llm(msgs, timeout=60, kind="ask", **extra):
+        nonlocal extract_called
+        if kind == "ask_sub":
+            user_p = msgs[1]["content"]
+            if "目录筛选器" in msgs[0]["content"]:
+                # One shard stalls indefinitely; other shards finish fast and return a hit.
+                if cids[-1] in user_p:
+                    await anyio.sleep(10)
+                shard_cids = re.findall(r"\[(c\d{14})\]", user_p)
+                return {"choices": [{"message": {"content": json.dumps({
+                    "relevant": [{"id": shard_cids[0], "score": 3}] if shard_cids else []
+                })}}]}
+            extract_called += 1
+            return {"choices": [{"message": {"content": json.dumps({
+                "findings": [{"text": "记录电源功耗指标", "line_ids": [1], "basis": "explicit", "speaker": "我"}]
+            })}}]}
+        return {"choices": [{"message": {"content": f"已完成精读整理 [{cids[0]} 09:00:00]。"}}]}
+
+    monkeypatch.setattr(model_client, "call", fake_llm)
+    r = anyio.run(lambda: ask_deep.ask_deep(
+        "功耗指标如何？", mode="deep_30d", now=dt.datetime(2026, 11, 10, 12),
+        concurrency=4, timeout_s=0.25, stage1_budget_ratio=0.55, max_shard_chars=160,
+    ))
+    assert r["meta"]["timed_out"] is True
+    assert 0 < r["meta"]["scanned"] < 4
+    assert r["meta"]["extracted"] > 0, f"Stage 2 was starved: {r['meta']}"
+    assert extract_called > 0
+    assert r["meta"]["skipped_conversations"] >= 4 - r["meta"]["scanned"]
+    assert f"[{cids[0]} 09:00:00]" in r["answer"]
+
+
+def test_wave_d3_reduce_429_retry_and_no_retry_after_delta(tmp_path, monkeypatch):
+    """P1: Stage-3 Reduce retries HTTP 429 (honoring Retry-After: 0) and succeeds; if on_delta has
+    already started emitting text before an error, it MUST NOT retry."""
+    db.open_db(tmp_path / "reduce_429.db")
+    ask_deep.clear_catalog_cache()
+    cid = "c20261110100000"
+    _seed_conv(
+        cid, "2026-11-10T10:00:00.000", "2026-11-10T10:05:00.000",
+        [("2026-11-10T10:01:00.000", "我", "采用低功耗蓝牙芯片")],
+        summ={"title": "芯片选型", "summary": "定蓝牙芯片"},
+    )
+
+    # Case 1: First Reduce call hits 429 with Retry-After: 0 -> retries and returns full answer
+    reduce_attempts = 0
+
+    async def fake_retry_ok(msgs, timeout=60, kind="ask", on_delta=None, **extra):
+        nonlocal reduce_attempts
+        if kind == "ask_sub":
+            if "目录筛选器" in msgs[0]["content"]:
+                return {"choices": [{"message": {"content": json.dumps({"relevant": [{"id": cid, "score": 3}]})}}]}
+            return {"choices": [{"message": {"content": json.dumps({
+                "findings": [{"text": "采用低功耗蓝牙芯片", "line_ids": [1], "basis": "explicit", "speaker": "我"}]
+            })}}]}
+        reduce_attempts += 1
+        if reduce_attempts == 1:
+            raise urllib.error.HTTPError("u", 429, "rate limit", {"Retry-After": "0"}, None)
+        ans = f"选用了低功耗蓝牙芯片 [{cid} 10:01:00]。"
+        if on_delta:
+            await on_delta(ans)
+        return {"choices": [{"message": {"content": ans}}], "usage": {"prompt_tokens": 50, "completion_tokens": 20}}
+
+    monkeypatch.setattr(model_client, "call", fake_retry_ok)
+    deltas: list[str] = []
+    async def on_ev(ev):
+        if ev.get("type") == "delta":
+            deltas.append(ev["delta"])
+
+    r = anyio.run(lambda: ask_deep.ask_deep(
+        "芯片怎么选的？", mode="deep_30d", now=dt.datetime(2026, 11, 15, 12), on_event=on_ev
+    ))
+    assert reduce_attempts == 2
+    assert f"低功耗蓝牙芯片 [{cid} 10:01:00]" in r["answer"]
+    assert "".join(deltas) == f"选用了低功耗蓝牙芯片 [{cid} 10:01:00]。"
+
+    # Case 2: Reduce emits partial delta then fails with 429 -> MUST NOT retry (no duplicate text)
+    reduce_attempts = 0
+    deltas.clear()
+
+    async def fake_mid_stream_429(msgs, timeout=60, kind="ask", on_delta=None, **extra):
+        nonlocal reduce_attempts
+        if kind == "ask_sub":
+            if "目录筛选器" in msgs[0]["content"]:
+                return {"choices": [{"message": {"content": json.dumps({"relevant": [{"id": cid, "score": 3}]})}}]}
+            return {"choices": [{"message": {"content": json.dumps({
+                "findings": [{"text": "采用低功耗蓝牙芯片", "line_ids": [1], "basis": "explicit", "speaker": "我"}]
+            })}}]}
+        reduce_attempts += 1
+        if on_delta:
+            await on_delta("前半句已吐出")
+        raise urllib.error.HTTPError("u", 429, "mid-stream rate limit", {"Retry-After": "0"}, None)
+
+    monkeypatch.setattr(model_client, "call", fake_mid_stream_429)
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        anyio.run(lambda: ask_deep.ask_deep(
+            "芯片怎么选的？", mode="deep_30d", now=dt.datetime(2026, 11, 15, 12), on_event=on_ev
+        ))
+    assert exc_info.value.code == 429
+    assert reduce_attempts == 1, "must NOT retry Reduce after on_delta has started streaming"
+    assert deltas == ["前半句已吐出"]
+
+
+def test_wave_d3_deep_known_speaker_focus_balanced_sampling_and_reduce_fusion(tmp_path, monkeypatch):
+    """P2: Asking about a known non-self named speaker (via canonical name or alias) with >25 cross-month
+    talks + heavy unrelated noise focuses Stage 1/2 on that speaker with balanced early/recent coverage
+    and fuses person summary points into Reduce without weakening Level-3 checked() timestamp guard;
+    ordinary queries without named speakers skip the person path completely."""
+    db.open_db(tmp_path / "person_deep.db")
+    ask_deep.clear_catalog_cache()
+
+    # Seed alias "林工" -> canonical "林明"
+    with db.tx() as c:
+        c.execute("INSERT INTO aliases (alias, name) VALUES (?, ?)", ("林工", "林明"))
+
+    # 28 conversations with "林明" spanning 4 months (early Aug -> late Nov)
+    person_cids: list[str] = []
+    start_day = dt.datetime(2026, 8, 1, 10, 0, 0)
+    for i in range(28):
+        st = start_day + dt.timedelta(days=i * 4)
+        cid = "c" + st.strftime("%Y%m%d%H%M%S")
+        person_cids.append(cid)
+        _seed_conv(
+            cid, st.isoformat(timespec="milliseconds"),
+            (st + dt.timedelta(minutes=10)).isoformat(timespec="milliseconds"),
+            [(st.isoformat(timespec="milliseconds"), "林明", f"第 {i:02d} 次和林明讨论结构件与固件方案")],
+            participants=["我", "林明"],
+            summ={
+                "title": f"林明进度会 #{i:02d}",
+                "summary": f"与林明讨论第 {i:02d} 阶段进度",
+                "people": [{"who": "林明", "points": [f"林明第 {i:02d} 阶段关键观点"]}],
+                "todos": [{"owner": "林明", "text": f"交付第 {i:02d} 版图纸"}] if i == 27 else [],
+            },
+        )
+
+    # 30 recent unrelated conversations (would crowd out 林明 without speaker focus!)
+    noise_cids: list[str] = []
+    noise_start = dt.datetime(2026, 11, 20, 8, 0, 0)
+    for j in range(30):
+        st = noise_start + dt.timedelta(hours=j * 2)
+        cid = "c" + st.strftime("%Y%m%d%H%M%S")
+        noise_cids.append(cid)
+        _seed_conv(
+            cid, st.isoformat(timespec="milliseconds"),
+            (st + dt.timedelta(minutes=5)).isoformat(timespec="milliseconds"),
+            [(st.isoformat(timespec="milliseconds"), "S1", f"无关杂谈主题 {j}")],
+            participants=["我", "S1"],
+            summ={"title": f"日常杂谈 {j}", "summary": f"日常无关聊天 {j}"},
+        )
+
+    extracted_cids: list[str] = []
+    reduce_prompts: list[str] = []
+
+    async def fake_llm(msgs, timeout=60, kind="ask", **extra):
+        if kind == "ask_sub":
+            user_p = msgs[1]["content"]
+            if "目录筛选器" in msgs[0]["content"]:
+                # Return ALL conversations in each shard with score=3 to simulate noisy screening
+                shard_cids = re.findall(r"\[(c\d{14})\]", user_p)
+                return {"choices": [{"message": {"content": json.dumps({
+                    "relevant": [{"id": cid, "score": 3} for cid in shard_cids[:ask_deep.MAX_SCREEN_PER_SHARD]]
+                })}}]}
+            # Track which conversations reached Stage-2 extraction
+            title_line = msgs[1]["content"].splitlines()[1]
+            extracted_cids.append(title_line)
+            return {"choices": [{"message": {"content": json.dumps({
+                "findings": [{"text": f"精读要点：{title_line}", "line_ids": [1], "basis": "explicit", "speaker": "林明"}]
+            })}}]}
+        reduce_prompts.append(msgs[1]["content"])
+        # Intentionally cite one unextracted person conversation with a hallucinated timestamp to test Level-3 guard!
+        unextracted_cid = person_cids[1]
+        extracted_first = person_cids[0]
+        return {"choices": [{"message": {"content": (
+            f"早期讨论 [{extracted_first} 10:00:00]，未精读记录编造时间 [{unextracted_cid} 10:59:59]，近期进度 [{person_cids[-1]} 10:00:00]。"
+        )}}]}
+
+    monkeypatch.setattr(model_client, "call", fake_llm)
+    now = dt.datetime(2026, 11, 28, 12)
+
+    # 1) Query mentioning alias "林工" -> resolves to "林明", focuses Stage 2 on 林明 across early/recent months
+    r_person = anyio.run(lambda: ask_deep.ask_deep(
+        "过去四个月我和林工聊过哪些关键进展？", mode="deep_all", now=now, max_shard_chars=2500
+    ))
+    assert r_person["meta"]["matched_speakers"] == ["林明"]
+    assert r_person["meta"]["selected"] == ask_deep.MAX_CANDIDATES
+    assert all("林明进度会" in ln for ln in extracted_cids), f"noise crowded out speaker: {extracted_cids}"
+    assert any("林明进度会 #00" in ln for ln in extracted_cids), f"missing earliest history: {extracted_cids}"
+    assert any("林明进度会 #27" in ln for ln in extracted_cids), f"missing latest history: {extracted_cids}"
+    # Reduce received fused person summary block covering early & late without sentence-level HH:MM:SS
+    assert "已知说话人「林明」跨时间摘要要点" in reduce_prompts[0]
+    assert "不可编造句级时间" in reduce_prompts[0]
+    assert "林明第 00 阶段关键观点" in reduce_prompts[0]
+    assert "林明第 27 阶段关键观点" in reduce_prompts[0]
+    # Level-3 checked(): verified timestamps survive, hallucinated timestamp on summary-only conv stripped to [cid]
+    assert f"[{person_cids[0]} 10:00:00]" in r_person["answer"]
+    assert f"[{person_cids[-1]} 10:00:00]" in r_person["answer"]
+    assert f"[{person_cids[1]} 10:59:59]" not in r_person["answer"]
+    assert f"编造时间 [{person_cids[1]}]" in r_person["answer"]
+
+    # 2) Ordinary query mentioning only generic "我" and "S1" -> does NOT trigger person path
+    extracted_cids.clear()
+    reduce_prompts.clear()
+    r_plain = anyio.run(lambda: ask_deep.ask_deep(
+        "我和 S1 最近聊过什么日常杂谈？", mode="deep_all", now=now, max_shard_chars=2500
+    ))
+    assert r_plain["meta"]["matched_speakers"] == []
+    assert "已知说话人" not in reduce_prompts[0]

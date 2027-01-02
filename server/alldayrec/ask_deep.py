@@ -15,6 +15,7 @@ explicitly noting the skipped shard count. Device voice (VOICE) is hard-forbidde
 """
 import collections
 import datetime as dt
+import email.utils
 import json
 import logging
 import os
@@ -42,8 +43,11 @@ DEEP_MODES = ("deep_30d", "deep_90d", "deep_all")
 
 DEFAULT_CONCURRENCY = 8
 DEFAULT_TIMEOUT_S = 35.0
+DEFAULT_STAGE1_BUDGET_RATIO = 0.55
 MAP_TIMEOUT_S = 20.0
 REDUCE_TIMEOUT_S = 60.0
+REDUCE_MAX_RETRIES = 3
+REDUCE_MAX_RETRY_WAIT_S = 15.0
 CATALOG_TTL_S = 120.0
 CATALOG_MAX_ENTRIES = 16
 MAX_SHARD_CHARS = 16000
@@ -53,9 +57,17 @@ EXTRACT_CHUNK_CHARS = 12000
 MAX_EXTRACT_CHUNKS = 24
 SUB_MAX_TOKENS_SCREEN = 1536
 SUB_MAX_TOKENS_EXTRACT = 2048
+PERSON_SUMMARY_BUDGET_CHARS = 6000
+PERSON_SUMMARY_MAX_ITEMS = 40
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _VALID_BASIS = frozenset({"explicit", "reported", "inferred"})
+_ANON_SPEAKER_RE = re.compile(r"^(?:s(?:\d+|\?)|speaker[\s_-]*\d+)$", re.IGNORECASE)
+_GENERIC_SPEAKERS = frozenset({
+    "我", "本人", "自己", "未知", "陌生人", "他人", "别人",
+    "me", "self", "unknown", "speaker", "other",
+})
+_ASCII_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _CATALOG_LOCK = threading.Lock()
 
 
@@ -272,13 +284,13 @@ def build_catalog(mode: str, now: dt.datetime) -> list[dict]:
     return [dict(item) for item in frozen]
 
 
-def _shard_catalog(entries: list[dict], max_chars: int = MAX_SHARD_CHARS) -> list[list[dict]]:
+def _shard_catalog(entries: list[dict], max_chars: int = MAX_SHARD_CHARS, *, max_items: int | None = None) -> list[list[dict]]:
     shards: list[list[dict]] = []
     cur: list[dict] = []
     cur_chars = 0
     for item in entries:
         ln = len(item["line"]) + 1
-        if cur and cur_chars + ln > max_chars:
+        if cur and (cur_chars + ln > max_chars or (max_items is not None and len(cur) >= max_items)):
             shards.append(cur)
             cur, cur_chars = [], 0
         cur.append(item)
@@ -319,6 +331,229 @@ def _ts_key(s: str) -> float:
         return dt.datetime.fromisoformat(s[:19]).timestamp()
     except ValueError:
         return 0.0
+
+
+def _is_named_speaker(name: str) -> bool:
+    """True only for known non-self, non-anonymous named speakers (rejects '我', 'S1', 1-char words)."""
+    s = (name or "").strip()
+    if len(s) < 2:
+        return False
+    if s.casefold() in _GENERIC_SPEAKERS:
+        return False
+    if _ANON_SPEAKER_RE.fullmatch(s):
+        return False
+    return True
+
+
+def _match_query_speakers(q: str, catalog: list[dict]) -> list[tuple[str, set[str]]]:
+    """Read-only match of known non-self named speakers (canonical or alias) explicitly mentioned in `q`.
+    Longest-match first; returns [] when none match so non-person queries stay on the original path."""
+    if not q or not catalog:
+        return []
+    al = db.aliases()
+
+    def resolve_canonical(nm: str) -> str:
+        cur = (nm or "").strip()
+        seen_hop: set[str] = set()
+        while cur in al and cur not in seen_hop:
+            seen_hop.add(cur)
+            cur = (al[cur] or "").strip()
+        return cur
+
+    catalog_participants: set[str] = set()
+    for entry in catalog:
+        for p in (entry["conv"].get("participants") or []):
+            if isinstance(p, str) and p.strip():
+                catalog_participants.add(p.strip())
+    if not catalog_participants:
+        return []
+
+    canonical_labels: dict[str, set[str]] = collections.defaultdict(set)
+    for p in catalog_participants:
+        can = resolve_canonical(p)
+        if _is_named_speaker(can):
+            canonical_labels[can].add(can)
+            canonical_labels[can].add(p)
+    for alias, target in al.items():
+        can = resolve_canonical(target)
+        if _is_named_speaker(can):
+            canonical_labels[can].add(can)
+            if isinstance(alias, str) and alias.strip():
+                canonical_labels[can].add(alias.strip())
+    try:
+        contact_rows = db.contacts()
+    except Exception:
+        contact_rows = []
+    for c in contact_rows:
+        can = resolve_canonical(c.get("name") or "")
+        if not _is_named_speaker(can):
+            continue
+        canonical_labels[can].add(can)
+        if c.get("name"):
+            canonical_labels[can].add(str(c["name"]).strip())
+        for a in c.get("aliases") or []:
+            if isinstance(a, str) and a.strip():
+                canonical_labels[can].add(a.strip())
+
+    # Only match speakers who actually appear in the current scope's catalog.
+    active = {can: labels for can, labels in canonical_labels.items() if labels & catalog_participants}
+    if not active:
+        return []
+
+    surfaces: list[tuple[str, str]] = []
+    for can, labels in active.items():
+        for sf in labels:
+            if _is_named_speaker(sf):
+                surfaces.append((sf, can))
+    # Longest match first so full names take precedence over shorter substrings/aliases.
+    surfaces.sort(key=lambda pair: (-len(pair[0]), pair[0]))
+
+    used_spans: list[tuple[int, int]] = []
+    found_pos: dict[str, int] = {}
+
+    def overlaps(lo: int, hi: int) -> bool:
+        return any(not (hi <= a or lo >= b) for a, b in used_spans)
+
+    for sf, can in surfaces:
+        if _ASCII_NAME_RE.fullmatch(sf):
+            pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(sf)}(?![A-Za-z0-9_])", re.IGNORECASE)
+        else:
+            pat = re.compile(re.escape(sf), re.IGNORECASE)
+        for m in pat.finditer(q):
+            lo, hi = m.start(), m.end()
+            if overlaps(lo, hi):
+                continue
+            used_spans.append((lo, hi))
+            if can not in found_pos or lo < found_pos[can]:
+                found_pos[can] = lo
+
+    if not found_pos:
+        return []
+    ordered = sorted(found_pos.items(), key=lambda kv: kv[1])
+    return [(can, active[can]) for can, _ in ordered]
+
+
+def _select_balanced_temporal(hits: list[dict], cap: int) -> list[dict]:
+    """Select up to `cap` hits evenly spanning early / middle / recent history via chronological quantile buckets."""
+    if len(hits) <= cap:
+        return sorted(hits, key=lambda x: (-x["score"], -_ts_key(x["start"])))
+    ordered = sorted(hits, key=lambda x: (_ts_key(x["start"]), x["id"]))
+    n = len(ordered)
+    picked: list[dict] = []
+    for k in range(cap):
+        lo = (k * n) // cap
+        hi = ((k + 1) * n) // cap
+        bucket = ordered[lo:hi]
+        if k == 0:
+            # Anchor earliest period on score ties.
+            best = max(bucket, key=lambda x: (x["score"], -_ts_key(x["start"])))
+        else:
+            best = max(bucket, key=lambda x: (x["score"], _ts_key(x["start"])))
+        picked.append(best)
+    return sorted(picked, key=lambda x: (-x["score"], -_ts_key(x["start"])))
+
+
+def _uniform_sample(items: list, cap: int) -> list:
+    """Deterministic uniform temporal sample preserving earliest and latest items."""
+    n = len(items)
+    if n <= cap or cap <= 0:
+        return list(items)
+    if cap == 1:
+        return [items[-1]]
+    indices = [round(k * (n - 1) / (cap - 1)) for k in range(cap)]
+    seen_idx: set[int] = set()
+    out = []
+    for idx in indices:
+        if idx not in seen_idx:
+            seen_idx.add(idx)
+            out.append(items[idx])
+    return out
+
+
+def _build_person_summary_block(
+    matched_speakers: list[tuple[str, set[str]]],
+    person_entries: list[dict],
+    *,
+    budget_chars: int = PERSON_SUMMARY_BUDGET_CHARS,
+) -> str:
+    """Build chronologically balanced person summary points (t_person-style) for Stage 3 Reduce.
+    Strictly omits sentence-level HH:MM:SS timestamps so Reduce can only cite [conv_id] from these lines."""
+    if not matched_speakers or not person_entries:
+        return ""
+    actions = ask.TodoContext()
+    per_speaker_budget = max(1200, budget_chars // len(matched_speakers))
+    blocks: list[str] = []
+
+    for canonical, labels in matched_speakers:
+        entries = [e for e in person_entries if set(e["conv"].get("participants") or []) & labels]
+        if not entries:
+            continue
+        entries.sort(key=lambda e: (_ts_key(e["start"]), e["id"]))
+        first_day = entries[0]["local_start"][:10]
+        last_day = entries[-1]["local_start"][:10]
+        header = (
+            f"【已知说话人「{canonical}」跨时间摘要要点（共 {len(entries)} 段，覆盖 {first_day} 至 {last_day}；"
+            f"下列摘要仅可标 [对话 id]，不可编造句级时间）】"
+        )
+
+        # Collect compact person-related todos (newest first, capped).
+        theirs: list[str] = []
+        mine: list[str] = []
+        for e in reversed(entries):
+            c = e["conv"]
+            for _, t in actions.rows(c):
+                txt = _clean(str(t.get("text") or ""))[:70]
+                if not txt:
+                    continue
+                due = f"（{t['due']}）" if t.get("due") else ""
+                st = f"（{t['status_note']}）" if t.get("status_note") else ""
+                item_str = f"[{c['id']}] {txt}{due}{st}"
+                if t.get("owner") in labels and len(theirs) < 12:
+                    theirs.append(item_str)
+                elif t.get("owner") == "我" and t.get("to") in labels and len(mine) < 12:
+                    mine.append(item_str)
+            if len(theirs) >= 12 and len(mine) >= 12:
+                break
+
+        todo_lines: list[str] = []
+        if theirs:
+            todo_lines.append(f"- {canonical} 的待办：" + "；".join(theirs))
+        if mine:
+            todo_lines.append(f"- 我答应 {canonical} 的待办：" + "；".join(mine))
+
+        raw_lines: list[str] = []
+        for e in _uniform_sample(entries, PERSON_SUMMARY_MAX_ITEMS):
+            c = e["conv"]
+            s = c.get("summary") or {}
+            title = _clean(s.get("title") or "")[:40] or "（无标题）"
+            pts: list[str] = []
+            for p in s.get("people") or []:
+                if isinstance(p, dict) and p.get("who") in labels:
+                    pts.extend(_clean(str(x))[:80] for x in (p.get("points") or []) if x)
+            if pts:
+                body = "；".join(pts[:3])
+            else:
+                body = _clean(s.get("summary") or "")[:100]
+            date_hm = e["local_start"][:16].replace("T", " ")
+            raw_lines.append(f"- [{c['id']}] {date_hm} {title}" + (f"：{body}" if body else ""))
+
+        # Fit strictly within per_speaker_budget via uniform thinning so early/middle/recent stay covered.
+        todo_cost = sum(len(ln) + 1 for ln in todo_lines)
+        avail = max(400, per_speaker_budget - len(header) - 2 - todo_cost)
+        chosen = raw_lines
+        while len(chosen) > 2 and sum(len(ln) + 1 for ln in chosen) > avail:
+            chosen = _uniform_sample(chosen, max(2, int(len(chosen) * 0.8)))
+        # Final guard if single lines are long.
+        packed: list[str] = []
+        used = 0
+        for ln in chosen:
+            if packed and used + len(ln) + 1 > avail:
+                break
+            packed.append(ln)
+            used += len(ln) + 1
+        blocks.append("\n".join([header, *packed, *todo_lines]))
+
+    return "\n\n".join(blocks)
 
 
 def _in_spans(at: str, spans: list[dict] | None) -> bool:
@@ -544,6 +779,25 @@ def _collect_memory_context(q: str, candidate_convs: list[dict]) -> tuple[str, s
     return "\n".join(lines), mem_seen, used
 
 
+def _retry_after_delay(headers, *, default: float, cap: float) -> float:
+    """Parse HTTP Retry-After (seconds or HTTP-date), falling back to `default`, clamped to [0, cap]."""
+    raw = ((headers or {}).get("Retry-After") or "").strip() if headers else ""
+    if raw:
+        try:
+            val = float(raw)
+            return max(0.0, min(val, cap))
+        except ValueError:
+            try:
+                target = email.utils.parsedate_to_datetime(raw)
+                if target.tzinfo is None:
+                    target = target.replace(tzinfo=dt.timezone.utc)
+                delta = (target - dt.datetime.now(dt.timezone.utc)).total_seconds()
+                return max(0.0, min(delta, cap))
+            except (TypeError, ValueError):
+                pass
+    return max(0.0, min(default, cap))
+
+
 async def _sub_call(msgs: list[dict], *, max_tokens: int, timeout: float = MAP_TIMEOUT_S) -> dict:
     """One Map sub-call on SUB_LLM_* -> ASK_LLM_* -> LLM_* with retry on 429 and clean cancellation."""
     op = secrets.token_hex(16)
@@ -559,8 +813,7 @@ async def _sub_call(msgs: list[dict], *, max_tokens: int, timeout: float = MAP_T
     except urllib.error.HTTPError as e:
         if e.code != 429:
             raise
-        wait = (e.headers or {}).get("Retry-After") or ""
-        await anyio.sleep(min(float(wait), 10) if wait.replace(".", "", 1).isdigit() else 2)
+        await anyio.sleep(_retry_after_delay(e.headers, default=2.0, cap=10.0))
         return await model_client.call(
             msgs,
             timeout=timeout,
@@ -569,6 +822,47 @@ async def _sub_call(msgs: list[dict], *, max_tokens: int, timeout: float = MAP_T
             max_tokens=max_tokens,
             _operation=op,
         )
+
+
+async def _reduce_call(
+    msgs: list[dict],
+    *,
+    timeout: float = REDUCE_TIMEOUT_S,
+    on_delta=None,
+    max_retries: int = REDUCE_MAX_RETRIES,
+    max_retry_wait_s: float = REDUCE_MAX_RETRY_WAIT_S,
+) -> dict:
+    """Stage-3 Reduce call with HTTP 429 Retry-After / exponential backoff retry.
+    Never retries once `on_delta` has emitted any text, and propagates cancellation cleanly."""
+    op = secrets.token_hex(16)
+    emitted = False
+
+    async def tracked_delta(piece: str):
+        nonlocal emitted
+        if piece:
+            emitted = True
+            await on_delta(piece)
+
+    cb = tracked_delta if on_delta is not None else None
+    for attempt in range(max_retries + 1):
+        try:
+            return await model_client.call(
+                msgs,
+                timeout=timeout,
+                kind="ask",
+                on_delta=cb,
+                _operation=op,
+            )
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or emitted or attempt >= max_retries:
+                raise
+            wait = _retry_after_delay(
+                e.headers,
+                default=min(2.0 * (2 ** attempt), max_retry_wait_s),
+                cap=max_retry_wait_s,
+            )
+            log.warning("ask_deep reduce got 429 (attempt %d/%d), retrying after %.2fs", attempt + 1, max_retries + 1, wait)
+            await anyio.sleep(wait)
 
 
 def _acc_usage(usage: collections.Counter, raw: dict) -> None:
@@ -634,6 +928,7 @@ async def ask_deep(
     voice: bool = False,
     concurrency: int | None = None,
     timeout_s: float | None = None,
+    stage1_budget_ratio: float | None = None,
     max_shard_chars: int = MAX_SHARD_CHARS,
     max_extract_chunks: int = MAX_EXTRACT_CHUNKS,
     extract_chunk_chars: int = EXTRACT_CHUNK_CHARS,
@@ -646,6 +941,11 @@ async def ask_deep(
 
     conc = concurrency if concurrency is not None else _env_int("DEEP_ASK_CONCURRENCY", DEFAULT_CONCURRENCY, 1, 16)
     budget_s = timeout_s if timeout_s is not None else _env_float("DEEP_ASK_TIMEOUT_S", DEFAULT_TIMEOUT_S, 0.1, 120.0)
+    s1_ratio = (
+        max(0.1, min(float(stage1_budget_ratio), 0.95))
+        if stage1_budget_ratio is not None
+        else _env_float("DEEP_ASK_STAGE1_RATIO", DEFAULT_STAGE1_BUDGET_RATIO, 0.1, 0.95)
+    )
     t0 = time.monotonic()
     deadline = t0 + budget_s
 
@@ -663,7 +963,6 @@ async def ask_deep(
     await emit({"type": "progress", "stage": "catalog", "mode": mode, "scanned": 0, "total": 0, "selected": 0, "extracted": 0})
     catalog = await anyio.to_thread.run_sync(build_catalog, mode, now_dt, limiter=threads.DB)
     total_convs = len(catalog)
-    shards = _shard_catalog(catalog, max_chars=max_shard_chars)
 
     if not catalog:
         lang = T().lang
@@ -691,8 +990,24 @@ async def ask_deep(
                 "skipped_shards": 0,
                 "timed_out": False,
                 "memory_used": False,
+                "matched_speakers": [],
             },
         }
+
+    # P2: Identify known non-self named speakers explicitly mentioned in `q`; zero overhead when none match.
+    matched_speakers = await anyio.to_thread.run_sync(_match_query_speakers, q, catalog, limiter=threads.DB)
+    person_entries: list[dict] = []
+    person_id_set: set[str] = set()
+    if matched_speakers:
+        person_label_union = set().union(*(labels for _, labels in matched_speakers))
+        person_entries = [e for e in catalog if set(e["conv"].get("participants") or []) & person_label_union]
+        person_id_set = {e["id"] for e in person_entries}
+        other_entries = [e for e in catalog if e["id"] not in person_id_set]
+        # Bound person shards to <=12 items each so MAX_SCREEN_PER_SHARD=15 never truncates early history of a frequent speaker.
+        person_shards = _shard_catalog(person_entries, max_chars=max_shard_chars, max_items=min(12, MAX_SCREEN_PER_SHARD))
+        shards = person_shards + _shard_catalog(other_entries, max_chars=max_shard_chars)
+    else:
+        shards = _shard_catalog(catalog, max_chars=max_shard_chars)
 
     # Stage 1: Controlled concurrent Map-Screen across L1 catalog shards.
     await emit({
@@ -777,8 +1092,8 @@ async def ask_deep(
                 "total_shards": len(shards),
             })
 
-    rem = max(0.05, deadline - time.monotonic())
-    with anyio.move_on_after(rem) as screen_scope:
+    stage1_budget = max(0.05, min(budget_s * s1_ratio, deadline - time.monotonic()))
+    with anyio.move_on_after(stage1_budget) as screen_scope:
         async with anyio.create_task_group() as tg:
             for idx, shard in enumerate(shards):
                 tg.start_soon(screen_one, idx, shard)
@@ -795,9 +1110,27 @@ async def ask_deep(
             raise TimeoutError("deep ask timed out before scanning finished")
         raise RuntimeError("deep ask screening failed on all catalog batches")
 
-    candidates = _select_diverse_candidates(list(screen_hits.values()), max_candidates=MAX_CANDIDATES)
+    if matched_speakers and person_id_set:
+        person_hits = [h for h in screen_hits.values() if h["id"] in person_id_set]
+        other_hits = [h for h in screen_hits.values() if h["id"] not in person_id_set]
+        if person_hits:
+            picked_person = _select_balanced_temporal(person_hits, MAX_CANDIDATES)
+        else:
+            # If screening returned 0 person hits despite known person conversations, sample a compact balanced seed.
+            seed_hits = [
+                {"id": e["id"], "score": 1, "start": e["start"], "month": e["month"], "entry": e}
+                for e in person_entries
+            ]
+            seed_cap = min(len(seed_hits), max(6, MAX_CANDIDATES - len(other_hits)))
+            picked_person = _select_balanced_temporal(seed_hits, seed_cap)
+        rem_slots = max(0, MAX_CANDIDATES - len(picked_person))
+        picked_other = _select_diverse_candidates(other_hits, max_candidates=rem_slots) if rem_slots and other_hits else []
+        candidates = sorted(picked_person + picked_other, key=lambda x: (-x["score"], -_ts_key(x["start"])))
+    else:
+        candidates = _select_diverse_candidates(list(screen_hits.values()), max_candidates=MAX_CANDIDATES)
     candidate_entries = [h["entry"] for h in candidates]
-    truncated_candidates = max(0, len(screen_hits) - len(candidates))
+    selected_hit_ids = {h["id"] for h in candidates if h["id"] in screen_hits}
+    truncated_candidates = max(0, len(screen_hits) - len(selected_hit_ids))
 
     # Stage 2 (P1-4): Load chunks per candidate and allocate up to max_extract_chunks round-robin
     # in priority order (relevance DESC, recency DESC) so an early long talk cannot starve recent ones.
@@ -837,7 +1170,8 @@ async def ask_deep(
     def _fully_extracted() -> set[str]:
         return {cid for cid, tot in conv_chunks_total.items() if tot > 0 and conv_chunks_done[cid] >= tot}
 
-    if chunks and not timed_out and time.monotonic() < deadline:
+    rem_ext = deadline - time.monotonic()
+    if chunks and rem_ext > 0.05:
         await emit({
             "type": "progress",
             "stage": "extracting",
@@ -902,6 +1236,8 @@ async def ask_deep(
                 timed_out = True
         else:
             timed_out = True
+    elif chunks:
+        timed_out = True
 
     fully_extracted_cids = _fully_extracted()
     touched_cids = {cid for cid, cnt in conv_chunks_done.items() if cnt > 0}
@@ -937,6 +1273,12 @@ async def ask_deep(
     )
     seen |= mem_seen
 
+    person_summary_text = ""
+    if matched_speakers and person_entries:
+        person_summary_text = await anyio.to_thread.run_sync(
+            _build_person_summary_block, matched_speakers, person_entries, limiter=threads.DB
+        )
+
     # Stage 3: Root-model Reduce + streaming delta + Level 3 checked() + Level 4 exact-ms jump links.
     await emit({
         "type": "progress",
@@ -957,6 +1299,8 @@ async def ask_deep(
             evidence_blocks.append(
                 f"- {ev['date']} {ev['ref']}（{ev['speaker']}｜{ev['basis']}）{ev['text']}｜原话：{ev['quote']}"
             )
+    if person_summary_text:
+        evidence_blocks.append("\n" + person_summary_text)
     unextracted = [e for e in candidate_entries if e["id"] not in fully_extracted_cids]
     if unextracted:
         evidence_blocks.append("\n【已筛中但未完整精读原文的候选摘要（未核验的对话仅可标 [对话 id]，不要写时间）】")
@@ -992,16 +1336,14 @@ async def ask_deep(
     async def on_delta(piece: str):
         await emit({"type": "delta", "delta": piece})
 
-    raw_reduce = await model_client.call(
+    raw_reduce = await _reduce_call(
         reduce_msgs,
         timeout=REDUCE_TIMEOUT_S,
-        kind="ask",
         on_delta=on_delta if on_event is not None else None,
-        _operation=secrets.token_hex(16),
     )
     _acc_usage(usage, raw_reduce)
     calls.append({"tool": "reduce", "chars": sum(len(b) for b in evidence_blocks)})
-    answer = (((raw_reduce.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+    answer = ask.strip_dsml(((raw_reduce.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
 
     # Level 3: Force every [id HH:MM:SS] through checked(answer, seen) so zero unverified timestamps survive.
     answer = ask.checked(answer, seen)
@@ -1028,5 +1370,6 @@ async def ask_deep(
             "skipped_shards": skipped_shards,
             "timed_out": timed_out,
             "memory_used": memory_used,
+            "matched_speakers": [can for can, _ in matched_speakers],
         },
     }

@@ -96,13 +96,23 @@ export function formatAskProgress(
   return tr("timeline.askProgressPrepare");
 }
 
+export function shouldShowAskFab(state: {
+  asking: boolean;
+  hasReply: boolean;
+  hasErr: boolean;
+  stopped: boolean;
+}): boolean {
+  return !(state.asking || state.hasReply || state.hasErr || state.stopped);
+}
+
 // Hide raw internal [c2026... HH:MM:SS] citation tokens and trailing incomplete '[' buffers during live delta streaming.
 const INTERNAL_REF_RE = /\s*\[[ce]\d{14}(?:-[A-Za-z0-9_]+)?(?:\s+\d\d:\d\d:\d\d)?\]/g;
 const TRAILING_OPEN_REF_RE = /\s*\[(?:[ce][0-9A-Za-z_:\-\s]*)?$/;
+const DSML_STREAM_RE = /<\/?[|｜│]{1,2}\s*DSML[\s\S]*$/i;
 
 export function sanitizeStreamingPreview(text: string): string {
   if (!text) return "";
-  return text.replace(INTERNAL_REF_RE, "").replace(TRAILING_OPEN_REF_RE, "");
+  return text.replace(DSML_STREAM_RE, "").replace(INTERNAL_REF_RE, "").replace(TRAILING_OPEN_REF_RE, "");
 }
 
 export function answerParts(reply: Reply | null) {
