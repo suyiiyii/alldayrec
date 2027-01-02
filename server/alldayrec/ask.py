@@ -331,6 +331,7 @@ def t_person(name, after="", before="", limit=12, offset=0):
         "first": clock.local(all_cs[-1]["start"])[0][:16],
         "last": clock.local(all_cs[0]["start"])[0][:16],
         "offset": offset,
+        "returned": 0,
         "has_more": False,
         "recent": [],
         "their_todos": theirs,
@@ -343,6 +344,7 @@ def t_person(name, after="", before="", limit=12, offset=0):
     budget = max(1024, TOOL_CHARS - 256 - base_len)
     packed_page = _pack_paged(raw_recent, len(cs), offset, budget=budget)
     out["recent"] = packed_page["items"]
+    out["returned"] = packed_page["returned"]
     out["has_more"] = packed_page["has_more"]
     return out
 
@@ -415,13 +417,12 @@ def t_decisions(after="", before="", q="", limit=60, offset=0):
     """Cross-month decisions retrieval from summaries (with optional keyword filter and memory revision/supersession notes)."""
     from alldayrec import episodes
     clock = account_time.clock()
-    all_cs = db.conversations()
-    if episodes.enabled():
-        all_cs = episodes.fold_day_conversations(all_cs, include_continuing=True)
-    # Filter after and before independently: db.conversations(lo, hi) requires both ends when lo is set.
+    # Filter after and before independently before episode folding so midnight-spanning episodes stay visible.
     lo = clock.boundary(after) if after else ""
     hi = clock.boundary(before) if before else ""
-    cs = [c for c in all_cs if (not lo or c["start"] >= lo) and (not hi or c["start"] < hi)]
+    cs = [c for c in db.conversations() if (not lo or c["start"] >= lo) and (not hi or c["start"] < hi)]
+    if episodes.enabled():
+        cs = episodes.fold_day_conversations(cs, include_continuing=True)
     cs = simultaneous.observations(cs)
     terms = [w.casefold() for w in (q or "").split() if w.strip()]
     offset = max(0, int(offset))

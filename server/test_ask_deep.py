@@ -160,6 +160,7 @@ def test_p0_t_person_pagination_and_date_filter(tmp_path):
     serialized = json.dumps(packed, ensure_ascii=False)
     assert len(serialized) <= ask.TOOL_CHARS
     assert packed["has_more"] is True and len(packed["recent"]) < 25
+    assert packed["returned"] == len(packed["recent"]) and packed["returned"] > 0
 
 
 def test_p0_cross_month_decisions_and_fixed_shared_specs(tmp_path):
@@ -582,20 +583,35 @@ def test_p1_1_all_shards_timeout_under_concurrency_and_all_shards_error(tmp_path
             summ={"title": f"讨论 {i}", "summary": f"概要 {i}"},
         )
 
-    # Case 1: 2 shards <= concurrency=8, ALL time out
+    # Case 1a: 2 shards <= concurrency=8, ALL time out (0 completed) -> explicit TimeoutError (never contradictory partial note)
     async def all_hang(msgs, **kw):
         await anyio.sleep(10)
         return {"choices": [{"message": {"content": '{"relevant": []}'}}]}
 
     monkeypatch.setattr(model_client, "call", all_hang)
-    r_to = anyio.run(lambda: ask_deep.ask_deep(
+    with pytest.raises(TimeoutError, match="timed out"):
+        anyio.run(lambda: ask_deep.ask_deep(
+            "梳理讨论", mode="deep_30d", now=dt.datetime(2026, 11, 10, 12),
+            concurrency=8, timeout_s=0.12, max_shard_chars=200,
+        ))
+
+    # Case 1b: 2 shards <= concurrency=8, 1 completes and 1 times out -> skipped_conversations > 0 and scanned < total_convs
+    async def half_hang(msgs, kind="ask", **kw):
+        if kind == "ask_sub":
+            if "c20261104090000" in msgs[1]["content"]:
+                await anyio.sleep(10)
+            return {"choices": [{"message": {"content": '{"relevant": []}'}}]}
+        return {"choices": [{"message": {"content": "仅基于先读完的记录整理。"}}]}
+
+    monkeypatch.setattr(model_client, "call", half_hang)
+    r_half_to = anyio.run(lambda: ask_deep.ask_deep(
         "梳理讨论", mode="deep_30d", now=dt.datetime(2026, 11, 10, 12),
-        concurrency=8, timeout_s=0.12, max_shard_chars=200,
+        concurrency=8, timeout_s=0.12, max_shard_chars=160,
     ))
-    assert r_to["meta"]["timed_out"] is True
-    assert r_to["meta"]["scanned"] == 0
-    assert r_to["meta"]["skipped_conversations"] == 4
-    assert "分片" not in r_to["answer"]
+    assert r_half_to["meta"]["timed_out"] is True
+    assert 0 < r_half_to["meta"]["scanned"] < 4
+    assert r_half_to["meta"]["skipped_conversations"] == 4 - r_half_to["meta"]["scanned"]
+    assert "分片" not in r_half_to["answer"]
 
     # Case 2a: ALL Stage-1 sub-calls raise errors -> must raise RuntimeError, NEVER return 'nothing found'
     async def all_boom(msgs, **kw):
@@ -729,6 +745,49 @@ def test_p1_4_round_robin_chunk_allocation_protects_recent_and_reports_partial(t
     assert r["meta"]["extracted"] == 2  # only the 2 short convs were fully read!
     assert r["meta"]["partial_extracted"] == 1  # early long conv was only partially read
     assert r["meta"]["skipped_conversations"] == 1
+
+
+def test_p1_4_more_than_18_screen_hits_counts_truncated_in_skipped_conversations(tmp_path, monkeypatch):
+    """P1-4: when Stage-1 returns > MAX_CANDIDATES (18) hits and all selected 18 finish extraction,
+    truncated hits (len(screen_hits) - 18) must be counted in skipped_conversations and shown in Reduce prompt."""
+    db.open_db(tmp_path / "p1_4_cap18.db")
+    ask_deep.clear_catalog_cache()
+    base = dt.datetime(2026, 10, 1, 9, 0, 0)
+    cids = []
+    for i in range(22):
+        st = base + dt.timedelta(days=i)
+        cid = "c" + st.strftime("%Y%m%d%H%M%S")
+        cids.append(cid)
+        _seed_conv(
+            cid, st.isoformat(timespec="milliseconds"),
+            (st + dt.timedelta(minutes=5)).isoformat(timespec="milliseconds"),
+            [(st.isoformat(timespec="milliseconds"), "我", f"第 {i} 次讨论方案细节")],
+            summ={"title": f"方案讨论 {i}", "summary": f"概要 {i}"},
+        )
+
+    reduce_user_msgs: list[str] = []
+
+    async def fake_llm(msgs, kind="ask", **kw):
+        if kind == "ask_sub":
+            if "目录筛选器" in msgs[0]["content"]:
+                shard_cids = re.findall(r"\[(c\d{14})\]", msgs[1]["content"])
+                return {"choices": [{"message": {"content": json.dumps({
+                    "relevant": [{"id": cid, "score": 3} for cid in shard_cids]
+                })}}]}
+            return {"choices": [{"message": {"content": '{"findings": [{"text": "记录要点", "line_ids": [1], "basis": "explicit", "speaker": "我"}]}'}}]}
+        reduce_user_msgs.append(msgs[1]["content"])
+        return {"choices": [{"message": {"content": f"已完成整理 [{cids[-1]} 09:00:00]。"}}]}
+
+    monkeypatch.setattr(model_client, "call", fake_llm)
+    r = anyio.run(lambda: ask_deep.ask_deep(
+        "方案讨论全貌", mode="deep_90d", now=dt.datetime(2026, 11, 1, 12),
+        concurrency=4, max_extract_chunks=24, max_shard_chars=800,
+    ))
+    assert r["meta"]["scanned"] == 22
+    assert r["meta"]["selected"] == 18
+    assert r["meta"]["extracted"] == 18
+    assert r["meta"]["skipped_conversations"] == 22 - 18
+    assert "筛中 22 段（从中精读前 18 段）" in reduce_user_msgs[0]
 
 
 def test_p2_1_verify_findings_rejects_mixed_live_and_media_line_ids(tmp_path):

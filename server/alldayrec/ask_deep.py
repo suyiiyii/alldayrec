@@ -788,42 +788,16 @@ async def ask_deep(
     unscreened_convs = max(0, total_convs - scanned)
     skipped_screen = max(0, len(shards) - succeeded_shards)
 
-    # P1-1: if ALL Stage-1 shards failed with errors/bad JSON (not timeout), surface explicit error
-    # instead of silently falling through to Reduce and claiming "nothing found".
-    if len(shards) > 0 and succeeded_shards == 0 and failed_screen >= len(shards):
+    # P1-1: if ALL Stage-1 shards failed or timed out with zero completed scans, surface an explicit error
+    # instead of silently claiming "nothing found" or overwriting a prior fast answer with contradictory partial notes.
+    if len(shards) > 0 and succeeded_shards == 0:
+        if timed_out:
+            raise TimeoutError("deep ask timed out before scanning finished")
         raise RuntimeError("deep ask screening failed on all catalog batches")
-
-    # P1-1: if ALL Stage-1 shards timed out with zero completed scans, report honestly without claiming completion.
-    if len(shards) > 0 and succeeded_shards == 0 and timed_out:
-        timeout_msg = (
-            "这次查询达到时间上限，还没能读完相关记录，可以缩小时间范围后再试。"
-            if T().lang != "en"
-            else "Timed out before scanning finished. Try a narrower time range and ask again."
-        )
-        return {
-            "answer": timeout_msg,
-            "sources": [],
-            "calls": calls,
-            "usage": dict(usage),
-            "mode": mode,
-            "suggest_deep": False,
-            "suggest_scope": mode,
-            "meta": {
-                "scanned": 0,
-                "total_convs": total_convs,
-                "selected": 0,
-                "extracted": 0,
-                "partial_extracted": 0,
-                "evidence_count": 0,
-                "skipped_conversations": total_convs,
-                "skipped_shards": len(shards),
-                "timed_out": True,
-                "memory_used": False,
-            },
-        }
 
     candidates = _select_diverse_candidates(list(screen_hits.values()), max_candidates=MAX_CANDIDATES)
     candidate_entries = [h["entry"] for h in candidates]
+    truncated_candidates = max(0, len(screen_hits) - len(candidates))
 
     # Stage 2 (P1-4): Load chunks per candidate and allocate up to max_extract_chunks round-robin
     # in priority order (relevance DESC, recency DESC) so an early long talk cannot starve recent ones.
@@ -932,12 +906,13 @@ async def ask_deep(
     fully_extracted_cids = _fully_extracted()
     touched_cids = {cid for cid, cnt in conv_chunks_done.items() if cnt > 0}
     partial_extracted_cids = touched_cids - fully_extracted_cids
-    # Every candidate with readable lines that was not completely extracted (budget cap, timeout, or error) counts as unread.
+    # Every candidate with readable lines that was not completely extracted (budget cap, timeout, or error)
+    # plus screen hits truncated above MAX_CANDIDATES count as unread.
     unread_candidates = sum(
         1 for e in candidate_entries
         if conv_chunks_total.get(e["id"], 0) > 0 and e["id"] not in fully_extracted_cids
     )
-    skipped_conversations = unscreened_convs + unread_candidates
+    skipped_conversations = unscreened_convs + truncated_candidates + unread_candidates
     skipped_extract = max(0, len(chunks) - done_chunks) if chunks else 0
     skipped_shards = skipped_screen + skipped_extract
 
@@ -1004,9 +979,14 @@ async def ask_deep(
         scope_label=_scope_label(mode),
         tz_note=f"日期和时间按 {clock.name} 显示。" if clock.name else "",
     )
+    hit_note = (
+        f"筛中 {len(screen_hits)} 段（从中精读前 {len(candidates)} 段）"
+        if truncated_candidates > 0
+        else f"筛中 {len(screen_hits)} 段"
+    )
     reduce_msgs = [
         {"role": "system", "content": reduce_prompt},
-        {"role": "user", "content": f"用户问题：{q}\n\n已扫描 {scanned}/{total_convs} 段，筛中 {len(candidates)} 段，完整精读 {len(fully_extracted_cids)} 段。\n\n" + "\n".join(evidence_blocks)},
+        {"role": "user", "content": f"用户问题：{q}\n\n已扫描 {scanned}/{total_convs} 段，{hit_note}，完整精读 {len(fully_extracted_cids)} 段。\n\n" + "\n".join(evidence_blocks)},
     ]
 
     async def on_delta(piece: str):
