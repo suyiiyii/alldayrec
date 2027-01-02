@@ -1,5 +1,8 @@
 import { onSessionEnd } from "./api.ts";
 
+export type AskMode = "fast" | "deep_30d" | "deep_90d" | "deep_all";
+export const ASK_MODES: readonly AskMode[] = ["fast", "deep_30d", "deep_90d", "deep_all"];
+
 interface Source {
   id: string;
   kind?: string;
@@ -7,19 +10,89 @@ interface Source {
   title?: string | null;
   at?: string;
   ref?: string;
+  sentence_id?: string;
 }
+
+export interface AskMeta {
+  scanned?: number;
+  total_convs?: number;
+  selected?: number;
+  extracted?: number;
+  evidence_count?: number;
+  skipped_shards?: number;
+  timed_out?: boolean;
+  memory_used?: boolean;
+}
+
+export interface AskProgress {
+  stage?: string;
+  mode?: AskMode;
+  scanned?: number;
+  total?: number;
+  selected?: number;
+  extracted?: number;
+  round?: number;
+}
+
 export interface AskResult {
   answer: string;
   sources: Source[];
   calls: { tool?: string }[];
+  mode?: AskMode;
+  suggest_deep?: boolean;
+  suggest_scope?: AskMode;
+  meta?: AskMeta;
 }
 
 export function answerView(result: AskResult, q: string, secs: number) {
   // Keep only fields shown in the answer. A tool's arguments can contain private search terms.
-  const { answer, sources, calls } = result;
-  return { answer, sources, q, secs, count: calls.length, memory: calls.some((call) => call.tool === "memory") };
+  const { answer, sources, calls, mode, suggest_deep, suggest_scope, meta } = result;
+  return {
+    answer,
+    sources,
+    q,
+    secs,
+    count: calls.length,
+    memory: calls.some((call) => call.tool === "memory") || !!meta?.memory_used,
+    mode: (mode ?? "fast") as AskMode,
+    suggestDeep: !!suggest_deep,
+    suggestScope: (suggest_scope ?? "deep_90d") as AskMode,
+    meta,
+  };
 }
-type Reply = ReturnType<typeof answerView>;
+export type Reply = ReturnType<typeof answerView>;
+
+export function formatAskProgress(
+  p: AskProgress | null,
+  mode: AskMode,
+  tr: (key: string, params?: Record<string, unknown>) => string,
+): string {
+  if (mode === "fast") return tr("timeline.asking");
+  const stage = p?.stage ?? "";
+  if (stage === "screening") {
+    const total = p?.total ?? 0;
+    const scanned = p?.scanned ?? 0;
+    if (total > 0) {
+      const key =
+        mode === "deep_30d"
+          ? "timeline.askProgressScan30d"
+          : mode === "deep_90d"
+            ? "timeline.askProgressScan90d"
+            : "timeline.askProgressScanAll";
+      return tr(key, { scanned, total });
+    }
+    return tr("timeline.askProgressPrepare");
+  }
+  if (stage === "extracting") {
+    const selected = p?.selected ?? 0;
+    const extracted = p?.extracted ?? 0;
+    return tr("timeline.askProgressExtract", { extracted, selected });
+  }
+  if (stage === "reducing") {
+    return tr("timeline.askProgressReduce");
+  }
+  return tr("timeline.askProgressPrepare");
+}
 
 export function answerParts(reply: Reply | null) {
   const by = new Map((reply?.sources ?? []).map((s) => [s.ref ?? s.id, s]));
