@@ -1,8 +1,17 @@
 // node --experimental-strip-types web/ask.check.ts: SSE streaming, AbortController true cancel,
 // progress copy (zh/en, zero engineering jargon), answerView metadata, and deep re-check fields.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { ApiError, askStream } from "./src/lib/api.ts";
-import { ASK_MODES, answerParts, answerView, formatAskProgress, sanitizeStreamingPreview, type AskResult } from "./src/lib/ask.ts";
+import {
+  ASK_MODES,
+  answerParts,
+  answerView,
+  formatAskProgress,
+  sanitizeStreamingPreview,
+  shouldShowAskFab,
+  type AskResult,
+} from "./src/lib/ask.ts";
 import { normalizeRoute } from "./src/lib/webPerf.ts";
 import { i18n, t } from "./src/i18n.ts";
 
@@ -27,6 +36,7 @@ for (const lang of ["zh", "en"] as const) {
     t("timeline.askScopeDeepAll"),
     t("timeline.askStop"),
     t("timeline.askStopped"),
+    t("timeline.askAgain"),
     t("timeline.deepReask"),
     t("timeline.askPartialNote", { n: 2 }),
     t("timeline.askPartialIncomplete", { n: 2 }),
@@ -40,6 +50,7 @@ for (const lang of ["zh", "en"] as const) {
 i18n.global.locale.value = "en";
 assert.equal(formatAskProgress({ stage: "reducing" }, "deep_30d", (k, p) => t(k, p ?? {})), "Writing the answer…");
 assert.equal(t("timeline.askPartialNote", { n: 3 }), "Timed out early; answered from what finished (3 talks unread)");
+assert.equal(t("timeline.askAgain"), "Ask another question");
 
 i18n.global.locale.value = "zh";
 assert.equal(
@@ -47,6 +58,7 @@ assert.equal(
   "正在梳理近 30 天记录（已读 12/40 段）…",
 );
 assert.equal(t("timeline.askPartialNote", { n: 3 }), "时间已到，已基于先读完的记录整理（另有 3 段未读完）");
+assert.equal(t("timeline.askAgain"), "再问一个");
 
 // UX-P2-1: streaming delta preview hides raw [c2026... HH:MM:SS] internal tokens and incomplete trailing '['
 assert.equal(
@@ -54,6 +66,22 @@ assert.equal(
   "你决定用方案B，后续再验证",
 );
 assert.equal(sanitizeStreamingPreview("普通括号 [保留说明] 正常显示"), "普通括号 [保留说明] 正常显示");
+assert.equal(
+  sanitizeStreamingPreview("前半句正文。<||DSML||calls><||DSML||invoke name=\"grep\">"),
+  "前半句正文。",
+);
+
+// P3: narrow-screen FAB hides whenever the ask card is open/loading so it never overlaps answer text or citation chips,
+// restores immediately after closing the card, and Timeline.vue provides inline "ask again" entry on narrow screens.
+assert.equal(shouldShowAskFab({ asking: false, hasReply: false, hasErr: false, stopped: false }), true);
+assert.equal(shouldShowAskFab({ asking: true, hasReply: false, hasErr: false, stopped: false }), false);
+assert.equal(shouldShowAskFab({ asking: false, hasReply: true, hasErr: false, stopped: false }), false);
+assert.equal(shouldShowAskFab({ asking: false, hasReply: false, hasErr: true, stopped: false }), false);
+assert.equal(shouldShowAskFab({ asking: false, hasReply: false, hasErr: false, stopped: true }), false);
+const timelineSrc = readFileSync(new URL("./src/pages/Timeline.vue", import.meta.url), "utf8");
+assert.match(timelineSrc, /v-show="showAskFab"[\s\S]*class="fab btn-primary"/);
+assert.match(timelineSrc, /class="btn ask-again-narrow"[\s\S]*openSheet/);
+assert.match(timelineSrc, /@close="showAskFab && fab\?\.focus\(\)"/);
 
 // 2) askStream SSE parsing: progress -> delta -> done
 function sseResponse(frames: string[]): Response {

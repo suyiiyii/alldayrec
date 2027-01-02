@@ -34,6 +34,20 @@ DIGEST_DAYS = 7     # today and the 6 days before it, by their summaries
 TRANSCRIPT_CHARS = 8000
 TOOL_CHARS = 20000  # one tool result sent back, at most
 VALID_MODES = ("fast", "deep_30d", "deep_90d", "deep_all")
+_DSML_BAR = r"[|｜│]"
+_DSML_PAIR_RE = re.compile(
+    rf"<{_DSML_BAR}{{1,2}}\s*DSML\s*{_DSML_BAR}{{1,2}}\s*([A-Za-z_][A-Za-z0-9_-]*)[^>]*>[\s\S]*?"
+    rf"</{_DSML_BAR}{{1,2}}\s*DSML\s*{_DSML_BAR}{{1,2}}\s*\1\s*>",
+    re.IGNORECASE,
+)
+_DSML_OPEN_RE = re.compile(rf"</?{_DSML_BAR}{{1,2}}\s*DSML\b", re.IGNORECASE)
+_DSML_OPEN_START_RE = re.compile(rf"<{_DSML_BAR}{{1,2}}\s*DSML\b", re.IGNORECASE)
+_DSML_CLOSE_RE = re.compile(rf"</{_DSML_BAR}{{1,2}}\s*DSML\s*{_DSML_BAR}{{1,2}}[^>]*>", re.IGNORECASE)
+_DSML_TAG_RE = re.compile(rf"</?{_DSML_BAR}{{1,2}}\s*DSML[^>]*>", re.IGNORECASE)
+_DSML_PARTIAL_RE = re.compile(
+    rf"<(?:/|/?{_DSML_BAR}{{1,2}}(?:\s*(?:D(?:S(?:M(?:L)?)?)?)?)?)?$",
+    re.IGNORECASE,
+)
 _SPAN_HINT_RE = re.compile(
     r"(?:过去|近\s*\d+\s*[天周月年]|这[几两三四五六七八九十]+个?[周月年]|半年|一年|今年|去年|"
     r"一直以来|所有|全部|演变|变化|转折|复盘|盘点|汇总|历次|跨[天周月]|推翻|反悔|"
@@ -830,8 +844,77 @@ async def call(msgs: list[dict], **extra) -> dict:
 # without the second line looked things up for 11 of 12 recent questions, the digest had them all)
 VOICE_STYLE = "\n这是在设备上用语音问的：回答很短，两三句话，要显示在 240×240 的小屏上。"
 VOICE = VOICE_STYLE + "语音问答要快：上面的摘要能回答的就直接回答，不调用工具；摘要里确实没有、或者问的是更早的事时才调用工具。"
+FINAL_ROUND = (
+    "已达查询轮数上限，禁止再调用任何工具或输出工具调用标记，"
+    "请直接基于已查到的信息给出最终自然语言回答并标出处。"
+)
 CITE = ("上面的回答没有用 [对话 id] 标出处。内容不变，在结论后面标上出处，id 只用前面资料和工具结果里出现过的；"
         "确实没有对应的对话（比如什么都没找到）就照原样回答。")
+
+
+def _has_dsml(text: str) -> bool:
+    return bool(text and _DSML_OPEN_RE.search(text))
+
+
+def strip_dsml(text: str) -> str:
+    """Deterministically remove DeepSeek DSML tool-call markup (half-width <|DSML|>/<||DSML||> and
+    full-width <｜DSML｜>), including closed blocks, mismatched tags, and truncated DSML tails."""
+    if not text:
+        return ""
+    if not _DSML_OPEN_RE.search(text):
+        return text.strip()
+    s = text
+    for _ in range(8):
+        nxt = _DSML_PAIR_RE.sub("", s)
+        if nxt == s:
+            break
+        s = nxt
+    for _ in range(8):
+        m_open = _DSML_OPEN_START_RE.search(s)
+        if not m_open:
+            break
+        closes = list(_DSML_CLOSE_RE.finditer(s, m_open.start()))
+        if closes:
+            s = s[:m_open.start()] + s[closes[-1].end():]
+        else:
+            s = s[:m_open.start()]
+    s = _DSML_TAG_RE.sub("", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def _plain_fallback_msgs(prompt: str, q: str, tool_outputs: list[tuple[str, str, str]]) -> list[dict]:
+    """Compress collected tool results (newest rounds prioritized under 24k budget) into a tool-free user prompt."""
+    parts: list[str] = []
+    budget = 24000
+    used = 0
+    for idx in range(len(tool_outputs), 0, -1):
+        tname, targs, out = tool_outputs[idx - 1]
+        snippet = (out or "").strip()
+        if not snippet:
+            continue
+        header = f"### 检索结果 {idx}（{tname} {targs[:120]}）\n"
+        remain = budget - used - len(header)
+        if remain <= 200:
+            break
+        if len(snippet) > remain:
+            snippet = snippet[:remain] + "…（截断）"
+        parts.append(header + snippet)
+        used += len(header) + len(snippet) + 2
+    parts.reverse()
+    body = "\n\n".join(parts) or "（无额外检索结果，请仅基于系统提示中的近期摘要回答。）"
+    return [
+        {"role": "system", "content": prompt},
+        {
+            "role": "user",
+            "content": (
+                f"问题：{q}\n\n"
+                "以下是此前已查到的记录摘录。请直接基于这些资料给出最终自然语言回答，并用 [对话 id] 标出处；"
+                "禁止再调用任何工具，也不要输出任何工具调用标记。\n\n"
+                + body
+            ),
+        },
+    ]
 
 
 def _tool_hit_cap(name: str, args_raw: str, res, out: str) -> bool:
@@ -906,7 +989,17 @@ async def ask(q: str, now: dt.datetime | None = None, on=None, *, mode: str = "f
         prompt += VOICE
     msgs = [{"role": "system", "content": prompt}, {"role": "user", "content": q}]
     calls, usage, seen = [], collections.Counter(), set()
+    tool_outputs: list[tuple[str, str, str]] = []
     capped = False
+
+    def acc_usage(raw: dict):
+        u = (raw or {}).get("usage") or {}
+        cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
+        if cached is None:
+            cached = u.get("prompt_cache_hit_tokens")
+        usage.update(prompt=u.get("prompt_tokens") or 0, completion=u.get("completion_tokens") or 0)
+        if cached is not None:
+            usage["cached"] = usage.get("cached", 0) + cached
 
     async def delta(text):
         if on:
@@ -915,20 +1008,46 @@ async def ask(q: str, now: dt.datetime | None = None, on=None, *, mode: str = "f
             await on_event({"type": "delta", "delta": text})
 
     async def reply(stream: bool = True, **extra) -> dict:
-        cb = delta if (stream and (on or on_event)) else None
+        pending = ""
+        dsml_seen = False
+
+        async def filtered_delta(piece: str):
+            nonlocal pending, dsml_seen
+            if dsml_seen or not piece:
+                return
+            pending += piece
+            m_open = _DSML_OPEN_RE.search(pending)
+            if m_open:
+                head = pending[:m_open.start()]
+                pending = ""
+                dsml_seen = True
+                if head:
+                    await delta(head)
+                return
+            m_part = _DSML_PARTIAL_RE.search(pending)
+            if m_part:
+                head = pending[:m_part.start()]
+                pending = pending[m_part.start():]
+                if head:
+                    await delta(head)
+                return
+            out_piece = pending
+            pending = ""
+            await delta(out_piece)
+
+        cb = filtered_delta if (stream and (on or on_event)) else None
         raw = await call(msgs, tools=specs, on_delta=cb, **extra)
-        u = raw.get("usage") or {}
-        cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
-        if cached is None:
-            cached = u.get("prompt_cache_hit_tokens")
-        usage.update(prompt=u.get("prompt_tokens") or 0, completion=u.get("completion_tokens") or 0)
-        if cached is not None:
-            usage["cached"] = usage.get("cached", 0) + cached
+        if cb and pending and not dsml_seen:
+            await delta(pending)
+            pending = ""
+        acc_usage(raw)
         return raw["choices"][0]["message"]
 
     for i in range(ROUNDS + 1):
+        if i == ROUNDS:
+            msgs.append({"role": "user", "content": FINAL_ROUND})
         m = await reply(**({"tool_choice": "none"} if i == ROUNDS else {}))
-        if not m.get("tool_calls"):
+        if not m.get("tool_calls") or i == ROUNDS:
             break
         msgs.append({"role": "assistant", "content": m.get("content"), "tool_calls": m["tool_calls"],
                      **({"reasoning_content": m["reasoning_content"]} if m.get("reasoning_content") else {})})
@@ -943,14 +1062,59 @@ async def ask(q: str, now: dt.datetime | None = None, on=None, *, mode: str = "f
             if _tool_hit_cap(tname, targs, res, out):
                 capped = True
             calls.append({"tool": tname, "args": targs, "chars": len(out)})
+            tool_outputs.append((tname, targs, out))
             msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": out})
-    answer = m.get("content") or ""
-    if not on and not sources(answer):
-        msgs += [{"role": "assistant", "content": answer}, {"role": "user", "content": CITE}]
+    raw_answer = m.get("content") or ""
+    had_dsml = _has_dsml(raw_answer)
+    answer = strip_dsml(raw_answer)
+    used_plain_fallback = False
+    degraded = False
+    fb_msgs: list[dict] = []
+    if (not answer and (had_dsml or calls)) or (had_dsml and not sources(answer)):
+        used_plain_fallback = True
+        fb_msgs = _plain_fallback_msgs(prompt, q, tool_outputs)
         try:
-            answer = (await reply(stream=False, tool_choice="none")).get("content") or answer
-        except Exception as e:  # HTTP errors, timeouts: the answer without citations is still the answer
-            log.warning("ask: citations not added: %r", e)
+            fb_raw = await call(fb_msgs)
+            acc_usage(fb_raw)
+            fb_text = strip_dsml(((fb_raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+            if fb_text:
+                answer = fb_text
+        except Exception as e:
+            log.warning("ask: plain-text fallback failed: %r", e)
+        if not answer:
+            degraded = True
+            if on is not None:
+                answer = (
+                    "I could not finish organizing the answer. Please ask again."
+                    if T().lang == "en"
+                    else "这次没整理好，请再问一次。"
+                )
+            else:
+                answer = (
+                    "I reviewed several recordings but could not finish organizing the answer. Please try again or use deep search."
+                    if T().lang == "en"
+                    else "已查阅多段相关记录，但未能顺利整理出完整回答，请稍后重试或切换深度查询。"
+                )
+    if not on and not degraded and not sources(answer):
+        if used_plain_fallback:
+            fb_msgs = [*fb_msgs, {"role": "assistant", "content": answer}, {"role": "user", "content": CITE}]
+            try:
+                cite_raw = await call(fb_msgs)
+                acc_usage(cite_raw)
+                cited = strip_dsml(((cite_raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                if cited:
+                    answer = cited
+            except Exception as e:  # HTTP errors, timeouts: the answer without citations is still the answer
+                log.warning("ask: citations not added: %r", e)
+        else:
+            msgs += [{"role": "assistant", "content": answer}, {"role": "user", "content": CITE}]
+            try:
+                cited = strip_dsml((await reply(stream=False, tool_choice="none")).get("content") or "")
+                if cited:
+                    answer = cited
+            except Exception as e:  # HTTP errors, timeouts: the answer without citations is still the answer
+                log.warning("ask: citations not added: %r", e)
+    answer = strip_dsml(answer)
     answer = checked(answer, seen)
     srcs = sources(answer)
     suggest, scope = (False, "deep_30d") if on is not None else _suggest_deep(q, answer, srcs, calls, capped)
