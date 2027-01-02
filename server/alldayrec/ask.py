@@ -33,6 +33,28 @@ ROUNDS = 8          # tool rounds; the next call must answer
 DIGEST_DAYS = 7     # today and the 6 days before it, by their summaries
 TRANSCRIPT_CHARS = 8000
 TOOL_CHARS = 20000  # one tool result sent back, at most
+VALID_MODES = ("fast", "deep_30d", "deep_90d", "deep_all")
+_SPAN_HINT_RE = re.compile(
+    r"(?:过去|近\s*\d+\s*[天周月年]|这[几两三四五六七八九十]+个?[周月年]|半年|一年|今年|去年|"
+    r"一直以来|所有|全部|演变|变化|转折|复盘|盘点|汇总|历次|跨[天周月]|推翻|反悔|"
+    r"(?:总结|梳理|回顾).{0,8}(?:教训|踩坑|习惯|规律|变化|决定|待办|承诺)|"
+    r"\b(?:past|last)\s+\d+\s+(?:days?|weeks?|months?|years?)\b|"
+    r"\b(?:all[- ]time|over time|across (?:days?|weeks?|months?)|evolution|history of|"
+    r"summarize all|every time|changed my mind|reversed)\b)",
+    re.IGNORECASE,
+)
+_SCOPE_ALL_RE = re.compile(
+    r"(?:全部|所有|一直以来|今年|去年|半年|一年|历次|\b(?:all[- ]time|ever|history of|summarize all|over the year)\b)",
+    re.IGNORECASE,
+)
+_SCOPE_90D_RE = re.compile(
+    r"(?:90\s*[天日d]|三个月|3\s*个月|这几个月|近几月|季度|跨月|\b(?:90\s*days?|3\s*months?|quarter|across months?)\b)",
+    re.IGNORECASE,
+)
+_NOT_FOUND_RE = re.compile(
+    r"(?:没找到|没有找到|未找到|找不到|没有相关|没查到|暂无相关|not found|couldn'?t find|no matching|no record)",
+    re.IGNORECASE,
+)
 ID = re.compile(r"[ce]\d{14}(?:-[A-Za-z0-9_]+)?")  # c<start>[-<device>] (L1) or e<start>[-<n>] (L2 Episode)
 AT = re.compile(f"({ID.pattern}) (\\d\\d:\\d\\d:\\d\\d)")  # [id HH:MM:SS]: a citation of one sentence
 _WINDOW_LINE = re.compile(
@@ -271,11 +293,17 @@ def t_conversation(id, with_transcript=True):
     return _with_notes(out, decision_notes([c]))
 
 
-def t_person(name):
+def t_person(name, after="", before="", limit=12, offset=0):
     from alldayrec import episodes
-    cs = [c for c in db.conversations() if name in c["participants"]]
-    if not cs:
+    clock = account_time.clock()
+    all_cs = [c for c in db.conversations() if name in c["participants"]]
+    if not all_cs:
         return {"error": "没有叫这个名字的说话人"}
+    lo, hi = clock.boundary(after) if after else "", clock.boundary(before) if before else ""
+    cs = [c for c in all_cs if (not lo or c["start"] >= lo) and (not hi or c["start"] < hi)]
+    offset = max(0, int(offset))
+    limit = max(1, min(int(limit), 100))
+    todo_cap = 40 if limit > 12 else 20
     actions = TodoContext()
     todo_sources = episodes.fold_day_conversations(cs, descending=True) if episodes.enabled() else cs
     theirs, mine = [], []
@@ -284,23 +312,56 @@ def t_person(name):
             item = {"id": c["id"], "text": t.get("text"), "due": t.get("due")}
             if i in actions.states or t.get("revised"):
                 item["status_note"] = t["status_note"]
-            if t.get("owner") == name and len(theirs) < 20:
+            if t.get("owner") == name and len(theirs) < todo_cap:
                 theirs.append(item)
-            if t.get("owner") == "我" and t.get("to") == name and len(mine) < 20:
+            if t.get("owner") == "我" and t.get("to") == name and len(mine) < todo_cap:
                 mine.append(item)
-            if len(theirs) == len(mine) == 20:
+            if len(theirs) == len(mine) == todo_cap:
                 break
-    notes = decision_notes(cs[:12])
+    page_cs = cs[offset : offset + limit]
+    notes = decision_notes(page_cs)
     recent = []
-    for c in cs[:12]:
+    for c in page_cs:
         s = c.get("summary") or {}
         points = next((p.get("points") for p in s.get("people") or [] if p.get("who") == name), [])
-        recent.append(_with_notes({"id": c["id"], "start": c["start"][:16], "title": s.get("title"), "points": points}, notes))
-    return {"name": name, "count": len(cs), "first": cs[-1]["start"][:16], "last": cs[0]["start"][:16],
-            "recent": recent, "their_todos": theirs, "my_todos_to_them": mine}
+        recent.append(_with_notes({"id": c["id"], "start": clock.local(c["start"])[0][:16], "title": s.get("title"), "points": points}, notes))
+    out = {
+        "name": name,
+        "count": len(all_cs),
+        "first": clock.local(all_cs[-1]["start"])[0][:16],
+        "last": clock.local(all_cs[0]["start"])[0][:16],
+        "offset": offset,
+        "has_more": offset + len(page_cs) < len(cs),
+        "recent": recent,
+        "their_todos": theirs,
+        "my_todos_to_them": mine,
+    }
+    if after or before:
+        out["filtered_count"] = len(cs)
+    return out
 
 
-def t_todos(after, before, owner=""):
+def _pack_paged(items: list[dict], total: int, offset: int, budget: int = TOOL_CHARS - 256) -> dict:
+    """Pack a paged list into a complete, never-truncated JSON envelope under `budget` chars."""
+    packed = []
+    base = {"total": total, "offset": offset, "returned": 0, "has_more": offset < total, "items": []}
+    size = _jlen(base)
+    for item in items:
+        item_len = _jlen(item) + (2 if packed else 0)
+        if packed and size + item_len > budget:
+            break
+        packed.append(item)
+        size += item_len
+    return {
+        "total": total,
+        "offset": offset,
+        "returned": len(packed),
+        "has_more": offset + len(packed) < total,
+        "items": packed,
+    }
+
+
+def t_todos(after, before, owner="", limit=80, offset=0, compact=False):
     from alldayrec import episodes
     actions = TodoContext()
     # An episode is listed on its first day, but its later promises belong to the day they were made.
@@ -313,9 +374,11 @@ def t_todos(after, before, owner=""):
             pass
     clock = account_time.clock()
     cs = db.conversations(clock.boundary(lo), clock.boundary(before))
-    after, before = clock.boundary(after), clock.boundary(before)
+    after_b, before_b = clock.boundary(after), clock.boundary(before)
     if folded:
         cs = episodes.fold_day_conversations(cs, include_continuing=True)
+    offset = max(0, int(offset))
+    limit = max(1, min(int(limit), 300))
     fields = ("owner", "to", "text", "due", "due_certainty", "quote", "status_note")
     result = []
     for c in cs:
@@ -325,10 +388,69 @@ def t_todos(after, before, owner=""):
             at = t.get("at") if c.get("kind") == "episode" else None
             if not isinstance(at, str) or not c["start"] <= at <= c["end"]:
                 at = c["start"]
-            if (after and at < after) or (before and at >= before):
+            if (after_b and at < after_b) or (before_b and at >= before_b):
                 continue
-            result.append({"id": c["id"], "date": clock.local(at)[0][:16], **{k: t.get(k) for k in fields}, "todo_id": i})
-    return result[:80]
+            if compact:
+                row = {"id": c["id"], "date": clock.local(at)[0][:16], "owner": t.get("owner"),
+                       "text": t.get("text"), "status_note": t.get("status_note"), "todo_id": i}
+                for opt in ("to", "due", "due_certainty"):
+                    if t.get(opt):
+                        row[opt] = t[opt]
+                result.append(row)
+            else:
+                result.append({"id": c["id"], "date": clock.local(at)[0][:16], **{k: t.get(k) for k in fields}, "todo_id": i})
+    page = result[offset : offset + limit]
+    if compact:
+        return _pack_paged(page, len(result), offset)
+    return page
+
+
+def t_decisions(after="", before="", q="", limit=60, offset=0):
+    """Cross-month decisions retrieval from summaries (with optional keyword filter and memory revision/supersession notes)."""
+    from alldayrec import episodes
+    clock = account_time.clock()
+    cs = db.conversations(clock.boundary(after) if after else "", clock.boundary(before) if before else "")
+    if episodes.enabled():
+        cs = episodes.fold_day_conversations(cs, include_continuing=True)
+    cs = simultaneous.observations(cs)
+    terms = [w.casefold() for w in (q or "").split() if w.strip()]
+    offset = max(0, int(offset))
+    limit = max(1, min(int(limit), 200))
+    matched_convs = []
+    rows = []
+    for c in cs:
+        s = c.get("summary") or {}
+        if s.get("status") != "done":
+            continue
+        decs = [d for d in (s.get("decisions") or []) if isinstance(d, dict) and not d.get("unsupported") and d.get("text")]
+        if not decs:
+            continue
+        title = s.get("title") or ""
+        conv_hay = " ".join(filter(None, [title, s.get("summary") or "", " ".join(s.get("tags") or [])])).casefold()
+        conv_matched = False
+        for d in decs:
+            text = _clean_text(str(d.get("text") or ""))
+            quote = _clean_text(str(d.get("quote") or ""))
+            if terms:
+                hay = f"{text} {quote} {conv_hay}".casefold()
+                if not all(w in hay for w in terms):
+                    continue
+            at = d.get("at")
+            date_iso = clock.local(at if isinstance(at, str) and at else c["start"])[0]
+            item = {"id": c["id"], "date": date_iso[:16], "title": title, "text": text}
+            if quote:
+                item["quote"] = quote[:100] + ("…" if len(quote) > 100 else "")
+            rows.append(item)
+            conv_matched = True
+        if conv_matched:
+            matched_convs.append(c)
+    page_rows = rows[offset : offset + limit]
+    page_cids = {r["id"] for r in page_rows}
+    notes = decision_notes([c for c in matched_convs if c["id"] in page_cids])
+    for item in page_rows:
+        if lines := notes.get(item["id"]):
+            item["decision_updates"] = lines
+    return _pack_paged(page_rows, len(rows), offset)
 
 
 def t_calendar(month):
@@ -461,9 +583,12 @@ SPECS = [
         "命中后想看更多上下文优先用它，无截断盲区。可传对话 id（可选再传段内时刻 at，如 HH:MM:SS 或 YYYY-MM-DDTHH:MM:SS），"
         "或直接传带日期的 at（YYYY-MM-DDTHH:MM:SS）；before/after 默认各 8 句（0–50）。",
         {"id": S, "at": S, "before": I, "after": I}),
-    _fn("person", "一个有名字的说话人：和我聊过几次、最早最近、最近 12 段对话里 TA 说了什么、TA 的待办、我答应 TA 的事。", {"name": S}, ["name"]),
-    _fn("todos", "开始时间在 [after, before) 里的对话摘要中的待办（谁做、答应给谁、内容、原话里的时间、原句）。owner 填「我」只看我的。",
-        {"after": S, "before": S, "owner": S}, ["after", "before"]),
+    _fn("person", "一个有名字的说话人：和我聊过几次、最早最近、对话里 TA 说了什么、TA 的待办、我答应 TA 的事。"
+        "支持 after/before（YYYY-MM-DD）按时间过滤，limit（1-100，默认 12）与 offset 分页查看更早记录。",
+        {"name": S, "after": S, "before": S, "limit": I, "offset": I}, ["name"]),
+    _fn("todos", "开始时间在 [after, before) 里的对话摘要中的待办（谁做、答应给谁、内容、原话里的时间、原句）。owner 填「我」只看我的。"
+        "跨多月盘点建议传 compact=true，并按 offset/limit（最多 300）分页，避免结果被截断。",
+        {"after": S, "before": S, "owner": S, "limit": I, "offset": I, "compact": B}, ["after", "before"]),
     _fn("calendar", "某月（YYYY-MM）每天开始的对话段数和说话分钟数，查库的准确数字。", {"month": S}, ["month"]),
     _fn("grep", "在原文里按关键词找句子并附前后上下文（每句带 [对话 id HH:MM:SS] 和外放/广播标记）：默认按相关度排序，支持空格分隔多词（AND）、中文二元组、单字包含、英文大小写无关与本地拼写变体；"
         "需要精确字面子串（如词中间子串）可设 exact=true，按时间倒序可设 sort=\"time\"。around 默认 2（0–10），limit 默认 10（最多 60）。转写有同音错字，找不到可换同音或近义词再试。",
@@ -472,7 +597,12 @@ SPECS = [
 ]
 
 
-# The eight shared tools are fixed. Only built-in Ask can opt into this read projection.
+# The eight shared tools are fixed. Only built-in Ask can opt into these extra read projections.
+DECISIONS_SPEC = _fn(
+    "decisions", "跨天、跨月检索对话摘要里的决定与后续修订（自动附带被取代或人工修订说明）。"
+    "可按 after（含）/ before（不含，YYYY-MM-DD）和关键词 q（空格分隔 AND）过滤，支持 limit（最多 200）与 offset 分页。",
+    {"after": S, "before": S, "q": S, "limit": I, "offset": I},
+)
 MEMORY_SPEC = _fn(
     "memory", "查有对话来源的长期记录，q 为关键词，空格分隔的词需同时命中。可用 conversation 限定来源，owner 精确筛选待办责任人。"
     "至少提供 q、conversation 或 owner 之一。返回最多 8 项，含证据或相关对话的引用，旧决定可带出取代它的新决定。",
@@ -507,15 +637,19 @@ def system(now: dt.datetime) -> str:
         digest(convs) + (f"\n日期和时间按 {clock.name} 显示。" if clock.name else "")
 
 
-def sources(answer: str) -> list[dict]:
+def sources(answer: str, *, verified_anchors: dict[tuple[str, str], dict] | None = None) -> list[dict]:
     """The conversations (or active L2 episodes) the answer cites, in order, those that exist (a device suffix the
     model added or broke is dropped); a citation of one sentence ([id HH:MM:SS], kept by checked) once more with `at`,
-    that sentence's start, and `ref`, the citation as written."""
+    that sentence's start, and `ref`, the citation as written. When `verified_anchors` provides exact millisecond
+    anchors from Level-2 DB verification, those take precedence so same-second utterances never lose their jump link."""
     clock = account_time.clock()
+    anchors = verified_anchors or {}
 
-    def anchor(members, hms):
+    def anchor(target_id, members, hms):
         if not hms:
-            return None
+            return None, None
+        if hit := anchors.get((target_id, hms)):
+            return hit.get("at"), hit.get("sentence_id")
         matches = []
         for member in members:
             if not member:
@@ -524,9 +658,9 @@ def sources(answer: str) -> list[dict]:
                 local, warning = clock.local(row["start"])
                 if local[11:19] == hms:
                     if warning or matches:
-                        return None
-                    matches.append(row["start"])
-        return matches[0] if matches else None
+                        return None, None
+                    matches.append((row["start"], row.get("id")))
+        return matches[0] if matches else (None, None)
 
     out = {}
     ep_on = db.episodes_enabled()
@@ -535,16 +669,18 @@ def sources(answer: str) -> list[dict]:
         ep = (db.episode(x) or db.episode(x.split("-")[0])) if ep_on else None
         if ep and ep.get("status") == "active":
             if (ep["id"], hms) not in out:
-                at = anchor((db.conversation(mid) for mid in ep.get("member_ids") or []), hms)
+                at, sid = anchor(ep["id"], (db.conversation(mid) for mid in ep.get("member_ids") or []), hms)
                 out[ep["id"], hms] = {"id": ep["id"], "kind": "episode", "start": ep["start"],
                                       "title": (ep.get("summary") or {}).get("title"),
-                                      **({"at": at, "ref": m[0]} if at else {})}
+                                      **({"at": at, "ref": m[0]} if at else {}),
+                                      **({"sentence_id": sid} if at and sid and (ep["id"], hms) in anchors else {})}
             continue
         c = db.conversation(x) or db.conversation(x.split("-")[0])
         if c and (c["id"], hms) not in out:
-            at = anchor([c], hms)
+            at, sid = anchor(c["id"], [c], hms)
             out[c["id"], hms] = {"id": c["id"], "start": c["start"], "title": (db.summary(c["id"]) or {}).get("title"),
-                                 **({"at": at, "ref": m[0]} if at else {})}
+                                 **({"at": at, "ref": m[0]} if at else {}),
+                                 **({"sentence_id": sid} if at and sid and (c["id"], hms) in anchors else {})}
     return list(out.values())
 
 
@@ -645,14 +781,24 @@ def checked(answer: str, seen: set[tuple[str, str]]) -> str:
 def run_tool(name: str, args: str) -> tuple[str, object]:
     """(what the model is sent, at most TOOL_CHARS of the result's text or JSON; the result)."""
     try:
+        parsed = json.loads(args or "{}")
         if name == "memory" and T().memory_capture is True:
             from alldayrec.memory_search import search as fn
+        elif name == "decisions":
+            fn = t_decisions
         else:
             fn = TOOLS[name]
-        res = fn(**json.loads(args or "{}"))
+        res = fn(**parsed)
     except Exception as e:  # an unknown tool, bad arguments: the model reads the error and tries again
         res = {"error": "memory unavailable or invalid query" if name == "memory" else repr(e)[:200]}
     text = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
+    # Never slice todos mid-JSON when a long range exceeds TOOL_CHARS: automatically compact into a valid page.
+    if name == "todos" and isinstance(res, list) and len(text) > TOOL_CHARS:
+        try:
+            res = t_todos(**{**parsed, "compact": True})
+            text = json.dumps(res, ensure_ascii=False)
+        except Exception:
+            pass
     return text[:TOOL_CHARS], res
 
 
@@ -677,23 +823,89 @@ CITE = ("上面的回答没有用 [对话 id] 标出处。内容不变，在结�
         "确实没有对应的对话（比如什么都没找到）就照原样回答。")
 
 
-async def ask(q: str, now: dt.datetime | None = None, on=None) -> dict:
+def _tool_hit_cap(name: str, args_raw: str, res, out: str) -> bool:
+    """Deterministic check: did a fast-ask tool call hit a truncation or pagination ceiling?"""
+    if len(out) >= TOOL_CHARS:
+        return True
+    try:
+        parsed = json.loads(args_raw or "{}")
+    except Exception:
+        parsed = {}
+    if name == "search" and isinstance(res, list):
+        req_limit = max(1, min(int(parsed.get("limit") or 20), 40))
+        return len(res) >= req_limit and len(res) >= 15
+    if name == "person" and isinstance(res, dict):
+        return bool(res.get("has_more"))
+    if name == "todos":
+        if isinstance(res, dict):
+            return bool(res.get("has_more"))
+        if isinstance(res, list):
+            req_limit = max(1, min(int(parsed.get("limit") or 80), 300))
+            return len(res) >= req_limit
+    if name == "decisions" and isinstance(res, dict):
+        return bool(res.get("has_more"))
+    if name == "grep" and isinstance(res, str):
+        req_limit = max(1, min(int(parsed.get("limit") or 10), 60))
+        m = re.match(r"共 (\d+) 条命中", res)
+        return bool(m and int(m[1]) >= req_limit and req_limit >= 10)
+    if name == "conversation" and isinstance(res, dict):
+        return isinstance(res.get("transcript"), str) and "…（截断" in res["transcript"]
+    return False
+
+
+def _suggest_deep(q: str, answer: str, srcs: list[dict], calls: list[dict], capped: bool) -> tuple[bool, str]:
+    """Deterministic recommendation for the one-click deep re-check button after a fast answer."""
+    if _SCOPE_ALL_RE.search(q):
+        scope = "deep_all"
+    elif _SCOPE_90D_RE.search(q):
+        scope = "deep_90d"
+    else:
+        scope = "deep_30d"
+    if capped or len(calls) >= ROUNDS:
+        return True, "deep_90d" if scope == "deep_30d" else scope
+    if _SPAN_HINT_RE.search(q):
+        return True, scope
+    if not srcs or _NOT_FOUND_RE.search(answer or ""):
+        # Only suggest deep re-check when there are actually recorded conversations in the DB.
+        if db.conn().execute("SELECT 1 FROM conversations LIMIT 1").fetchone():
+            return True, "deep_90d" if scope == "deep_30d" else scope
+    return False, scope
+
+
+async def ask(q: str, now: dt.datetime | None = None, on=None, *, mode: str = "fast", on_event=None) -> dict:
     """{answer, sources, calls: the tool calls made, usage: tokens over all rounds}; raises on HTTP errors. An answer
     citing no conversation is asked once more for its citations: the prompt alone left counts uncited (10-05).
     on: a question said to a device, answered short (VOICE) and streamed: awaited with {"delta": text} as the answer
-    comes and {"stage": "searching"} before each round of tools; no second call for citations (it would come late)."""
-    prompt, specs = system(now or dt.datetime.now()), SPECS
+    comes and {"stage": "searching"} before each round of tools; no second call for citations (it would come late).
+    Device voice (on is not None) strictly forbids deep mode at code level."""
+    if mode not in VALID_MODES:
+        raise ValueError(f"invalid mode: {mode!r}")
+    # Code-level hard guard: device voice (VOICE) path never runs deep Map-Reduce mode.
+    if on is not None:
+        mode = "fast"
+    if mode != "fast":
+        from alldayrec import ask_deep
+        return await ask_deep.ask_deep(q, mode=mode, now=now, on_event=on_event)
+
+    prompt, specs = system(now or dt.datetime.now()), [*SPECS, DECISIONS_SPEC]
     if T().memory_capture is True:
-        specs = [*SPECS, MEMORY_SPEC]
+        specs = [*specs, MEMORY_SPEC]
         prompt += MEMORY_GUIDE + (VOICE_STYLE if on else "")
     elif on:
         prompt += VOICE
     msgs = [{"role": "system", "content": prompt}, {"role": "user", "content": q}]
     calls, usage, seen = [], collections.Counter(), set()
+    capped = False
+
     async def delta(text):
-        await on({"delta": text})
-    async def reply(**extra) -> dict:
-        raw = await call(msgs, tools=specs, on_delta=delta if on else None, **extra)
+        if on:
+            await on({"delta": text})
+        elif on_event:
+            await on_event({"type": "delta", "delta": text})
+
+    async def reply(stream: bool = True, **extra) -> dict:
+        cb = delta if (stream and (on or on_event)) else None
+        raw = await call(msgs, tools=specs, on_delta=cb, **extra)
         u = raw.get("usage") or {}
         cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
         if cached is None:
@@ -702,6 +914,7 @@ async def ask(q: str, now: dt.datetime | None = None, on=None) -> dict:
         if cached is not None:
             usage["cached"] = usage.get("cached", 0) + cached
         return raw["choices"][0]["message"]
+
     for i in range(ROUNDS + 1):
         m = await reply(**({"tool_choice": "none"} if i == ROUNDS else {}))
         if not m.get("tool_calls"):
@@ -710,20 +923,35 @@ async def ask(q: str, now: dt.datetime | None = None, on=None) -> dict:
                      **({"reasoning_content": m["reasoning_content"]} if m.get("reasoning_content") else {})})
         if on:
             await on({"stage": "searching"})
+        elif on_event:
+            await on_event({"type": "progress", "stage": "searching", "mode": "fast", "round": i + 1})
         for tc in m["tool_calls"]:
-            out, res = await anyio.to_thread.run_sync(run_tool, tc["function"]["name"], tc["function"]["arguments"], limiter=threads.DB)  # grep scans every row
-            seen |= shown(tc["function"]["name"], res, out)
-            calls.append({"tool": tc["function"]["name"], "args": tc["function"]["arguments"], "chars": len(out)})
+            tname, targs = tc["function"]["name"], tc["function"]["arguments"]
+            out, res = await anyio.to_thread.run_sync(run_tool, tname, targs, limiter=threads.DB)  # grep scans every row
+            seen |= shown(tname, res, out)
+            if _tool_hit_cap(tname, targs, res, out):
+                capped = True
+            calls.append({"tool": tname, "args": targs, "chars": len(out)})
             msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": out})
     answer = m.get("content") or ""
     if not on and not sources(answer):
         msgs += [{"role": "assistant", "content": answer}, {"role": "user", "content": CITE}]
         try:
-            answer = (await reply(tool_choice="none")).get("content") or answer
+            answer = (await reply(stream=False, tool_choice="none")).get("content") or answer
         except Exception as e:  # HTTP errors, timeouts: the answer without citations is still the answer
             log.warning("ask: citations not added: %r", e)
     answer = checked(answer, seen)
-    return {"answer": answer, "sources": sources(answer), "calls": calls, "usage": dict(usage)}
+    srcs = sources(answer)
+    suggest, scope = (False, "deep_30d") if on is not None else _suggest_deep(q, answer, srcs, calls, capped)
+    return {
+        "answer": answer,
+        "sources": srcs,
+        "calls": calls,
+        "usage": dict(usage),
+        "mode": "fast",
+        "suggest_deep": suggest,
+        "suggest_scope": scope,
+    }
 
 
 HEAR_S = 1.5  # a question said to a device: the most its transcript is waited for, from when it is asked
