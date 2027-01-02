@@ -320,24 +320,30 @@ def t_person(name, after="", before="", limit=12, offset=0):
                 break
     page_cs = cs[offset : offset + limit]
     notes = decision_notes(page_cs)
-    recent = []
+    raw_recent = []
     for c in page_cs:
         s = c.get("summary") or {}
         points = next((p.get("points") for p in s.get("people") or [] if p.get("who") == name), [])
-        recent.append(_with_notes({"id": c["id"], "start": clock.local(c["start"])[0][:16], "title": s.get("title"), "points": points}, notes))
+        raw_recent.append(_with_notes({"id": c["id"], "start": clock.local(c["start"])[0][:16], "title": s.get("title"), "points": points}, notes))
     out = {
         "name": name,
         "count": len(all_cs),
         "first": clock.local(all_cs[-1]["start"])[0][:16],
         "last": clock.local(all_cs[0]["start"])[0][:16],
         "offset": offset,
-        "has_more": offset + len(page_cs) < len(cs),
-        "recent": recent,
+        "has_more": False,
+        "recent": [],
         "their_todos": theirs,
         "my_todos_to_them": mine,
     }
     if after or before:
         out["filtered_count"] = len(cs)
+    # Pack recent conversations inside TOOL_CHARS so limit=100 never chops JSON mid-page.
+    base_len = _jlen(out)
+    budget = max(1024, TOOL_CHARS - 256 - base_len)
+    packed_page = _pack_paged(raw_recent, len(cs), offset, budget=budget)
+    out["recent"] = packed_page["items"]
+    out["has_more"] = packed_page["has_more"]
     return out
 
 
@@ -409,9 +415,13 @@ def t_decisions(after="", before="", q="", limit=60, offset=0):
     """Cross-month decisions retrieval from summaries (with optional keyword filter and memory revision/supersession notes)."""
     from alldayrec import episodes
     clock = account_time.clock()
-    cs = db.conversations(clock.boundary(after) if after else "", clock.boundary(before) if before else "")
+    all_cs = db.conversations()
     if episodes.enabled():
-        cs = episodes.fold_day_conversations(cs, include_continuing=True)
+        all_cs = episodes.fold_day_conversations(all_cs, include_continuing=True)
+    # Filter after and before independently: db.conversations(lo, hi) requires both ends when lo is set.
+    lo = clock.boundary(after) if after else ""
+    hi = clock.boundary(before) if before else ""
+    cs = [c for c in all_cs if (not lo or c["start"] >= lo) and (not hi or c["start"] < hi)]
     cs = simultaneous.observations(cs)
     terms = [w.casefold() for w in (q or "").split() if w.strip()]
     offset = max(0, int(offset))

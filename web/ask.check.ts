@@ -2,13 +2,15 @@
 // progress copy (zh/en, zero engineering jargon), answerView metadata, and deep re-check fields.
 import assert from "node:assert/strict";
 import { ApiError, askStream } from "./src/lib/api.ts";
-import { ASK_MODES, answerParts, answerView, formatAskProgress, type AskResult } from "./src/lib/ask.ts";
+import { ASK_MODES, answerParts, answerView, formatAskProgress, sanitizeStreamingPreview, type AskResult } from "./src/lib/ask.ts";
+import { normalizeRoute } from "./src/lib/webPerf.ts";
 import { i18n, t } from "./src/i18n.ts";
 
 assert.deepEqual([...ASK_MODES], ["fast", "deep_30d", "deep_90d", "deep_all"]);
+assert.equal(normalizeRoute("/api/ask/stream"), "/api/ask/stream");
 
-// 1) Progress formatting in zh and en: clean human copy, zero engineering jargon
-const JARGON = /\b(?:map-?reduce|sse|token|shard|superseded|llm|json|rag)\b/i;
+// 1) Progress & partial-result copy in zh and en: clean human copy, zero engineering jargon (EN + ZH)
+const JARGON = /\b(?:map-?reduce|sse|token|shard|superseded|llm|json|rag)\b|分片|切片|令牌|流式事件|取代链/i;
 for (const lang of ["zh", "en"] as const) {
   i18n.global.locale.value = lang;
   const samples = [
@@ -27,6 +29,7 @@ for (const lang of ["zh", "en"] as const) {
     t("timeline.askStopped"),
     t("timeline.deepReask"),
     t("timeline.askPartialNote", { n: 2 }),
+    t("timeline.askPartialIncomplete", { n: 2 }),
   ];
   for (const s of samples) {
     assert.ok(s.length > 0, `empty copy in ${lang}`);
@@ -34,11 +37,23 @@ for (const lang of ["zh", "en"] as const) {
   }
 }
 
+i18n.global.locale.value = "en";
+assert.equal(formatAskProgress({ stage: "reducing" }, "deep_30d", (k, p) => t(k, p ?? {})), "Writing the answer…");
+assert.equal(t("timeline.askPartialNote", { n: 3 }), "Timed out early; answered from what finished (3 talks unread)");
+
 i18n.global.locale.value = "zh";
 assert.equal(
   formatAskProgress({ stage: "screening", scanned: 12, total: 40 }, "deep_30d", (k, p) => t(k, p ?? {})),
   "正在梳理近 30 天记录（已读 12/40 段）…",
 );
+assert.equal(t("timeline.askPartialNote", { n: 3 }), "时间已到，已基于先读完的记录整理（另有 3 段未读完）");
+
+// UX-P2-1: streaming delta preview hides raw [c2026... HH:MM:SS] internal tokens and incomplete trailing '['
+assert.equal(
+  sanitizeStreamingPreview("你决定用方案B [c20261201100000 10:01:00]，后续再验证 [c2026120"),
+  "你决定用方案B，后续再验证",
+);
+assert.equal(sanitizeStreamingPreview("普通括号 [保留说明] 正常显示"), "普通括号 [保留说明] 正常显示");
 
 // 2) askStream SSE parsing: progress -> delta -> done
 function sseResponse(frames: string[]): Response {

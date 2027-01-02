@@ -386,6 +386,9 @@ def _sse_frame(event: str, payload: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+SSE_PING_S = 15.0  # SSE keepalive comment interval to prevent reverse-proxy idle disconnects
+
+
 def _wire_payload(data: dict) -> dict:
     if auth.hide_operator_diagnostics():
         data = tp.managed_view(data)
@@ -464,7 +467,20 @@ async def ask_ai_stream(body: dict, request: Request):
                 tg.start_soon(watch)
                 tg.start_soon(work)
                 async with recv_ch:
-                    async for ev_type, payload in recv_ch:
+                    while True:
+                        item = None
+                        timed_out_ping = False
+                        with anyio.move_on_after(SSE_PING_S) as ping_scope:
+                            try:
+                                item = await recv_ch.receive()
+                            except anyio.EndOfStream:
+                                break
+                        if ping_scope.cancelled_caught:
+                            timed_out_ping = True
+                        if timed_out_ping:
+                            yield ": ping\n\n"
+                            continue
+                        ev_type, payload = item
                         yield _sse_frame(ev_type, payload)
                 tg.cancel_scope.cancel()
         finally:

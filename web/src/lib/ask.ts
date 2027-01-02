@@ -18,7 +18,9 @@ export interface AskMeta {
   total_convs?: number;
   selected?: number;
   extracted?: number;
+  partial_extracted?: number;
   evidence_count?: number;
+  skipped_conversations?: number;
   skipped_shards?: number;
   timed_out?: boolean;
   memory_used?: boolean;
@@ -92,6 +94,15 @@ export function formatAskProgress(
     return tr("timeline.askProgressReduce");
   }
   return tr("timeline.askProgressPrepare");
+}
+
+// Hide raw internal [c2026... HH:MM:SS] citation tokens and trailing incomplete '[' buffers during live delta streaming.
+const INTERNAL_REF_RE = /\s*\[[ce]\d{14}(?:-[A-Za-z0-9_]+)?(?:\s+\d\d:\d\d:\d\d)?\]/g;
+const TRAILING_OPEN_REF_RE = /\s*\[(?:[ce][0-9A-Za-z_:\-\s]*)?$/;
+
+export function sanitizeStreamingPreview(text: string): string {
+  if (!text) return "";
+  return text.replace(INTERNAL_REF_RE, "").replace(TRAILING_OPEN_REF_RE, "");
 }
 
 export function answerParts(reply: Reply | null) {

@@ -46,6 +46,7 @@ import {
   formatAskProgress,
   recallAnswer,
   rememberAnswer,
+  sanitizeStreamingPreview,
   type AskMode,
   type AskProgress,
   type AskResult,
@@ -199,6 +200,12 @@ const SCOPE_LABEL_KEY: Record<AskMode, string> = {
 const askProgressText = computed(() =>
   formatAskProgress(askProgress.value, activeAskMode.value, (k, params) => t(k, params ?? {})),
 );
+const streamingPreview = computed(() => sanitizeStreamingPreview(streamingText.value));
+const askPartialNote = computed(() => {
+  const n = reply.value?.meta?.skipped_conversations ?? 0;
+  if (n <= 0) return "";
+  return t(reply.value?.meta?.timed_out ? "timeline.askPartialNote" : "timeline.askPartialIncomplete", { n });
+});
 const askMetaStats = computed(() => {
   if (asking.value || !reply.value) return "";
   const r = reply.value;
@@ -214,7 +221,7 @@ const askMetaStats = computed(() => {
   }
   return " · " + t("timeline.askStats", { n: r.count, s: r.secs }, r.count);
 });
-async function askAI(text: string, modeOverride?: AskMode) {
+async function askAI(text: string, modeOverride?: AskMode, opts?: { keepReply?: boolean }) {
   checkAccount();
   abortAskInFlight();
   const mode = modeOverride ?? askScope.value;
@@ -228,7 +235,8 @@ async function askAI(text: string, modeOverride?: AskMode) {
   streamingText.value = "";
   askErr.value = "";
   askErrTitle.value = "";
-  reply.value = null;
+  // UX-P1-2: keep the prior fast answer intact during one-click deep re-check so stop/error restores it cleanly.
+  if (!opts?.keepReply) reply.value = null;
   question.value = text;
   const t0 = Date.now();
   try {
@@ -237,7 +245,10 @@ async function askAI(text: string, modeOverride?: AskMode) {
       {
         signal: ac.signal,
         onProgress(ev) {
-          if (my === asked) askProgress.value = ev as AskProgress;
+          if (my !== asked) return;
+          askProgress.value = ev as AskProgress;
+          // UX-P2-1: discard any pre-tool filler text before tool search rounds begin.
+          if (ev.stage === "searching") streamingText.value = "";
         },
         onDelta(piece) {
           if (my === asked) streamingText.value += piece;
@@ -264,7 +275,7 @@ function reaskDeep() {
     reply.value?.suggestScope && reply.value.suggestScope !== "fast"
       ? reply.value.suggestScope
       : "deep_90d";
-  void askAI(question.value, nextScope);
+  void askAI(question.value, nextScope, { keepReply: true });
   void nextTick(() => askCard.value?.scrollIntoView({ block: "start" }));
 }
 const answer = computed(() => answerParts(reply.value));
@@ -777,35 +788,35 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
               {{ t("timeline.askStop") }}
             </button>
           </div>
-          <div v-if="streamingText" class="answer streaming">{{ streamingText }}</div>
+          <div v-if="streamingPreview" class="answer streaming">{{ streamingPreview }}</div>
         </div>
-        <div v-else-if="askStopped && !reply && !askErr" class="muted">
-          {{ t("timeline.askStopped") }}
-        </div>
-        <div v-else-if="askErr" class="bad" :title="askErrTitle">{{ askErr }}</div>
-        <div v-else class="answer">
-          <div v-if="reply?.memory" class="muted">{{ t("memory.searched") }}</div>
-          <template v-for="(p, i) in answer" :key="i"
-            ><RouterLink
-              v-if="p.s"
-              :to="{
-                path: convPath(p.s.id, p.s.kind),
-                query: p.s.at ? { tab: 'transcript', at: p.s.at } : {},
-              }"
-              :title="p.s.title ?? ''"
-              >{{ localStamp(p.s.at ?? p.s.start).slice(5, p.s.at ? 19 : 16) }}</RouterLink
-            ><template v-else>{{ p.t }}</template></template
-          >
-        </div>
-        <p v-if="!asking && reply?.meta?.timed_out && (reply.meta.skipped_shards ?? 0) > 0" class="muted ask-partial">
-          {{ t("timeline.askPartialNote", { n: reply.meta.skipped_shards }) }}
-        </p>
-        <div v-if="!asking && !askErr && reply?.suggestDeep && reply.mode === 'fast'" class="ask-reask-row">
-          <button type="button" class="btn ask-reask" @click="reaskDeep">
-            <Icon name="sparkles" :size="15" />
-            {{ t("timeline.deepReask") }}
-          </button>
-        </div>
+        <template v-else>
+          <div v-if="askErr" class="bad" :title="askErrTitle">{{ askErr }}</div>
+          <div v-else-if="askStopped" class="muted ask-stopped-note">
+            {{ t("timeline.askStopped") }}
+          </div>
+          <div v-if="reply" class="answer">
+            <div v-if="reply.memory" class="muted">{{ t("memory.searched") }}</div>
+            <template v-for="(p, i) in answer" :key="i"
+              ><RouterLink
+                v-if="p.s"
+                :to="{
+                  path: convPath(p.s.id, p.s.kind),
+                  query: p.s.at ? { tab: 'transcript', at: p.s.at } : {},
+                }"
+                :title="p.s.title ?? ''"
+                >{{ localStamp(p.s.at ?? p.s.start).slice(5, p.s.at ? 19 : 16) }}</RouterLink
+              ><template v-else>{{ p.t }}</template></template
+            >
+          </div>
+          <p v-if="askPartialNote" class="muted ask-partial">{{ askPartialNote }}</p>
+          <div v-if="reply?.suggestDeep && reply.mode === 'fast'" class="ask-reask-row">
+            <button type="button" class="btn ask-reask" @click="reaskDeep">
+              <Icon name="sparkles" :size="15" />
+              {{ t("timeline.deepReask") }}
+            </button>
+          </div>
+        </template>
         <a
           v-if="reportTo && reply && !asking && !askErr"
           class="report"
@@ -1057,6 +1068,10 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
 }
 .ask-partial {
   margin: var(--space-2) 0 0;
+  font-size: var(--fs-xs);
+}
+.ask-stopped-note {
+  margin: 0 0 var(--space-2);
   font-size: var(--fs-xs);
 }
 .ask-reask-row {

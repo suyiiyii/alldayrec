@@ -143,6 +143,24 @@ def test_p0_t_person_pagination_and_date_filter(tmp_path):
     assert july["count"] == 25 and july["filtered_count"] == 8
     assert all(x["start"].startswith("2026-07") for x in july["recent"])
 
+    # P2-2: large limit with verbose points packs under TOOL_CHARS without chopping JSON
+    long_base = dt.datetime(2026, 6, 1, 9, 0, 0)
+    for i in range(25):
+        day = long_base + dt.timedelta(days=i)
+        cid = "c" + day.strftime("%Y%m%d%H%M%S")
+        _seed_conv(
+            cid,
+            day.isoformat(timespec="milliseconds"),
+            (day + dt.timedelta(minutes=5)).isoformat(timespec="milliseconds"),
+            [(day.isoformat(timespec="milliseconds"), "大话王", "长篇大论")],
+            participants=["我", "大话王"],
+            summ={"title": f"长会 #{i}", "summary": "长", "people": [{"who": "大话王", "points": ["非常详细的要点内容" * 80]}]},
+        )
+    packed = ask.t_person("大话王", limit=100, offset=0)
+    serialized = json.dumps(packed, ensure_ascii=False)
+    assert len(serialized) <= ask.TOOL_CHARS
+    assert packed["has_more"] is True and len(packed["recent"]) < 25
+
 
 def test_p0_cross_month_decisions_and_fixed_shared_specs(tmp_path):
     t = tenant.Tenant("dec", "", tmp_path, tmp_path, memory_capture=True)
@@ -175,6 +193,12 @@ def test_p0_cross_month_decisions_and_fixed_shared_specs(tmp_path):
         # Keyword filter + run_tool
         out, filtered = ask.run_tool("decisions", json.dumps({"q": "方案乙"}))
         assert filtered["total"] == 1 and "方案乙" in out
+
+        # P1-3: single-ended date filtering (after-only and before-only must both work accurately)
+        only_after = ask.t_decisions(after="2026-08-01")
+        assert [x["id"] for x in only_after["items"]] == ["c20260910100000"]
+        only_before = ask.t_decisions(before="2026-08-01")
+        assert [x["id"] for x in only_before["items"]] == ["c20260710100000"]
     finally:
         tenant.current.reset(h)
 
@@ -427,17 +451,18 @@ def test_deep_ask_four_level_citations_media_filter_same_second_and_simultaneous
                     "usage": {"prompt_tokens": 100, "completion_tokens": 30},
                 }
             # Map-Extract: verify Level 1 (ONLY [#1..#N], NO conv_id, NO HH:MM:SS)
+            # AND P2-1: media_spans/broadcast_spans lines are NEVER fed into map_extract text!
             extract_prompts.append(user_p)
             assert cid1 not in user_p
             assert "10:01:00" not in user_p
             assert "[#2]" in user_p
+            assert "最贵的付费订阅套餐" not in user_p
+            assert "地铁广播提示下一站" not in user_p
             return {
                 "choices": [{"message": {"content": "```json\n" + json.dumps({
                     "findings": [
                         {"text": "决定先用路线B做受控并发，暂不建向量索引", "line_ids": [2], "basis": "explicit", "speaker": "我"},
                         {"text": "伪造行号结论", "line_ids": [999], "basis": "explicit", "speaker": "我"},
-                        {"text": "外放视频里说买付费套餐", "line_ids": [3], "basis": "explicit", "speaker": "我"},
-                        {"text": "广播提示下一站", "line_ids": [4], "basis": "explicit", "speaker": "S1"},
                     ]
                 }, ensure_ascii=False) + "\n```"}}],
                 "usage": {"prompt_tokens": 200, "completion_tokens": 60},
@@ -445,8 +470,6 @@ def test_deep_ask_four_level_citations_media_filter_same_second_and_simultaneous
         # Reduce call: root model cites verified [cid1 10:01:00] AND tries to hallucinate [cid1 10:59:59]
         user_p = msgs[1]["content"]
         assert "伪造行号结论" not in user_p
-        assert "外放视频里说买付费套餐" not in user_p
-        assert "广播提示下一站" not in user_p
         assert f"[{cid1} 10:01:00]" in user_p
         ans = f"你决定先用路线B做受控并发 [{cid1} 10:01:00]，另有一条编造时间 [{cid1} 10:59:59]。"
         if on_delta:
@@ -537,8 +560,218 @@ def test_deep_ask_timeout_early_exit_partial_reduce_and_concurrency_cap(tmp_path
     assert max_active <= 2, f"concurrency exceeded cap: {max_active}"
     assert slow_cancelled is True, "timed-out shard must be cancelled cleanly"
     assert r["meta"]["timed_out"] is True
-    assert r["meta"]["skipped_shards"] >= 1
-    assert str(r["meta"]["skipped_shards"]) in r["answer"]
+    assert r["meta"]["skipped_conversations"] >= 1
+    assert r["meta"]["scanned"] < r["meta"]["total_convs"]
+    assert "分片" not in r["answer"]
+
+
+def test_p1_1_all_shards_timeout_under_concurrency_and_all_shards_error(tmp_path, monkeypatch):
+    """P1-1 regression tests:
+    (1) shards <= concurrency and ALL time out -> skipped_conversations == total_convs, scanned == 0 (never reported done).
+    (2) ALL Stage-1 sub-calls error or return unparseable JSON -> explicit error instead of 'nothing found'."""
+    db.open_db(tmp_path / "p1_1.db")
+    ask_deep.clear_catalog_cache()
+    base = dt.datetime(2026, 11, 1, 9, 0, 0)
+    for i in range(4):
+        st = base + dt.timedelta(days=i)
+        cid = "c" + st.strftime("%Y%m%d%H%M%S")
+        _seed_conv(
+            cid, st.isoformat(timespec="milliseconds"),
+            (st + dt.timedelta(minutes=5)).isoformat(timespec="milliseconds"),
+            [(st.isoformat(timespec="milliseconds"), "我", f"第 {i} 天讨论")],
+            summ={"title": f"讨论 {i}", "summary": f"概要 {i}"},
+        )
+
+    # Case 1: 2 shards <= concurrency=8, ALL time out
+    async def all_hang(msgs, **kw):
+        await anyio.sleep(10)
+        return {"choices": [{"message": {"content": '{"relevant": []}'}}]}
+
+    monkeypatch.setattr(model_client, "call", all_hang)
+    r_to = anyio.run(lambda: ask_deep.ask_deep(
+        "梳理讨论", mode="deep_30d", now=dt.datetime(2026, 11, 10, 12),
+        concurrency=8, timeout_s=0.12, max_shard_chars=200,
+    ))
+    assert r_to["meta"]["timed_out"] is True
+    assert r_to["meta"]["scanned"] == 0
+    assert r_to["meta"]["skipped_conversations"] == 4
+    assert "分片" not in r_to["answer"]
+
+    # Case 2a: ALL Stage-1 sub-calls raise errors -> must raise RuntimeError, NEVER return 'nothing found'
+    async def all_boom(msgs, **kw):
+        raise RuntimeError("upstream 500")
+
+    monkeypatch.setattr(model_client, "call", all_boom)
+    with pytest.raises(RuntimeError, match="screening failed"):
+        anyio.run(lambda: ask_deep.ask_deep(
+            "梳理讨论", mode="deep_30d", now=dt.datetime(2026, 11, 10, 12), max_shard_chars=200,
+        ))
+
+    # Case 2b: ALL Stage-1 sub-calls return garbage non-JSON -> must raise RuntimeError
+    async def all_garbage(msgs, **kw):
+        return {"choices": [{"message": {"content": "sorry I cannot parse that"}}]}
+
+    monkeypatch.setattr(model_client, "call", all_garbage)
+    with pytest.raises(RuntimeError, match="screening failed"):
+        anyio.run(lambda: ask_deep.ask_deep(
+            "梳理讨论", mode="deep_30d", now=dt.datetime(2026, 11, 10, 12), max_shard_chars=200,
+        ))
+
+    # Case 2c: Partial Stage-1 error (1 shard succeeds, 1 shard errors, NOT timed_out) -> skipped_conversations > 0
+    call_n = 0
+    async def half_fail(msgs, kind="ask", **kw):
+        nonlocal call_n
+        if kind == "ask_sub":
+            call_n += 1
+            if call_n == 1:
+                raise RuntimeError("transient shard failure")
+            return {"choices": [{"message": {"content": '{"relevant": []}'}}]}
+        return {"choices": [{"message": {"content": "已整理部分记录。"}}]}
+
+    monkeypatch.setattr(model_client, "call", half_fail)
+    r_part = anyio.run(lambda: ask_deep.ask_deep(
+        "梳理讨论", mode="deep_30d", now=dt.datetime(2026, 11, 10, 12), max_shard_chars=160,
+    ))
+    assert r_part["meta"]["timed_out"] is False
+    assert r_part["meta"]["skipped_conversations"] > 0
+    assert r_part["meta"]["scanned"] < r_part["meta"]["total_convs"]
+
+
+def test_p1_2_screen_truncated_json_salvage_and_no_reason_field(tmp_path, monkeypatch):
+    """P1-2: truncated Map-Screen JSON recovers all complete closed entries instead of discarding the shard."""
+    assert '"reason"' not in ask_deep._SCREEN_SYSTEM
+    truncated = '{"relevant": [{"id": "c20261101090000", "score": 3}, {"id": "c20261102090000", "score": 2}, {"id": "c20261103'
+    recovered = ask_deep._parse_screen_items(truncated)
+    assert recovered == [{"id": "c20261101090000", "score": 3}, {"id": "c20261102090000", "score": 2}]
+    assert ask_deep._parse_screen_items("not json at all") is None
+
+    db.open_db(tmp_path / "p1_2.db")
+    ask_deep.clear_catalog_cache()
+    _seed_conv(
+        "c20261101090000", "2026-11-01T09:00:00.000", "2026-11-01T09:10:00.000",
+        [("2026-11-01T09:01:00.000", "我", "讨论方案一")],
+        summ={"title": "方案一", "summary": "讨论方案一"},
+    )
+    _seed_conv(
+        "c20261102090000", "2026-11-02T09:00:00.000", "2026-11-02T09:10:00.000",
+        [("2026-11-02T09:01:00.000", "我", "讨论方案二")],
+        summ={"title": "方案二", "summary": "讨论方案二"},
+    )
+
+    async def fake_llm(msgs, kind="ask", **kw):
+        if kind == "ask_sub":
+            if "目录筛选器" in msgs[0]["content"]:
+                return {"choices": [{"message": {"content": truncated}}]}
+            return {"choices": [{"message": {"content": '{"findings": [{"text": "讨论了方案", "line_ids": [1], "basis": "explicit", "speaker": "我"}]}'}}]}
+        return {"choices": [{"message": {"content": "方案一 [c20261101090000 09:01:00] 与方案二 [c20261102090000 09:01:00]。"}}]}
+
+    monkeypatch.setattr(model_client, "call", fake_llm)
+    r = anyio.run(lambda: ask_deep.ask_deep("方案讨论", mode="deep_30d", now=dt.datetime(2026, 11, 5, 12)))
+    assert r["meta"]["selected"] == 2 and r["meta"]["extracted"] == 2 and r["meta"]["skipped_conversations"] == 0
+
+
+def test_p1_4_round_robin_chunk_allocation_protects_recent_and_reports_partial(tmp_path, monkeypatch):
+    """P1-4: an early long conversation cannot starve newer conversations out of the extract chunk budget,
+    and a partially-read long conversation is counted in partial_extracted & skipped_conversations."""
+    db.open_db(tmp_path / "p1_4.db")
+    ask_deep.clear_catalog_cache()
+
+    # Early long conversation (will split into 4 chunks at extract_chunk_chars=300)
+    old_cid = "c20261001090000"
+    t0 = dt.datetime(2026, 10, 1, 9, 0, 0)
+    old_rows = [
+        ((t0 + dt.timedelta(seconds=i * 5)).isoformat(timespec="milliseconds"), "我", f"早期长会第 {i:02d} 句详细记录内容说明情况")
+        for i in range(40)
+    ]
+    _seed_conv(
+        old_cid, old_rows[0][0], (t0 + dt.timedelta(minutes=10)).isoformat(timespec="milliseconds"), old_rows,
+        summ={"title": "早期超长会议", "summary": "讨论核心主题"},
+    )
+    # Two newer short conversations (1 chunk each)
+    mid_cid = "c20261110090000"
+    new_cid = "c20261120090000"
+    _seed_conv(
+        mid_cid, "2026-11-10T09:00:00.000", "2026-11-10T09:05:00.000",
+        [("2026-11-10T09:01:00.000", "我", "中期短会结论")],
+        summ={"title": "中期短会", "summary": "中期结论"},
+    )
+    _seed_conv(
+        new_cid, "2026-11-20T09:00:00.000", "2026-11-20T09:05:00.000",
+        [("2026-11-20T09:01:00.000", "我", "最新短会最终决定")],
+        summ={"title": "最新短会", "summary": "最新决定"},
+    )
+
+    extracted_order: list[str] = []
+
+    async def fake_llm(msgs, kind="ask", **kw):
+        if kind == "ask_sub":
+            if "目录筛选器" in msgs[0]["content"]:
+                return {"choices": [{"message": {"content": json.dumps({
+                    "relevant": [
+                        {"id": old_cid, "score": 3},
+                        {"id": mid_cid, "score": 3},
+                        {"id": new_cid, "score": 3},
+                    ]
+                })}}]}
+            first_line = msgs[1]["content"].splitlines()[1]
+            extracted_order.append(first_line)
+            return {"choices": [{"message": {"content": '{"findings": [{"text": "记录要点", "line_ids": [1], "basis": "explicit", "speaker": "我"}]}'}}]}
+        return {"choices": [{"message": {"content": f"最新决定 [{new_cid} 09:01:00]。"}}]}
+
+    monkeypatch.setattr(model_client, "call", fake_llm)
+    # Budget of 4 chunks: round-robin gives 1 chunk to new_cid, mid_cid, old_cid, plus 2nd chunk to old_cid.
+    r = anyio.run(lambda: ask_deep.ask_deep(
+        "最终决定是什么", mode="deep_90d", now=dt.datetime(2026, 11, 25, 12),
+        concurrency=1, max_extract_chunks=4, extract_chunk_chars=300,
+    ))
+    assert any("最新短会" in ln for ln in extracted_order), f"newest conv was starved: {extracted_order}"
+    assert any("中期短会" in ln for ln in extracted_order), f"mid conv was starved: {extracted_order}"
+    assert r["meta"]["extracted"] == 2  # only the 2 short convs were fully read!
+    assert r["meta"]["partial_extracted"] == 1  # early long conv was only partially read
+    assert r["meta"]["skipped_conversations"] == 1
+
+
+def test_p2_1_verify_findings_rejects_mixed_live_and_media_line_ids(tmp_path):
+    """P2-1: if a finding cites both a live line and a media/broadcast line, drop the entire finding."""
+    db.open_db(tmp_path / "p2_1.db")
+    clock = ask_deep.account_time.clock()
+    chunk = {
+        "conv_id": "c20261101100000",
+        "title": "混合测试",
+        "line_map": {
+            1: ({"id": "s1", "start": "2026-11-01T10:01:00.000", "speaker": "我", "text": "我在听这个视频"}, None),
+            2: ({"id": "s2", "start": "2026-11-01T10:01:05.000", "speaker": "我", "text": "视频里说要买高价会员"}, "media"),
+        },
+    }
+    res = ask_deep._verify_findings(
+        chunk,
+        {"findings": [
+            {"text": "混引外放句当成自己决定", "line_ids": [1, 2], "basis": "explicit", "speaker": "我"},
+            {"text": "纯现场句", "line_ids": [1], "basis": "explicit", "speaker": "我"},
+        ]},
+        clock,
+    )
+    assert len(res) == 1 and res[0]["text"] == "纯现场句"
+
+
+def test_p2_8_sse_stream_emits_keepalive_ping_during_silent_wait(tmp_path, monkeypatch):
+    """P2-8: POST /api/ask/stream emits `: ping` SSE comment frames when waiting longer than SSE_PING_S."""
+    t = tenant.Tenant("ping", "ping-tok", tmp_path, tmp_path)
+    tenant.call(t, db.init)
+    monkeypatch.setattr(core, "TENANTS", [t])
+    monkeypatch.setattr(routes_api, "SSE_PING_S", 0.04)
+
+    async def slow_fast_ask(q, **kw):
+        await anyio.sleep(0.12)
+        return {"answer": "完成", "sources": [], "calls": [], "usage": {}, "mode": "fast", "suggest_deep": False, "suggest_scope": "deep_30d"}
+
+    monkeypatch.setattr(routes_api.ask, "ask", slow_fast_ask)
+    client = TestClient(server.app)
+    resp = client.post("/api/ask/stream", headers={"Authorization": "Bearer ping-tok"}, json={"q": "慢查询", "mode": "fast"})
+    assert resp.status_code == 200
+    assert ": ping\n\n" in resp.text
+    evs = _parse_sse(resp.text)
+    assert evs[-1][0] == "done" and evs[-1][1]["answer"] == "完成"
 
 
 @pytest.mark.parametrize("mem_enabled", [False, True])
