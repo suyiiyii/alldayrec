@@ -50,6 +50,7 @@ for (const lang of ["zh", "en"] as const) {
 i18n.global.locale.value = "en";
 assert.equal(formatAskProgress({ stage: "reducing" }, "deep_30d", (k, p) => t(k, p ?? {})), "Writing the answer…");
 assert.equal(t("timeline.askPartialNote", { n: 3 }), "Timed out early; answered from what finished (3 talks unread)");
+assert.equal(t("timeline.askAgain"), "Ask another question");
 
 i18n.global.locale.value = "zh";
 assert.equal(
@@ -57,6 +58,7 @@ assert.equal(
   "正在梳理近 30 天记录（已读 12/40 段）…",
 );
 assert.equal(t("timeline.askPartialNote", { n: 3 }), "时间已到，已基于先读完的记录整理（另有 3 段未读完）");
+assert.equal(t("timeline.askAgain"), "再问一个");
 
 // UX-P2-1: streaming delta preview hides raw [c2026... HH:MM:SS] internal tokens and incomplete trailing '['
 assert.equal(

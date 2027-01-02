@@ -1396,3 +1396,149 @@ def test_wave_d3_deep_known_speaker_focus_balanced_sampling_and_reduce_fusion(tm
     ))
     assert r_plain["meta"]["matched_speakers"] == []
     assert "已知说话人" not in reduce_prompts[0]
+
+
+def test_wave_d3_r2_person_seed_skipped_conversations_dedup_and_interleave(tmp_path, monkeypatch):
+    """R2 P1-1: When person screening shard fails while another shard succeeds, seed person conversations
+    must be deduplicated by conv ID when computing skipped_conversations (0 if all extracted, 1 per
+    actually unread conv, never double-counted). Also verifies newest/earliest/middle shard interleaving."""
+    assert ask_deep._interleave_shards([[0], [1], [2], [3], [4]]) == [[0], [4], [2], [1], [3]]
+
+    db.open_db(tmp_path / "p1_1_seed_dedup.db")
+    ask_deep.clear_catalog_cache()
+    base = dt.datetime(2026, 10, 1, 10, 0, 0)
+    person_cids = []
+    for i in range(3):
+        st = base + dt.timedelta(days=i * 15)
+        cid = "c" + st.strftime("%Y%m%d%H%M%S")
+        person_cids.append(cid)
+        _seed_conv(
+            cid, st.isoformat(timespec="milliseconds"),
+            (st + dt.timedelta(minutes=5)).isoformat(timespec="milliseconds"),
+            [(st.isoformat(timespec="milliseconds"), "陈工", f"和陈工第 {i} 次评审电路")],
+            participants=["我", "陈工"],
+            summ={"title": f"陈工评审 {i}", "summary": f"电路评审 {i}"},
+        )
+    # Two unrelated conversations in a separate shard that succeeds
+    for j in range(2):
+        st = base + dt.timedelta(days=40 + j)
+        cid = "c" + st.strftime("%Y%m%d%H%M%S")
+        _seed_conv(
+            cid, st.isoformat(timespec="milliseconds"),
+            (st + dt.timedelta(minutes=5)).isoformat(timespec="milliseconds"),
+            [(st.isoformat(timespec="milliseconds"), "S1", f"日常记录 {j}")],
+            participants=["我", "S1"],
+            summ={"title": f"日常 {j}", "summary": f"无关内容 {j}"},
+        )
+
+    now = dt.datetime(2026, 11, 20, 12)
+
+    # Case A: Person shard fails, other shard succeeds; all 3 person seeds extract cleanly -> skipped_conversations == 0
+    async def fail_person_shard_all_extract(msgs, kind="ask", **extra):
+        if kind == "ask_sub":
+            user_p = msgs[1]["content"]
+            if "目录筛选器" in msgs[0]["content"]:
+                if any(cid in user_p for cid in person_cids):
+                    raise RuntimeError("person shard transient failure")
+                return {"choices": [{"message": {"content": '{"relevant": []}'}}]}
+            return {"choices": [{"message": {"content": '{"findings": [{"text": "电路评审结论", "line_ids": [1], "basis": "explicit", "speaker": "陈工"}]}'}}]}
+        return {"choices": [{"message": {"content": f"三次评审均已完成 [{person_cids[0]} 10:00:00]。"}}]}
+
+    monkeypatch.setattr(model_client, "call", fail_person_shard_all_extract)
+    r_all = anyio.run(lambda: ask_deep.ask_deep("我和陈工评审过哪些电路？", mode="deep_all", now=now))
+    assert r_all["meta"]["extracted"] == 3
+    assert r_all["meta"]["skipped_conversations"] == 0, f"expected 0 unread when all seeds extracted, got {r_all['meta']}"
+
+    # Case B: Same setup, but 1 of the 3 person seeds fails extraction -> skipped_conversations == 1 (never 2 or 3!)
+    async def fail_person_shard_one_extract_fails(msgs, kind="ask", **extra):
+        if kind == "ask_sub":
+            user_p = msgs[1]["content"]
+            if "目录筛选器" in msgs[0]["content"]:
+                if any(cid in user_p for cid in person_cids):
+                    raise RuntimeError("person shard transient failure")
+                return {"choices": [{"message": {"content": '{"relevant": []}'}}]}
+            if "陈工评审 1" in user_p:
+                raise RuntimeError("extract failure on seed 1")
+            return {"choices": [{"message": {"content": '{"findings": [{"text": "电路评审结论", "line_ids": [1], "basis": "explicit", "speaker": "陈工"}]}'}}]}
+        return {"choices": [{"message": {"content": f"部分评审结果 [{person_cids[0]} 10:00:00]。"}}]}
+
+    monkeypatch.setattr(model_client, "call", fail_person_shard_one_extract_fails)
+    r_part = anyio.run(lambda: ask_deep.ask_deep("我和陈工评审过哪些电路？", mode="deep_all", now=now))
+    assert r_part["meta"]["extracted"] == 2
+    assert r_part["meta"]["skipped_conversations"] == 1, f"expected exact 1 unread seed, got {r_part['meta']}"
+
+
+def test_wave_d3_r2_dsml_filler_triggers_fallback_reverse_pack_and_voice_degrade(tmp_path, monkeypatch):
+    """R2 P1-2: Pre-DSML filler without citations triggers plain-text fallback; fallback packs newest
+    tool results first under 24k budget; if fallback fails, cleaned prose is kept; voice degraded copy
+    never mentions deep search."""
+    db.open_db(tmp_path / "dsml_r2.db")
+    cid = "c20261110100000"
+    _seed_conv(
+        cid, "2026-11-10T10:00:00.000", "2026-11-10T10:10:00.000",
+        [("2026-11-10T10:01:00.000", "我", "最终决定把采样率定为 16kHz")],
+        summ={"title": "采样率讨论", "summary": "确定采样率 16kHz"},
+    )
+    now = dt.datetime(2026, 11, 12, 12)
+    tool_round = {"tool_calls": [{"id": "t1", "type": "function", "function": {"name": "search", "arguments": '{"q": "采样率"}'}}]}
+
+    # Reverse-pack check: newer precise tool outputs survive 24k budget even when early rounds are huge
+    huge_old = "旧结果噪声" * 6000
+    newest_hit = "最新精准命中：采样率 16kHz"
+    fb_msgs = ask._plain_fallback_msgs("sys", "采样率", [("search", '{"q":"a"}', huge_old), ("grep", '{"q":"16k"}', newest_hit)])
+    assert newest_hit in fb_msgs[1]["content"]
+
+    # Case 1: Filler text before DSML (no citations) -> triggers tool-free fallback and returns real answer
+    call_idx = 0
+    fallback_triggered = False
+
+    async def fake_filler_dsml(msgs, timeout=120, on_delta=None, **extra):
+        nonlocal call_idx, fallback_triggered
+        idx = call_idx
+        call_idx += 1
+        if idx < ask.ROUNDS:
+            return {"choices": [{"message": tool_round}]}
+        if idx == ask.ROUNDS:
+            return {"choices": [{"message": {"content": '让我再查一下具体内容。<||DSML||calls><||DSML||invoke name="grep">{"q":"采样率"}</||DSML||invoke></||DSML||calls>'}}]}
+        fallback_triggered = True
+        assert "tools" not in extra and all(m.get("role") != "tool" for m in msgs)
+        return {"choices": [{"message": {"content": f"最终决定采用 16kHz 采样率 [{cid}]。"}}]}
+
+    monkeypatch.setattr(model_client, "call", fake_filler_dsml)
+    r = anyio.run(lambda: ask.ask("采样率最终定多少？", now))
+    assert fallback_triggered is True
+    assert "DSML" not in r["answer"] and "让我再查一下" not in r["answer"]
+    assert f"16kHz 采样率 [{cid}]" in r["answer"]
+
+    # Case 2: Filler + DSML where fallback fails -> keeps cleaned non-empty answer with zero DSML
+    call_idx = 0
+    async def fake_filler_fallback_fail(msgs, timeout=120, **extra):
+        nonlocal call_idx
+        idx = call_idx
+        call_idx += 1
+        if idx < ask.ROUNDS:
+            return {"choices": [{"message": tool_round}]}
+        if idx == ask.ROUNDS:
+            return {"choices": [{"message": {"content": "当时讨论过采样率方案。<||DSML||calls>broken"}}]}
+        raise RuntimeError("fallback transient error")
+
+    monkeypatch.setattr(model_client, "call", fake_filler_fallback_fail)
+    r_keep = anyio.run(lambda: ask.ask("采样率？", now))
+    assert r_keep["answer"] == "当时讨论过采样率方案。"
+
+    # Case 3: Voice path (on is not None) pure DSML degradation omits "切换深度查询"
+    call_idx = 0
+    async def fake_voice_always_dsml(msgs, timeout=120, **extra):
+        nonlocal call_idx
+        idx = call_idx
+        call_idx += 1
+        if idx < ask.ROUNDS:
+            return {"choices": [{"message": tool_round}]}
+        return {"choices": [{"message": {"content": "<||DSML||calls>only_dsml"}}]}
+
+    monkeypatch.setattr(model_client, "call", fake_voice_always_dsml)
+    async def voice_cb(ev):
+        pass
+    r_voice = anyio.run(lambda: ask.ask("采样率？", now, on=voice_cb))
+    assert r_voice["answer"] == "这次没整理好，请再问一次。"
+    assert "深度" not in r_voice["answer"] and "DSML" not in r_voice["answer"]

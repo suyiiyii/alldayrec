@@ -300,6 +300,24 @@ def _shard_catalog(entries: list[dict], max_chars: int = MAX_SHARD_CHARS, *, max
     return shards
 
 
+def _interleave_shards(shards: list[list[dict]]) -> list[list[dict]]:
+    """Order shards as newest, earliest, middle, then remaining outward so a 55% Stage-1 cap still covers early/mid/recent."""
+    n = len(shards)
+    if n <= 2:
+        return shards
+    mid = n // 2
+    order = [0, n - 1, mid]
+    lo, hi = 1, n - 2
+    while lo <= hi:
+        if lo != mid:
+            order.append(lo)
+        if hi != lo and hi != mid:
+            order.append(hi)
+        lo += 1
+        hi -= 1
+    return [shards[i] for i in order]
+
+
 def _select_diverse_candidates(hits: list[dict], max_candidates: int = MAX_CANDIDATES) -> list[dict]:
     """Select top candidates with cross-month diversity, ordered by relevance DESC then recency DESC."""
     if len(hits) <= max_candidates:
@@ -1003,8 +1021,11 @@ async def ask_deep(
         person_entries = [e for e in catalog if set(e["conv"].get("participants") or []) & person_label_union]
         person_id_set = {e["id"] for e in person_entries}
         other_entries = [e for e in catalog if e["id"] not in person_id_set]
-        # Bound person shards to <=12 items each so MAX_SCREEN_PER_SHARD=15 never truncates early history of a frequent speaker.
-        person_shards = _shard_catalog(person_entries, max_chars=max_shard_chars, max_items=min(12, MAX_SCREEN_PER_SHARD))
+        # Bound person shards to <=12 items each so MAX_SCREEN_PER_SHARD=15 never truncates early history of a frequent speaker,
+        # and interleave newest/earliest/middle shards so a 55% Stage-1 cap still spans the full timeline.
+        person_shards = _interleave_shards(
+            _shard_catalog(person_entries, max_chars=max_shard_chars, max_items=min(12, MAX_SCREEN_PER_SHARD))
+        )
         shards = person_shards + _shard_catalog(other_entries, max_chars=max_shard_chars)
     else:
         shards = _shard_catalog(catalog, max_chars=max_shard_chars)
@@ -1025,6 +1046,7 @@ async def ask_deep(
     sem = anyio.Semaphore(conc)
     by_id = {e["id"]: e for e in catalog}
     screen_hits: dict[str, dict] = {}
+    screened_cids: set[str] = set()
     scanned = 0
     done_shards = 0
     succeeded_shards = 0
@@ -1071,7 +1093,8 @@ async def ask_deep(
                     succeeded = True
                     succeeded_shards += 1
                     done_shards += 1
-                    scanned += len(shard)
+                    screened_cids.update(valid_ids)
+                    scanned = len(screened_cids)
                 else:
                     failed_screen += 1
             except cancelled_exc:
@@ -1100,7 +1123,7 @@ async def ask_deep(
     if screen_scope.cancelled_caught:
         timed_out = True
 
-    unscreened_convs = max(0, total_convs - scanned)
+    unscreened_cids = set(by_id.keys()) - screened_cids
     skipped_screen = max(0, len(shards) - succeeded_shards)
 
     # P1-1: if ALL Stage-1 shards failed or timed out with zero completed scans, surface an explicit error
@@ -1129,8 +1152,9 @@ async def ask_deep(
     else:
         candidates = _select_diverse_candidates(list(screen_hits.values()), max_candidates=MAX_CANDIDATES)
     candidate_entries = [h["entry"] for h in candidates]
-    selected_hit_ids = {h["id"] for h in candidates if h["id"] in screen_hits}
-    truncated_candidates = max(0, len(screen_hits) - len(selected_hit_ids))
+    selected_cids = {h["id"] for h in candidates}
+    truncated_cids = set(screen_hits.keys()) - selected_cids
+    truncated_candidates = len(truncated_cids)
 
     # Stage 2 (P1-4): Load chunks per candidate and allocate up to max_extract_chunks round-robin
     # in priority order (relevance DESC, recency DESC) so an early long talk cannot starve recent ones.
@@ -1242,13 +1266,17 @@ async def ask_deep(
     fully_extracted_cids = _fully_extracted()
     touched_cids = {cid for cid, cnt in conv_chunks_done.items() if cnt > 0}
     partial_extracted_cids = touched_cids - fully_extracted_cids
-    # Every candidate with readable lines that was not completely extracted (budget cap, timeout, or error)
-    # plus screen hits truncated above MAX_CANDIDATES count as unread.
-    unread_candidates = sum(
-        1 for e in candidate_entries
+    # Deduplicate unread counts by conversation ID so person-seed conversations from failed/timed-out
+    # shards are never double-counted when unread and count as 0 once fully extracted.
+    resolved_seed_cids = fully_extracted_cids | {
+        e["id"] for e in candidate_entries if conv_chunks_total.get(e["id"], 0) == 0
+    }
+    unread_candidate_cids = {
+        e["id"] for e in candidate_entries
         if conv_chunks_total.get(e["id"], 0) > 0 and e["id"] not in fully_extracted_cids
-    )
-    skipped_conversations = unscreened_convs + truncated_candidates + unread_candidates
+    }
+    unread_cids = (unscreened_cids - resolved_seed_cids) | truncated_cids | unread_candidate_cids
+    skipped_conversations = len(unread_cids)
     skipped_extract = max(0, len(chunks) - done_chunks) if chunks else 0
     skipped_shards = skipped_screen + skipped_extract
 

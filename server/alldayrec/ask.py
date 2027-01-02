@@ -884,11 +884,12 @@ def strip_dsml(text: str) -> str:
 
 
 def _plain_fallback_msgs(prompt: str, q: str, tool_outputs: list[tuple[str, str, str]]) -> list[dict]:
-    """Compress collected tool results into a tool-free user prompt for final plain-text synthesis."""
+    """Compress collected tool results (newest rounds prioritized under 24k budget) into a tool-free user prompt."""
     parts: list[str] = []
     budget = 24000
     used = 0
-    for idx, (tname, targs, out) in enumerate(tool_outputs, 1):
+    for idx in range(len(tool_outputs), 0, -1):
+        tname, targs, out = tool_outputs[idx - 1]
         snippet = (out or "").strip()
         if not snippet:
             continue
@@ -900,6 +901,7 @@ def _plain_fallback_msgs(prompt: str, q: str, tool_outputs: list[tuple[str, str,
             snippet = snippet[:remain] + "…（截断）"
         parts.append(header + snippet)
         used += len(header) + len(snippet) + 2
+    parts.reverse()
     body = "\n\n".join(parts) or "（无额外检索结果，请仅基于系统提示中的近期摘要回答。）"
     return [
         {"role": "system", "content": prompt},
@@ -1068,7 +1070,7 @@ async def ask(q: str, now: dt.datetime | None = None, on=None, *, mode: str = "f
     used_plain_fallback = False
     degraded = False
     fb_msgs: list[dict] = []
-    if not answer and (had_dsml or calls):
+    if (not answer and (had_dsml or calls)) or (had_dsml and not sources(answer)):
         used_plain_fallback = True
         fb_msgs = _plain_fallback_msgs(prompt, q, tool_outputs)
         try:
@@ -1081,11 +1083,18 @@ async def ask(q: str, now: dt.datetime | None = None, on=None, *, mode: str = "f
             log.warning("ask: plain-text fallback failed: %r", e)
         if not answer:
             degraded = True
-            answer = (
-                "I reviewed several recordings but could not finish organizing the answer. Please try again or use deep search."
-                if T().lang == "en"
-                else "已查阅多段相关记录，但未能顺利整理出完整回答，请稍后重试或切换深度查询。"
-            )
+            if on is not None:
+                answer = (
+                    "I could not finish organizing the answer. Please ask again."
+                    if T().lang == "en"
+                    else "这次没整理好，请再问一次。"
+                )
+            else:
+                answer = (
+                    "I reviewed several recordings but could not finish organizing the answer. Please try again or use deep search."
+                    if T().lang == "en"
+                    else "已查阅多段相关记录，但未能顺利整理出完整回答，请稍后重试或切换深度查询。"
+                )
     if not on and not degraded and not sources(answer):
         if used_plain_fallback:
             fb_msgs = [*fb_msgs, {"role": "assistant", "content": answer}, {"role": "user", "content": CITE}]

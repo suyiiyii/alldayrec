@@ -1501,7 +1501,7 @@
     "askProgressReduce": "Writing the answer…",
     "askStop": "Stop",
     "askStopped": "Search stopped",
-    "askAgain": "Ask again",
+    "askAgain": "Ask another question",
     "deepReask": "Try deep search",
     "askPartialNote": "Timed out early; answered from what finished ({n} talks unread)",
     "askPartialIncomplete": "Some talks could not be read; answered from what finished ({n} talks unread)",

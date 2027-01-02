@@ -1501,7 +1501,7 @@
     "askProgressReduce": "正在整理结论与出处…",
     "askStop": "停止",
     "askStopped": "已停止这次查询",
-    "askAgain": "再问一句",
+    "askAgain": "再问一个",
     "deepReask": "一键深度重查",
     "askPartialNote": "时间已到，已基于先读完的记录整理（另有 {n} 段未读完）",
     "askPartialIncomplete": "部分记录未能读完，已基于先读完的记录整理（另有 {n} 段未读完）",
