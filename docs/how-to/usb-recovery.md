@@ -22,7 +22,7 @@ description: "录音设备升级中断、无法开机、蓝牙搜不到，或 Ap
 | 设备类型 | 能否用本页 USB 恢复 | 正确恢复入口 |
 |---|---|---|
 | **DIY `LR-X1`**<br>Seeed XIAO + SD 模块（`LR-X1-XXXX`） | **可以**<br>U 盘模式拖 `.uf2` | [LR-X1 操作步骤](#lr-x1-进入-u-盘模式) |
-| **DIY `LR-P3` / `LR-P1`**<br>Pro Micro + 拨动开关外壳（`LR-P3-XXXX`） | **可以**<br>U 盘模式拖 `.uf2` | [LR-P3 操作步骤](#lr-p3-进入-u-盘模式) |
+| **DIY `LR-P3` / `LR-P1`**<br>`LR-P3`：拨动开关外壳（`LR-P3-XXXX`）<br>`LR-P1`：无开关主板（`LR-P1-XXXX`） | **可以**<br>U 盘模式拖 `.uf2` | [LR-P3 / LR-P1 操作步骤](#lr-p3-进入-u-盘模式) |
 | **按键 / 密封款 LR 设备**<br>卡片式或无 USB 数据口机型 | **不走 U 盘刷机** | 按蓝牙是否可搜到分流，见[其他设备说明](#其他设备说明) |
 | **安克录音豆**<br>Soundcore Work（`D3200-XXXX`） | **不可以**<br>严禁刷开源固件 | 退出原厂 App 或放仓重置，见[其他设备说明](#其他设备说明) |
 
@@ -44,11 +44,11 @@ flowchart TD
    - 请务必使用**数据线**，不要使用只能充电的线。用纯充电线插电脑时，充电灯可能会亮，但电脑永远不会弹出恢复 U 盘。
 2. **一台电脑**（macOS、Windows 或 Linux 均可），建议直接插在电脑机身 USB 口上，尽量避开无供电的扩展坞。
 3. **与你型号完全匹配的 `.uf2` 固件文件**
-   - 预编译的各型号 `.uf2` 固件包（`LR-X1.uf2`、`LR-P3.uf2` 等）将在后续 [GitHub Releases](https://github.com/suyiiyii/alldayrec/releases) 正式发布固件标签后提供下载。
+   - 预编译的各型号 `.uf2` 固件包（`LR-X1.uf2`、`LR-P3.uf2`、`LR-P1.uf2` 等）将在后续 [GitHub Releases](https://github.com/suyiiyii/alldayrec/releases) 正式发布固件标签后提供下载。
    - **现阶段请先按文末「开发者与高级兜底」中的源码步骤构建生成 `zephyr.uf2`**；待 Releases 正式发布固件压缩包后，直接下载对应型号并解压取出 `.uf2` 即可。
 
 ::: warning 请核对型号，不要混刷
-`LR-X1` 和 `LR-P3` 的硬件接线不同，请只拖入与设备型号一致的 `.uf2` 文件。如果不小心刷错了型号，可以重新进入 U 盘模式刷回对应型号的正确固件。
+`LR-X1`、`LR-P3` 和 `LR-P1` 的硬件配置不同，请只拖入与设备型号一致的 `.uf2` 文件（**`LR-P1` 不要刷 `LR-P3` 的固件**，否则无开关的板子会误判为关机状态）。如果不小心刷错了型号，可以重新进入 U 盘模式刷回对应型号的正确固件。
 :::
 
 ## 第三步：让设备进入 USB 恢复模式（U 盘模式）
@@ -173,7 +173,7 @@ flowchart TD
 
 2. **回到手机 App 连接**：
    - 打开 App 的 **我的 › 录音设备**。
-   - 设备的蓝牙名（`LR-X1-XXXX` 或 `LR-P3-XXXX`）跟着芯片走，重刷固件后不会变化。
+   - 设备的蓝牙名（`LR-X1-XXXX`、`LR-P3-XXXX` 或 `LR-P1-XXXX`）跟着芯片走，重刷固件后不会变化。
    - 如果之前绑定过但一直连不上：在 iPhone 上先前往 **设置 › 蓝牙 › 设备名 › 忽略此设备**，再回到 App 重新绑定，详见[如何绑定录音设备](./bind-recorder.md)。
 3. **检查存储卡与历史录音**：
    - 历史录音保存在 microSD 卡中，重刷固件不会删除它们。
@@ -188,7 +188,7 @@ flowchart TD
   - **升级中断后怎么分流**：
     1. **设备仍在 App 里能连上 / 搜得到**：回到 App 重新发起蓝牙固件更新即可。
     2. **设备已从蓝牙列表消失，或卡在升级中再点升级也连不上**：
-       - 采用双分区自动回滚的新固件，断电或重启后会自动退回旧版固件恢复工作；
+       - 采用双分区自动回滚的新固件，如果新固件没能正常启动，断电或重启后会自动退回旧版固件恢复工作；
        - 如果有 USB 数据口（DIY 板子），请按本页步骤接电脑走 USB 恢复；
        - 如果是**无 USB 数据口的密封款**，静置等待电池彻底耗尽自动硬件复位后再重新充电尝试连接；若仍无反应，请展开文末开发者兜底或联系设备制作者协助处理。
 - **安克录音豆（Anker Soundcore Work / `D3200`）**：
@@ -225,11 +225,13 @@ flowchart TD
 - **从源码构建 `.uf2` 固件**（需要 nRF Connect SDK v2.7.0）：
   - `LR-X1`：`cd firmware/devkit && ./lr.sh build sdmod`（产物：`build/lr-sdmod/zephyr/zephyr.uf2`）
   - `LR-P3`：`cd firmware/devkit && ./lr.sh build promicro-p3`（产物：`build/lr-promicro-p3/zephyr/zephyr.uf2`）
+  - `LR-P1`：`cd firmware/devkit && ./lr.sh build promicro`（产物：`build/lr-promicro/zephyr/zephyr.uf2`）
   - 构建完成后，可直接将 `zephyr.uf2` 拖入 U 盘恢复（macOS、Windows、Linux 通用）。
 - **免拆壳命令行刷写（仅适用于 macOS，且须先完成上述 `./lr.sh build`）**：
   - 固件仍在运行时，开机约 10 秒后会启用 USB 串口；串口收到 **1200 bps** 波特率触碰会自动重启进入 U 盘恢复模式，可在 macOS 上直接执行：
     - `LR-X1`：`cd firmware/devkit && ./lr.sh flash sdmod`
     - `LR-P3`：`cd firmware/devkit && ./lr.sh flash promicro-p3`
+    - `LR-P1`：`cd firmware/devkit && ./lr.sh flash promicro`
   - 若设备当前固件未开启 USB 串口、但蓝牙仍在广播，`./lr.sh flash` 也会尝试经蓝牙通知进入 U 盘模式（`lr_dfu.py --uf2`）。
 - **无恢复程序 / 恢复程序损坏 / 无 USB 恢复口的自定义板卡**：
   - 需要通过 SWD 调试接口重新烧录底层恢复程序与配置（以及双分区 MCUboot 固件），具体工具链与命令请参考仓库内源码文档：

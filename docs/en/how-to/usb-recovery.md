@@ -22,7 +22,7 @@ Different recorder models recover in different ways. Check this table first so y
 | Recorder model | USB drive recovery? | Where to go |
 |---|---|---|
 | **DIY `LR-X1`**<br>Seeed XIAO + SD module (`LR-X1-XXXX`) | **Yes**<br>Copy `.uf2` to drive | [Enter USB drive mode on LR-X1](#enter-usb-drive-mode-on-lr-x1) |
-| **DIY `LR-P3` / `LR-P1`**<br>Pro Micro + slide-switch case (`LR-P3-XXXX`) | **Yes**<br>Copy `.uf2` to drive | [Enter USB drive mode on LR-P3](#enter-usb-drive-mode-on-lr-p3) |
+| **DIY `LR-P3` / `LR-P1`**<br>`LR-P3`: slide-switch case (`LR-P3-XXXX`)<br>`LR-P1`: no-switch board (`LR-P1-XXXX`) | **Yes**<br>Copy `.uf2` to drive | [Enter USB drive mode on LR-P3 / LR-P1](#enter-usb-drive-mode-on-lr-p3) |
 | **Button / sealed LR models**<br>Card-style or no USB data port | **Not via USB drive** | Follow status triage in [Other recorders](#other-recorders) |
 | **Anker Soundcore Work**<br>Magnetic bean + case (`D3200-XXXX`) | **No**<br>Never flash `.uf2` | Close maker's app or reset in case; see [Other recorders](#other-recorders) |
 
@@ -44,11 +44,11 @@ Gather these three items before starting:
    - Make sure it is a **data cable**, not a charging-only cable. A charging-only cable may light up the charging LED, but the computer will never show a recovery USB drive.
 2. **A computer** (macOS, Windows, or Linux). Plug directly into a built-in USB port and avoid unpowered hubs when possible.
 3. **The `.uf2` firmware file for your exact model**
-   - Prebuilt per-model `.uf2` archives (`LR-X1.uf2`, `LR-P3.uf2`, etc.) will be published on [GitHub Releases](https://github.com/suyiiyii/alldayrec/releases) once firmware release tags are published.
+   - Prebuilt per-model `.uf2` archives (`LR-X1.uf2`, `LR-P3.uf2`, `LR-P1.uf2`, etc.) will be published on [GitHub Releases](https://github.com/suyiiyii/alldayrec/releases) once firmware release tags are published.
    - **For now, build `zephyr.uf2` from source using the steps in the developer fallback section at the bottom**; once firmware archives are live on Releases, you will be able to download and extract your model's `.uf2` directly.
 
 ::: warning Match your exact model
-`LR-X1` and `LR-P3` use different hardware wiring. Only copy the `.uf2` file built for your model. If you accidentally copy the wrong one, you can re-enter USB drive mode and copy the correct `.uf2` file for your model.
+`LR-X1`, `LR-P3`, and `LR-P1` use different hardware configurations — only copy the `.uf2` file built for your exact model (**do not flash `LR-P3` firmware onto an `LR-P1`**, as a board without a slide switch will read as switched off). If you accidentally copy the wrong one, you can re-enter USB drive mode and copy the correct `.uf2` file for your model.
 :::
 
 ## Step 3: Put the recorder into USB recovery mode (USB drive mode)
@@ -173,7 +173,7 @@ Right as the `.uf2` finishes copying, the recorder reboots immediately into the 
 
 2. **Reconnect in the AllDayRec app**:
    - Open **Me › Recorder** in the app.
-   - Your recorder's Bluetooth name (`LR-X1-XXXX` or `LR-P3-XXXX`) is tied to the chip and stays the same after reflashing.
+   - Your recorder's Bluetooth name (`LR-X1-XXXX`, `LR-P3-XXXX`, or `LR-P1-XXXX`) is tied to the chip and stays the same after reflashing.
    - If a previously bound phone won't reconnect, forget the recorder in your phone's Bluetooth settings (on iPhone: **Settings › Bluetooth › device name › Forget This Device**) and bind again. See [How to bind a recorder](./bind-recorder.md).
 3. **Check the storage card and past recordings**:
    - Historical recordings live on the microSD card and are not erased by USB firmware recovery.
@@ -225,11 +225,13 @@ This section is intended for developers building firmware from source or recover
 - **Build `.uf2` firmware from source** (requires nRF Connect SDK v2.7.0):
   - `LR-X1`: `cd firmware/devkit && ./lr.sh build sdmod` (output: `build/lr-sdmod/zephyr/zephyr.uf2`)
   - `LR-P3`: `cd firmware/devkit && ./lr.sh build promicro-p3` (output: `build/lr-promicro-p3/zephyr/zephyr.uf2`)
+  - `LR-P1`: `cd firmware/devkit && ./lr.sh build promicro` (output: `build/lr-promicro/zephyr/zephyr.uf2`)
   - Once built, drag `zephyr.uf2` onto the recovery USB drive on macOS, Windows, or Linux.
 - **Triggering USB drive mode from the CLI without opening the `LR-P3` case (macOS only; requires running `./lr.sh build` first)**:
   - About 10 seconds after boot, a running firmware enables its USB serial port. Opening that port at **1200 baud** automatically reboots the board into USB drive mode, or you can run the helper script on macOS:
     - `LR-X1`: `cd firmware/devkit && ./lr.sh flash sdmod`
     - `LR-P3`: `cd firmware/devkit && ./lr.sh flash promicro-p3`
+    - `LR-P1`: `cd firmware/devkit && ./lr.sh flash promicro`
   - If the running firmware has no USB serial port but still advertises over Bluetooth, `./lr.sh flash` falls back to asking the board over Bluetooth (`lr_dfu.py --uf2`) to reboot into USB drive mode.
 - **Missing/damaged recovery program or custom boards without USB drive mode**:
   - Requires flashing over an SWD debug probe (including dual-slot MCUboot setups). See the engineering docs in the repository:
