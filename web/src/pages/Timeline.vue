@@ -23,6 +23,7 @@ import { foldRecordings, invalidateRecording } from "../lib/recordings";
 import { clipAnswer, reportMail, reportTo } from "../lib/app";
 import {
   ApiError,
+  askStream,
   convPath,
   errorTitle,
   get,
@@ -32,14 +33,24 @@ import {
   lateBehind,
   micGap,
   onSessionEnd,
-  post,
   type Conversation,
   type PhoneSpan,
   type Due,
   type Recap,
   type Status,
 } from "../lib/api";
-import { answerParts, answerView, recallAnswer, rememberAnswer, type AskResult } from "../lib/ask";
+import {
+  ASK_MODES,
+  answerParts,
+  answerView,
+  formatAskProgress,
+  recallAnswer,
+  rememberAnswer,
+  sanitizeStreamingPreview,
+  type AskMode,
+  type AskProgress,
+  type AskResult,
+} from "../lib/ask";
 import { hasNative, inApp, openNative, stage } from "../lib/app";
 import { calendar, dayLabel, loadCalendar, shiftDay, deviceToday, useCalendarClock, localDayBoundsUtc, localYmd } from "../lib/calendar";
 import { useHeaderFollow } from "../lib/headerFollow";
@@ -132,22 +143,45 @@ watch(clock, () => {
   void init();
 });
 
-// 问 AI: the words in the search box (or the sheet's) as a question (POST /api/ask, 10-30 s); [c…] in the answer link
+// 问 AI: the words in the search box (or the sheet's) as a question (POST /api/ask/stream); [c…] in the answer link
 // to the conversation, [c… HH:MM:SS] to that sentence in its transcript. The answer is kept for the tab: back from a
 // cited conversation it is still there
 const account = () => resolveScope()?.account ?? "";
 let owner = account();
 const reply = ref(recallAnswer(owner)),
   question = ref(reply.value?.q ?? ""),
+  askScope = ref<AskMode>("fast"),
+  activeAskMode = ref<AskMode>("fast"),
   asking = ref(false),
+  askStopped = ref(false),
+  askProgress = ref<AskProgress | null>(null),
+  streamingText = ref(""),
   askErr = ref(""),
   askErrTitle = ref("");
-let asked = 0; // the newest question: an older one's answer (10-30 s) that lands after it is dropped
+let asked = 0; // the newest question: an older one's answer that lands after it is dropped
+let askAbort: AbortController | null = null;
 watch(reply, (r) => rememberAnswer(owner, r), { flush: "sync" });
+function abortAskInFlight() {
+  if (askAbort) {
+    askAbort.abort();
+    askAbort = null;
+  }
+}
+function stopAsk() {
+  asked++;
+  abortAskInFlight();
+  asking.value = false;
+  askProgress.value = null;
+  streamingText.value = "";
+  askStopped.value = true;
+}
 function clearAnswer() {
   asked++;
+  abortAskInFlight();
   reply.value = null;
-  question.value = askErr.value = askErrTitle.value = "";
+  question.value = askErr.value = askErrTitle.value = streamingText.value = "";
+  askProgress.value = null;
+  askStopped.value = false;
   asking.value = false;
 }
 function checkAccount() {
@@ -157,24 +191,92 @@ function checkAccount() {
   }
 }
 const unsubscribe = onSessionEnd(clearAnswer);
-async function askAI(text: string) {
+const SCOPE_LABEL_KEY: Record<AskMode, string> = {
+  fast: "timeline.askScopeFast",
+  deep_30d: "timeline.askScopeDeep30d",
+  deep_90d: "timeline.askScopeDeep90d",
+  deep_all: "timeline.askScopeDeepAll",
+};
+const askProgressText = computed(() =>
+  formatAskProgress(askProgress.value, activeAskMode.value, (k, params) => t(k, params ?? {})),
+);
+const streamingPreview = computed(() => sanitizeStreamingPreview(streamingText.value));
+const askPartialNote = computed(() => {
+  const n = reply.value?.meta?.skipped_conversations ?? 0;
+  if (n <= 0) return "";
+  return t(reply.value?.meta?.timed_out ? "timeline.askPartialNote" : "timeline.askPartialIncomplete", { n });
+});
+const askMetaStats = computed(() => {
+  if (asking.value || !reply.value) return "";
+  const r = reply.value;
+  if (r.mode && r.mode !== "fast" && r.meta) {
+    return (
+      " · " +
+      t("timeline.askDeepStats", {
+        scanned: r.meta.scanned ?? 0,
+        extracted: r.meta.extracted ?? 0,
+        s: r.secs,
+      })
+    );
+  }
+  return " · " + t("timeline.askStats", { n: r.count, s: r.secs }, r.count);
+});
+async function askAI(text: string, modeOverride?: AskMode, opts?: { keepReply?: boolean }) {
   checkAccount();
+  abortAskInFlight();
+  const mode = modeOverride ?? askScope.value;
   const my = ++asked;
+  const ac = new AbortController();
+  askAbort = ac;
+  activeAskMode.value = mode;
   asking.value = true;
+  askStopped.value = false;
+  askProgress.value = null;
+  streamingText.value = "";
   askErr.value = "";
+  askErrTitle.value = "";
+  // UX-P1-2: keep the prior fast answer intact during one-click deep re-check so stop/error restores it cleanly.
+  if (!opts?.keepReply) reply.value = null;
   question.value = text;
   const t0 = Date.now();
   try {
-    const r = await post<AskResult>("/api/ask", { q: text });
+    const r = await askStream<AskResult>(
+      { q: text, mode },
+      {
+        signal: ac.signal,
+        onProgress(ev) {
+          if (my !== asked) return;
+          askProgress.value = ev as AskProgress;
+          // UX-P2-1: discard any pre-tool filler text before tool search rounds begin.
+          if (ev.stage === "searching") streamingText.value = "";
+        },
+        onDelta(piece) {
+          if (my === asked) streamingText.value += piece;
+        },
+      },
+    );
     checkAccount();
     if (my === asked) reply.value = answerView(r, text, Math.round((Date.now() - t0) / 1000));
   } catch (e) {
+    if (my !== asked || ac.signal.aborted || (e as { name?: string })?.name === "AbortError") return;
+    askErr.value = String((e as Error).message ?? e);
+    askErrTitle.value = errorTitle(e);
+  } finally {
+    if (askAbort === ac) askAbort = null;
     if (my === asked) {
-      askErr.value = String((e as Error).message ?? e);
-      askErrTitle.value = errorTitle(e);
+      asking.value = false;
+      streamingText.value = "";
     }
   }
-  if (my === asked) asking.value = false;
+}
+function reaskDeep() {
+  if (!question.value || asking.value) return;
+  const nextScope =
+    reply.value?.suggestScope && reply.value.suggestScope !== "fast"
+      ? reply.value.suggestScope
+      : "deep_90d";
+  void askAI(question.value, nextScope, { keepReply: true });
+  void nextTick(() => askCard.value?.scrollIntoView({ block: "start" }));
 }
 const answer = computed(() => answerParts(reply.value));
 
@@ -488,6 +590,7 @@ onUnmounted(() => {
   clearTimeout(timer); // sync() writes the current route's query: not the next page's
   io.disconnect();
   asked++;
+  abortAskInFlight();
   unsubscribe();
   window.removeEventListener("focus", checkAccount);
   window.cookieStore?.removeEventListener("change", checkAccount);
@@ -598,6 +701,20 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
             t("timeline.ownAi")
           }}</RouterLink>
         </div>
+        <div class="ask-scopes wide-scopes" role="group" :aria-label="t('timeline.askScopeLabel')">
+          <button
+            v-for="m in ASK_MODES"
+            :key="m"
+            type="button"
+            class="scope-pill"
+            :class="{ on: askScope === m }"
+            :aria-pressed="askScope === m"
+            :disabled="asking"
+            @click="askScope = m"
+          >
+            {{ t(SCOPE_LABEL_KEY[m]) }}
+          </button>
+        </div>
         <div class="tags">
           <template v-if="sounds || sound">
             <button
@@ -652,15 +769,9 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
         </DayPicker>
       </div>
       <OwnAiTip v-if="ownAiTip" class="wide-tip" @close="closeOwnAiTip" />
-      <div v-if="asking || reply || askErr" ref="askCard" class="card ask">
+      <div v-if="asking || reply || askErr || askStopped" ref="askCard" class="card ask">
         <div class="meta">
-          {{ t("timeline.ask")
-          }}{{
-            !asking && reply
-              ? " · " +
-                t("timeline.askStats", { n: reply.count, s: reply.secs }, reply.count)
-              : ""
-          }}
+          {{ t("timeline.ask") }}{{ askMetaStats }}
           <button
             class="x btn-ghost"
             :title="t('timeline.close')"
@@ -670,22 +781,42 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
           </button>
         </div>
         <p v-if="question" class="said">{{ question }}</p>
-        <div v-if="asking" class="muted">{{ t("timeline.asking") }}</div>
-        <div v-else-if="askErr" class="bad" :title="askErrTitle">{{ askErr }}</div>
-        <div v-else class="answer">
-          <div v-if="reply?.memory" class="muted">{{ t("memory.searched") }}</div>
-          <template v-for="(p, i) in answer" :key="i"
-            ><RouterLink
-              v-if="p.s"
-              :to="{
-                path: convPath(p.s.id, p.s.kind),
-                query: p.s.at ? { tab: 'transcript', at: p.s.at } : {},
-              }"
-              :title="p.s.title ?? ''"
-              >{{ localStamp(p.s.at ?? p.s.start).slice(5, p.s.at ? 19 : 16) }}</RouterLink
-            ><template v-else>{{ p.t }}</template></template
-          >
+        <div v-if="asking" class="ask-working">
+          <div class="ask-progress-row">
+            <span class="muted ask-progress-text">{{ askProgressText }}</span>
+            <button type="button" class="btn ask-stop" @click="stopAsk">
+              {{ t("timeline.askStop") }}
+            </button>
+          </div>
+          <div v-if="streamingPreview" class="answer streaming">{{ streamingPreview }}</div>
         </div>
+        <template v-else>
+          <div v-if="askErr" class="bad" :title="askErrTitle">{{ askErr }}</div>
+          <div v-else-if="askStopped" class="muted ask-stopped-note">
+            {{ t("timeline.askStopped") }}
+          </div>
+          <div v-if="reply" class="answer">
+            <div v-if="reply.memory" class="muted">{{ t("memory.searched") }}</div>
+            <template v-for="(p, i) in answer" :key="i"
+              ><RouterLink
+                v-if="p.s"
+                :to="{
+                  path: convPath(p.s.id, p.s.kind),
+                  query: p.s.at ? { tab: 'transcript', at: p.s.at } : {},
+                }"
+                :title="p.s.title ?? ''"
+                >{{ localStamp(p.s.at ?? p.s.start).slice(5, p.s.at ? 19 : 16) }}</RouterLink
+              ><template v-else>{{ p.t }}</template></template
+            >
+          </div>
+          <p v-if="askPartialNote" class="muted ask-partial">{{ askPartialNote }}</p>
+          <div v-if="reply?.suggestDeep && reply.mode === 'fast'" class="ask-reask-row">
+            <button type="button" class="btn ask-reask" @click="reaskDeep">
+              <Icon name="sparkles" :size="15" />
+              {{ t("timeline.deepReask") }}
+            </button>
+          </div>
+        </template>
         <a
           v-if="reportTo && reply && !asking && !askErr"
           class="report"
@@ -771,6 +902,19 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
         <form @submit.prevent="ask(sq)">
           <OwnAiTip v-if="ownAiTip" @close="closeOwnAiTip" />
           <p v-if="said" class="said">{{ said }}</p>
+          <div class="ask-scopes sheet-scopes" role="group" :aria-label="t('timeline.askScopeLabel')">
+            <button
+              v-for="m in ASK_MODES"
+              :key="m"
+              type="button"
+              class="scope-pill"
+              :class="{ on: askScope === m }"
+              :aria-pressed="askScope === m"
+              @click="askScope = m"
+            >
+              {{ t(SCOPE_LABEL_KEY[m]) }}
+            </button>
+          </div>
           <div class="chips">
             <button v-for="s in SUGGEST" :key="s" type="button" class="chip" @click="ask(s)">
               {{ s }}
@@ -869,6 +1013,82 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
   margin-top: 8px;
 }
 .q button {
+  white-space: nowrap;
+}
+.ask-scopes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  max-width: 100%;
+}
+.wide-scopes {
+  padding-top: 8px;
+}
+.sheet-scopes {
+  margin-bottom: var(--space-2);
+}
+.scope-pill {
+  flex: none;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--fg-2);
+  font-size: var(--fs-xs);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.scope-pill.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+.ask-progress-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.ask-progress-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-sm);
+}
+.ask-stop {
+  flex: none;
+  min-height: 32px;
+  padding: 4px 12px;
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.ask-partial {
+  margin: var(--space-2) 0 0;
+  font-size: var(--fs-xs);
+}
+.ask-stopped-note {
+  margin: 0 0 var(--space-2);
+  font-size: var(--fs-xs);
+}
+.ask-reask-row {
+  margin-top: var(--space-3);
+  display: flex;
+  align-items: center;
+}
+.ask-reask {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 5px 12px;
+  font-size: var(--fs-xs);
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
   white-space: nowrap;
 }
 /* to one's own AI once the strip is closed: quiet, after the search bar's 问 AI or under the sheet's row */
@@ -1156,7 +1376,8 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
   align-self: center;
   color: var(--fg-2);
 }
-.sheet form:has(.rec) .chips {
+.sheet form:has(.rec) .chips,
+.sheet form:has(.rec) .sheet-scopes {
   visibility: hidden; /* under 松手发送，上移取消 */
 }
 /* the words heard so far while it is said: the question's bubble, the sheet growing upward with them */
@@ -1211,7 +1432,8 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
   }
   .q button,
   .q .own-ai,
-  .wide-tip {
+  .wide-tip,
+  .wide-scopes {
     display: none;
   }
   .fab {
@@ -1236,7 +1458,8 @@ html.in-app .pull {
 }
 html.in-app .q button,
 html.in-app .q .own-ai,
-html.in-app .wide-tip {
+html.in-app .wide-tip,
+html.in-app .wide-scopes {
   display: none;
 }
 html.in-app .fab {

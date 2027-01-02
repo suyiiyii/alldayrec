@@ -161,6 +161,7 @@ REQUESTS = {
     ("DELETE", "/api/sounds/wrong/{wrong_id}"): ("DELETE", "/api/sounds/wrong/999", {}),  # none of a's: 404
     ("GET", "/api/sounds/wrong"): ("GET", "/api/sounds/wrong", {}),
     ("POST", "/api/ask"): ("POST", "/api/ask", dict(json={"q": "说过什么？"})),
+    ("POST", "/api/ask/stream"): ("POST", "/api/ask/stream", dict(json={"q": "说过什么？", "mode": "fast"})),
     ("POST", "/api/ask/live/{device}"): ("POST", f"/api/ask/live/{DEV}", dict(json={"start": MS, "end": MS + 2000})),
     ("POST", "/api/ask/voice"): ("POST", "/api/ask/voice", dict(content=OGG, headers={"content-type": "audio/ogg"})),
     ("POST", "/mcp"): ("POST", "/mcp", dict(json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "grep", "arguments": {"q": "说的话"}}})),

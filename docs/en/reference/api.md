@@ -24,7 +24,7 @@ the server's OpenAPI. Each description is the first sentence of the endpoint fun
 
 - Send `X-Time-Format: utc` or `time=utc` on REST requests and connect to `/ws?time=utc` for RFC 3339 UTC timestamps ending in `Z`. Older clients keep server wall times. Epoch numbers, durations, dates and IDs stay unchanged.
 - For `/api/sentences`, `/api/conversations`, `/api/sounds/day` and `/api/recap`, pass both `from` (inclusive) and `to` (exclusive) as offset timestamps. These take precedence over `date`. Construct both local midnights separately because a day can span 23 or 25 hours. Conversations belong to their start day. Only an identical interval can reuse a cached recap.
-- Alternatively, send `date=YYYY-MM-DD`. These routes, `/api/days`, `/api/calendar`, `/api/search`, `/api/ask` and `/mcp` accept the query parameter `tz` (e.g. `America/New_York`) with a fallback `tz_offset_min` (minutes east of UTC). The account calendar defaults to the server zone. A viewer override never changes the account setting. Fixed offsets cannot represent daylight saving transitions.
+- Alternatively, send `date=YYYY-MM-DD`. These routes, `/api/days`, `/api/calendar`, `/api/search`, `/api/ask`, `/api/ask/stream` and `/mcp` accept the query parameter `tz` (e.g. `America/New_York`) with a fallback `tz_offset_min` (minutes east of UTC). The account calendar defaults to the server zone. A viewer override never changes the account setting. Fixed offsets cannot represent daylight saving transitions.
 - For chronological pagination, echo the last `start` and `id` as `before` and `before_id`. When a sound scan pauses early, use its `X-Searched-To` and `X-Searched-Id` headers instead.
 
 ## Not in the tables
@@ -320,7 +320,13 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `POST` | A question about my own past answered from this app's data (ask.py), in 10-30 s: {answer, sources, calls, usage}. | body: JSON object |
+| `POST` | A question about my own past answered from this app's data (ask.py / ask_deep.py), in 2-35 s: {answer, sources, calls, usage, mode, suggest_deep}. | body: JSON object |
+
+### `/api/ask/stream`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Streaming SSE endpoint for fast and multi-day deep ask (`progress`, `delta`, `done`, `error`), cancelling in-flight LLM calls on client disconnect. | body: JSON object |
 
 ### `/api/ask/live/{device}`
 

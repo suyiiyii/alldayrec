@@ -68,7 +68,7 @@ CLIENT_PAGE_ROUTES = frozenset((
 # Strict exact allowlist of known API route templates (mirrors test_routes_snapshot.py; unknown subpaths -> /api/other)
 CLIENT_API_ROUTES = frozenset((
     "/api/addresses", "/api/aliases", "/api/app-setup", "/api/app/latest", "/api/asr/test", "/api/ask",
-    "/api/ask/live/:device", "/api/ask/voice", "/api/audio", "/api/calendar", "/api/calls",
+    "/api/ask/stream", "/api/ask/live/:device", "/api/ask/voice", "/api/audio", "/api/calendar", "/api/calls",
     "/api/chunks", "/api/chunks/end", "/api/client-config",
     "/api/conversation/:id", "/api/conversation/:id/audio", "/api/conversation/:id/feedback",
     "/api/conversation/:id/live", "/api/conversation/:id/rename", "/api/conversation/:id/speakers",

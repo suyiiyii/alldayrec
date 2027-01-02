@@ -824,6 +824,50 @@ export async function call<T>(path: string, init?: RequestInit): Promise<T> {
   return (await request<T>(path, init))[0];
 }
 
+function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  if (typeof AbortSignal !== "undefined" && "any" in AbortSignal) {
+    return (AbortSignal as unknown as { any: (ss: AbortSignal[]) => AbortSignal }).any([a, b]);
+  }
+  const ac = new AbortController();
+  const onAbort = () => ac.abort();
+  if (a.aborted || b.aborted) ac.abort();
+  else {
+    a.addEventListener("abort", onAbort, { once: true });
+    b.addEventListener("abort", onAbort, { once: true });
+  }
+  return ac.signal;
+}
+
+function isAbortError(e: unknown): boolean {
+  return !!e && typeof e === "object" && (e as { name?: string }).name === "AbortError";
+}
+
+function withCalendarZone(path: string): string {
+  const calendar = /^\/api\/(?:days|calendar|sentences|conversations|sounds\/day|recap|search|ask(?:\/stream)?|phone-spans|device-log|calls|upgrades|todos\/due)(?:\?|$)/.test(path);
+  return calendar ? path + (path.includes("?") ? "&" : "?") + new URLSearchParams(viewerZone()) : path;
+}
+
+function makeApiError(path: string, status: number, raw: string): ApiError {
+  const code = /^\[([a-z_]+)\] /.exec(raw)?.[1] ?? "";
+  const said = code ? raw.slice(code.length + 3) : raw;
+  return new ApiError(
+    status === 401
+      ? t("err.auth")
+      : status >= 500
+        ? t("err.server")
+        : code && i18n.global.te(`err.code.${code}`)
+          ? t(`err.code.${code}`)
+          : /\p{Script=Han}/u.test(said)
+            ? said
+            : t("err.http", { status }),
+    `${path}: HTTP ${status}${raw && " " + raw}`,
+    code,
+    status,
+  );
+}
+
 // call(), with the response's headers (a list that says in one where it stopped)
 async function request<T>(path: string, init?: RequestInit, retried = false): Promise<[T, Headers]> {
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -835,13 +879,17 @@ async function request<T>(path: string, init?: RequestInit, retried = false): Pr
   if (!current()) throw new ApiError(t("err.auth"), "Session changed", "session_changed", 401);
   let r: Response;
   try {
-    const options = hooks?.signal && !init?.signal ? { ...init, signal: hooks.signal } : init;
+    const signal = combineSignals(hooks?.signal, init?.signal ?? undefined);
+    const options = signal ? { ...init, signal } : init;
     const headers = new Headers(options?.headers);
     headers.set("X-Time-Format", "utc");
-    const calendar = /^\/api\/(?:days|calendar|sentences|conversations|sounds\/day|recap|search|ask|phone-spans|device-log|calls|upgrades|todos\/due)(?:\?|$)/.test(path);
-    const url = calendar ? path + (path.includes("?") ? "&" : "?") + new URLSearchParams(viewerZone()) : path;
+    const url = withCalendarZone(path);
     r = await fetch(url, withAuthHeader({ ...options, headers }));
   } catch (e) {
+    if (init?.signal?.aborted || isAbortError(e)) {
+      if (!current()) throw new ApiError(t("err.auth"), "Session changed", "session_changed", 401);
+      throw e;
+    }
     recordApiPerf(path, method, 0, elapsed(), "network");
     throw new ApiError(t("err.network"), `${path}: ${e}`);
   }
@@ -881,23 +929,159 @@ async function request<T>(path: string, init?: RequestInit, retried = false): Pr
     authHooks?.onUnauthorized?.();
   }
   const raw = typeof j.detail === "string" ? j.detail : "";
-  const code = /^\[([a-z_]+)\] /.exec(raw)?.[1] ?? "";
-  const said = code ? raw.slice(code.length + 3) : raw;
-  recordApiPerf(path, method, r.status, elapsed(), code);
-  throw new ApiError(
-    r.status === 401
-      ? t("err.auth")
-      : r.status >= 500
-        ? t("err.server")
-        : code && i18n.global.te(`err.code.${code}`)
-          ? t(`err.code.${code}`)
-          : /\p{Script=Han}/u.test(said)
-            ? said
-            : t("err.http", { status: r.status }),
-    `${path}: HTTP ${r.status}${raw && " " + raw}`,
-    code,
-    r.status,
-  );
+  const err = makeApiError(path, r.status, raw);
+  recordApiPerf(path, method, r.status, elapsed(), err.code);
+  throw err;
+}
+
+export interface AskStreamOptions {
+  signal?: AbortSignal;
+  onProgress?: (ev: Record<string, unknown>) => void;
+  onDelta?: (delta: string) => void;
+}
+
+// Streaming SSE client for POST /api/ask/stream: relays progress/delta events and supports true AbortController cancel.
+export async function askStream<T>(
+  body: { q: string; mode?: string },
+  opts: AskStreamOptions = {},
+  retried = false,
+): Promise<T> {
+  const path = "/api/ask/stream";
+  const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const elapsed = () => (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
+  const hooks = authHooks;
+  const revision = authRevision;
+  const current = () => hooks === authHooks && !hooks?.signal?.aborted;
+  if (!current()) throw new ApiError(t("err.auth"), "Session changed", "session_changed", 401);
+
+  const signal = combineSignals(hooks?.signal, opts.signal);
+  const headers = new Headers({ "Content-Type": "application/json", Accept: "text/event-stream" });
+  headers.set("X-Time-Format", "utc");
+  let r: Response;
+  try {
+    r = await fetch(
+      withCalendarZone(path),
+      withAuthHeader({
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal,
+      }),
+    );
+  } catch (e) {
+    if (opts.signal?.aborted || isAbortError(e)) {
+      if (!current()) throw new ApiError(t("err.auth"), "Session changed", "session_changed", 401);
+      throw e;
+    }
+    recordApiPerf(path, "POST", 0, elapsed(), "network");
+    throw new ApiError(t("err.network"), `${path}: ${e}`);
+  }
+  if (
+    r.status === 401 &&
+    !retried &&
+    current() &&
+    (hooks?.autoRefreshOn401 ?? Boolean(hooks))
+  ) {
+    const refreshed = revision !== authRevision || await tryRefreshSession();
+    if (refreshed && current()) {
+      return askStream<T>(body, opts, true);
+    }
+  }
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    if (!current()) throw new ApiError(t("err.auth"), "Session changed", "session_changed", 401);
+    if (r.status === 401) {
+      if (!hooks?.signal) {
+        endSessionViews();
+        clearAllSnapshots();
+      }
+      authHooks?.onUnauthorized?.();
+    }
+    const raw = typeof j.detail === "string" ? j.detail : "";
+    const err = makeApiError(path, r.status, raw);
+    recordApiPerf(path, "POST", r.status, elapsed(), err.code);
+    throw err;
+  }
+  if (!r.body) {
+    // Non-streaming fallback if a mock returns a plain JSON response.
+    const j = await r.json();
+    recordApiPerf(path, "POST", r.status, elapsed());
+    return j as T;
+  }
+
+  const reader = r.body.getReader();
+  const dec = new TextDecoder("utf-8");
+  let buf = "";
+  let doneValue: T | undefined;
+  let streamErr: ApiError | null = null;
+
+  const dispatchBlock = (block: string) => {
+    let evName = "message";
+    const dataLines: string[] = [];
+    for (const rawLine of block.split(/\r?\n/)) {
+      if (rawLine.startsWith("event:")) evName = rawLine.slice(6).trim();
+      else if (rawLine.startsWith("data:")) dataLines.push(rawLine.slice(5).trimStart());
+    }
+    if (!dataLines.length) return;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(dataLines.join("\n"));
+    } catch {
+      return;
+    }
+    if (evName === "progress") opts.onProgress?.(payload);
+    else if (evName === "delta" && typeof payload.delta === "string") opts.onDelta?.(payload.delta);
+    else if (evName === "done") doneValue = payload as unknown as T;
+    else if (evName === "error") {
+      const raw = typeof payload.error === "string" ? payload.error : "";
+      streamErr = makeApiError(path, 502, raw);
+    }
+  };
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      for (;;) {
+        const idx = buf.search(/\r?\n\r?\n/);
+        if (idx === -1) break;
+        const sepLen = buf.slice(idx).startsWith("\r\n\r\n") ? 4 : 2;
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + sepLen);
+        dispatchBlock(block);
+      }
+    }
+    buf += dec.decode();
+    if (buf.trim()) dispatchBlock(buf);
+  } catch (e) {
+    if (opts.signal?.aborted || isAbortError(e)) {
+      if (!current()) throw new ApiError(t("err.auth"), "Session changed", "session_changed", 401);
+      throw e;
+    }
+    recordApiPerf(path, "POST", 0, elapsed(), "network");
+    throw new ApiError(t("err.network"), `${path}: ${e}`);
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+  if (!current()) throw new ApiError(t("err.auth"), "Session changed", "session_changed", 401);
+  if (streamErr) {
+    recordApiPerf(path, "POST", 502, elapsed(), (streamErr as ApiError).code);
+    throw streamErr;
+  }
+  if (doneValue === undefined) {
+    if (opts.signal?.aborted) {
+      const ab = new Error("Aborted");
+      ab.name = "AbortError";
+      throw ab;
+    }
+    recordApiPerf(path, "POST", 502, elapsed(), "stream_eof");
+    throw new ApiError(t("err.server"), `${path}: stream ended without result`, "stream_eof", 502);
+  }
+  recordApiPerf(path, "POST", r.status, elapsed());
+  return doneValue;
 }
 
 export function get<T>(path: string, params: Record<string, string> = {}): Promise<T> {
@@ -910,9 +1094,10 @@ export function getWithHeaders<T>(path: string, params: Record<string, string> =
   return request<T>(path + (q ? "?" + q : ""));
 }
 
-export function post<T>(path: string, body?: unknown, method = "POST"): Promise<T> {
+export function post<T>(path: string, body?: unknown, method = "POST", init?: { signal?: AbortSignal }): Promise<T> {
   return call<T>(path, {
     method,
+    signal: init?.signal,
     headers: body === undefined ? {} : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });

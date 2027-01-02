@@ -88,6 +88,7 @@ const API_ROUTES = new Set([
   "/api/app-setup",
   "/api/app/latest",
   "/api/ask",
+  "/api/ask/stream",
   "/api/ask/live/:device",
   "/api/ask/voice",
   "/api/audio",

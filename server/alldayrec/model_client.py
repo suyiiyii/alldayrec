@@ -3,6 +3,8 @@
     LLM_BASE_URL, LLM_API_KEY, LLM_MODEL   any OpenAI-compatible /chat/completions endpoint
     ASK_LLM_BASE_URL, ASK_LLM_API_KEY, ASK_LLM_MODEL   the questions' (kind ask, ask.py) instead, each unset: LLM_*'s
     ASK_LLM_EXTRA   a JSON object of more request fields for those, e.g. {"thinking": {"type": "disabled"}}
+    SUB_LLM_BASE_URL, SUB_LLM_API_KEY, SUB_LLM_MODEL   deep-ask sub-calls (kind ask_sub, ask_deep.py), each unset: ASK_LLM_* -> LLM_*
+    SUB_LLM_EXTRA   a JSON object of more request fields for ask_sub, unset: ASK_LLM_EXTRA -> {}
     LLM_FALLBACK_BASE_URL, LLM_FALLBACK_API_KEY, LLM_FALLBACK_MODEL   a backup endpoint, all three set or none (off):
         any call above (every kind) that times out, gets a 429 or a 5xx, or cannot connect is sent there once
 """
@@ -14,6 +16,8 @@ import secrets
 import time
 import urllib.error
 from contextlib import contextmanager
+
+import anyio
 
 from alldayrec import db, net, tenant
 
@@ -37,11 +41,30 @@ class Superseded(Exception):
     """The input changed while waiting for processing to resume."""
 
 
-def failover(e: Exception) -> bool:
-    """Worth the backup provider: a timeout, a 429, a 5xx, no connection; not a 4xx (the request itself is wrong)."""
+def failover(e: BaseException) -> bool:
+    """Worth the backup provider: a timeout, a 429, a 5xx, no connection; never a 4xx or task cancellation."""
+    if isinstance(e, anyio.get_cancelled_exc_class()):
+        return False
     if isinstance(e, urllib.error.HTTPError):
         return e.code == 429 or e.code >= 500
     return isinstance(e, (TimeoutError, urllib.error.URLError))
+
+
+def _resolve_endpoint(kind: str) -> tuple[str, str, str, dict]:
+    """Resolve (base_url, api_key, model, extra_fields) for the given call kind."""
+    if kind == "ask_sub":
+        base = os.environ.get("SUB_LLM_BASE_URL") or os.environ.get("ASK_LLM_BASE_URL") or os.environ["LLM_BASE_URL"]
+        key = os.environ.get("SUB_LLM_API_KEY") or os.environ.get("ASK_LLM_API_KEY") or os.environ["LLM_API_KEY"]
+        model = os.environ.get("SUB_LLM_MODEL") or os.environ.get("ASK_LLM_MODEL") or os.environ["LLM_MODEL"]
+        more = json.loads(os.environ.get("SUB_LLM_EXTRA") or os.environ.get("ASK_LLM_EXTRA") or "{}")
+        return base, key, model, more
+    if kind == "ask":
+        base = os.environ.get("ASK_LLM_BASE_URL") or os.environ["LLM_BASE_URL"]
+        key = os.environ.get("ASK_LLM_API_KEY") or os.environ["LLM_API_KEY"]
+        model = os.environ.get("ASK_LLM_MODEL") or os.environ["LLM_MODEL"]
+        more = json.loads(os.environ.get("ASK_LLM_EXTRA") or "{}")
+        return base, key, model, more
+    return os.environ["LLM_BASE_URL"], os.environ["LLM_API_KEY"], os.environ["LLM_MODEL"], {}
 
 
 def input_current():
@@ -84,16 +107,18 @@ async def call(messages: list[dict], timeout: int = 300, kind: str = "summary", 
     A failure worth it (failover) goes once to LLM_FALLBACK_* when set, its row's engine `fallback:<model>`; not once
     a streamed reply has begun (its pieces are out)."""
     await _wait_for_submission()
-    env = lambda k: kind == "ask" and os.environ.get("ASK_" + k) or os.environ[k]
-    more = json.loads(os.environ.get("ASK_LLM_EXTRA") or "{}") if kind == "ask" else {}  # the ask endpoint's own fields
+    base, key, model, more = _resolve_endpoint(kind)
     operation = _operation or secrets.token_hex(16)
     started = False
     async def piece(text):
         nonlocal started
         started = True
         await on_delta(text)
+    cancelled_exc = anyio.get_cancelled_exc_class()
     try:
-        return await _call(env("LLM_BASE_URL"), env("LLM_API_KEY"), env("LLM_MODEL"), "", messages, timeout, kind, on_delta and piece, {**more, **extra}, operation=operation)
+        return await _call(base, key, model, "", messages, timeout, kind, on_delta and piece, {**more, **extra}, operation=operation)
+    except cancelled_exc:
+        raise
     except Exception as e:
         fb = [os.environ.get(f"LLM_FALLBACK_{k}") for k in ("BASE_URL", "API_KEY", "MODEL")]
         if not all(fb) or started or not failover(e):

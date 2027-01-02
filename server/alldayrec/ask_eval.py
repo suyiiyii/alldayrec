@@ -35,6 +35,7 @@ from alldayrec.speakers import ANON
 NEVER = ("南极科考", "考潜水证", "买游艇", "火星移民", "冰岛看极光")  # Q7 asks about the first one no sentence or summary has
 ALL_QIDS = tuple(f"Q{i}" for i in range(1, 16))
 Q12_Q15 = ("Q12", "Q13", "Q14", "Q15")
+Q16_Q20 = ("Q16", "Q17", "Q18", "Q19", "Q20")
 
 _STOPWORDS = frozenset({
     "然后", "就是", "那个", "这个", "什么", "没有", "可以", "不是", "我们", "你们", "他们", "她们", "觉得",
@@ -291,6 +292,115 @@ def _pick_q15(done: list[dict], cutoff_day: str) -> dict | None:
     return fallback
 
 
+def _pick_q16(done: list[dict], S) -> dict | None:
+    """Q16: Cross-month topic evolution across >= 2 conversations spanning >= 14 days."""
+    tagged = collections.defaultdict(list)
+    for c in done:
+        for t in S(c).get("tags") or []:
+            if isinstance(t, str) and t.strip():
+                tagged[t.strip()].append(c)
+    cands = []
+    for tag, cs in tagged.items():
+        if len(cs) < 2:
+            continue
+        span_days = (dt.date.fromisoformat(cs[0]["start"][:10]) - dt.date.fromisoformat(cs[-1]["start"][:10])).days
+        if span_days >= 14:
+            cands.append((span_days, len(cs), tag, cs))
+    if not cands:
+        return None
+    cands.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    _, _, tag, cs = cands[0]
+    cids = {c["id"] for c in cs}
+    return dict(
+        q=f"跨时间梳理一下，我过去在「{tag}」这件事上的看法或进展有哪些变化？请标出对应出处。",
+        expect=cids,
+        allow=None,
+    )
+
+
+def _pick_q17(convs: list[dict], done: list[dict], named) -> dict | None:
+    """Q17: Person cross-month themes (spans beyond recent[:12] or >= 14 days)."""
+    by_person = collections.defaultdict(list)
+    for c in done:
+        for p in named(c):
+            by_person[p].append(c)
+    cands = []
+    for p, cs in by_person.items():
+        if len(cs) < 2:
+            continue
+        span_days = (dt.date.fromisoformat(cs[0]["start"][:10]) - dt.date.fromisoformat(cs[-1]["start"][:10])).days
+        if len(cs) > 12 or span_days >= 14:
+            cands.append((len(cs) > 12, span_days, len(cs), p, cs))
+    if not cands:
+        return None
+    cands.sort(key=lambda x: (not x[0], -x[1], -x[2], x[3]))
+    _, _, _, p, cs = cands[0]
+    all_p = {c["id"] for c in convs if p in c["participants"]}
+    return dict(
+        q=f"跨多天回顾一下，我和{p}在不同阶段主要聊过哪些主题？有哪些变化？",
+        expect={c["id"] for c in cs},
+        allow=all_p,
+    )
+
+
+def _pick_q18(done: list[dict], S, day_fn) -> dict | None:
+    """Q18: Cross-month (90-day) todos inventory."""
+    lo = day_fn(90)
+    with_todos = [c for c in done if c["start"] >= lo and (S(c).get("todos") or [])]
+    if not with_todos:
+        return None
+    cids = {c["id"] for c in with_todos}
+    return dict(
+        q="近 90 天里我提到过哪些待办和承诺？按主题梳理并标明出处。",
+        expect=cids,
+        allow=cids,
+    )
+
+
+def _pick_q19(done: list[dict], S, day_fn) -> dict | None:
+    """Q19: Cross-month (90-day) decisions & changes inventory."""
+    lo = day_fn(90)
+    with_dec = [
+        c for c in done
+        if c["start"] >= lo and any(not d.get("unsupported") for d in (S(c).get("decisions") or []) if isinstance(d, dict))
+    ]
+    if not with_dec:
+        return None
+    cids = {c["id"] for c in with_dec}
+    return dict(
+        q="近 90 天里我做过哪些重要决定？有没有后来调整或推翻的？请标出出处。",
+        expect=cids,
+        allow=None,
+    )
+
+
+def _pick_q20(done: list[dict], S) -> dict | None:
+    """Q20: Cross-day synthesis across distinct days without quoting exact wording."""
+    days = sorted({c["start"][:10] for c in done})
+    if len(days) < 2:
+        return None
+    tagged = collections.defaultdict(list)
+    for c in done:
+        for t in S(c).get("tags") or []:
+            if isinstance(t, str) and t.strip():
+                tagged[t.strip()].append(c)
+    multi = [(len({c["start"][:10] for c in cs}), len(cs), t, cs)
+             for t, cs in tagged.items() if len({c["start"][:10] for c in cs}) >= 2]
+    if multi:
+        multi.sort(key=lambda x: (-x[0], -x[1], x[2]))
+        _, _, t, cs = multi[0]
+        return dict(
+            q=f"汇总一下我在不同天里关于「{t}」反复关注过哪些重点和教训？",
+            expect={c["id"] for c in cs},
+            allow=None,
+        )
+    return dict(
+        q="跨多天总结一下我最近这段时间重点关注的事情和主要进展，并给出出处。",
+        expect={c["id"] for c in done[:10]},
+        allow=None,
+    )
+
+
 def questions(now: dt.datetime) -> dict:
     """Qn: {q, expect: a hit cites one of these, allow: every citation within these (None: any)} or {q, check(answer, cited, sources)}."""
     day = lambda n: (now.date() - dt.timedelta(days=n)).isoformat()
@@ -360,6 +470,11 @@ def questions(now: dt.datetime) -> dict:
         ("Q13", _pick_q13(convs, done, S, day(7))),
         ("Q14", _pick_q14(done, day(7))),
         ("Q15", _pick_q15(done, day(7))),
+        ("Q16", _pick_q16(done, S)),
+        ("Q17", _pick_q17(convs, done, named)),
+        ("Q18", _pick_q18(done, S, day)),
+        ("Q19", _pick_q19(done, S, day)),
+        ("Q20", _pick_q20(done, S)),
     ):
         if picked is not None:
             out[qid] = picked
@@ -428,6 +543,9 @@ def summarize(rows: list[dict], *, available_ids: list[str] | None = None,
         out["q12_q15_ok"] = f"{sum(bool(r['ok']) for r in q12_15)}/{denom}"
         if q12_15_missing:
             out["q12_q15_missing"] = q12_15_missing
+    q16_20 = [r for r in rows if r["id"] in Q16_Q20]
+    if q16_20:
+        out["q16_q20_ok"] = f"{sum(bool(r['ok']) for r in q16_20)}/{len(q16_20)}"
     return out
 
 
@@ -458,6 +576,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("-n", "--first", type=int, default=None, help="Only run the first N selected questions (for small-sample cost estimation)")
     p.add_argument("--tenant", default="local", help="Tenant id for local_terms matching (default: local)")
     p.add_argument("--media-view", action="store_true", help="Enable media_view annotations on the read-only tenant")
+    p.add_argument("--mode", default="fast", choices=ask.VALID_MODES, help="Ask mode: fast (default) or deep_30d/deep_90d/deep_all")
     args = p.parse_args(argv)
     if args.first is not None and args.first < 0:
         p.error("--first must be >= 0")
@@ -480,7 +599,10 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None) -> dict:
     for k, x in selected:
         t0 = time.time()
         try:
-            r = anyio.run(ask.ask, x["q"], now)
+            if args.mode == "fast":
+                r = anyio.run(ask.ask, x["q"], now)
+            else:
+                r = anyio.run(lambda _q=x["q"]: ask.ask(_q, now, mode=args.mode))
         except Exception as e:
             print(json.dumps({"id": k, "error": repr(e)[:300]}, ensure_ascii=False), flush=True)
             continue
