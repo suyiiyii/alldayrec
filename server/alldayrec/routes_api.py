@@ -12,7 +12,7 @@ import anyio
 import anyio.to_thread
 import numpy as np
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from alldayrec import account_time
 from alldayrec import time_protocol as tp
@@ -334,16 +334,78 @@ async def sound_wrongs():
     return sound_events.wrongs()
 
 
-@router.post("/api/ask", dependencies=[Depends(tenant.processing_request)])
-async def ask_ai(body: dict):
-    """A question about my own past answered from this app's data (ask.py), in 10-30 s: {answer, sources, calls, usage}."""
+def _parse_ask_body(body: dict) -> tuple[str, str]:
     q = (body.get("q") or "").strip()
     if not q or len(q) > 500:
         raise HTTPException(400, "empty or too long")
+    mode = (body.get("mode") or "fast").strip()
+    if mode not in ask.VALID_MODES:
+        raise HTTPException(400, "invalid mode")
+    return q, mode
+
+
+async def _run_with_disconnect(request: Request, fn):
+    """Run async `fn()` while watching `request.is_disconnected()`; client disconnect cancels `fn()` cleanly."""
+    result = None
+    exc: BaseException | None = None
+    disconnected = False
+    cancelled_exc = anyio.get_cancelled_exc_class()
+
+    async with anyio.create_task_group() as tg:
+        async def watch():
+            nonlocal disconnected
+            while True:
+                if await request.is_disconnected():
+                    disconnected = True
+                    tg.cancel_scope.cancel()
+                    return
+                await anyio.sleep(0.1)
+
+        async def work():
+            nonlocal result, exc
+            try:
+                result = await fn()
+            except cancelled_exc:
+                raise
+            except BaseException as e:
+                exc = e
+            finally:
+                tg.cancel_scope.cancel()
+
+        tg.start_soon(watch)
+        tg.start_soon(work)
+
+    if exc is not None:
+        raise exc
+    if disconnected:
+        return None, True
+    return result, False
+
+
+def _sse_frame(event: str, payload: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _wire_payload(data: dict) -> dict:
+    if auth.hide_operator_diagnostics():
+        data = tp.managed_view(data)
+    if tp.utc.get():
+        data = tp.convert(data)
+    return data
+
+
+@router.post("/api/ask", dependencies=[Depends(tenant.processing_request)])
+async def ask_ai(body: dict, request: Request):
+    """A question about my own past answered from this app's data (ask.py / ask_deep.py), in 2-35 s: {answer, sources, calls, usage, mode, suggest_deep}."""
+    q, mode = _parse_ask_body(body)
     zone = account_time.viewer.get() or tp.zone(body)
     previous = account_time.viewer.set(zone)
     try:
-        return await ask.ask(q)
+        coro = (lambda: ask.ask(q)) if mode == "fast" else (lambda: ask.ask(q, mode=mode))
+        res, disconnected = await _run_with_disconnect(request, coro)
+        if disconnected:
+            return Response(status_code=499)
+        return res
     except HTTPException:
         raise
     except Exception as e:  # HTTP errors, timeouts
@@ -351,6 +413,72 @@ async def ask_ai(body: dict):
         raise HTTPException(502, auth.provider_error("[llm_failed] 模型调用失败", e))
     finally:
         account_time.viewer.reset(previous)
+
+
+@router.post("/api/ask/stream", dependencies=[Depends(tenant.processing_request)])
+async def ask_ai_stream(body: dict, request: Request):
+    """Streaming SSE endpoint for fast and multi-day deep ask (`progress`, `delta`, `done`, `error`), cancelling in-flight LLM calls on client disconnect."""
+    q, mode = _parse_ask_body(body)
+    zone = account_time.viewer.get() or tp.zone(body)
+    use_utc = tp.utc.get()
+
+    async def event_stream():
+        prev_zone = account_time.viewer.set(zone)
+        prev_utc = tp.utc.set(use_utc)
+        send_ch, recv_ch = anyio.create_memory_object_stream(64)
+        cancelled_exc = anyio.get_cancelled_exc_class()
+
+        async def on_event(ev: dict):
+            ev_type = ev.get("type") or "progress"
+            payload = {k: v for k, v in ev.items() if k != "type"}
+            try:
+                await send_ch.send((ev_type, payload))
+            except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                pass
+
+        try:
+            async with anyio.create_task_group() as tg:
+                async def watch():
+                    while True:
+                        if await request.is_disconnected():
+                            tg.cancel_scope.cancel()
+                            return
+                        await anyio.sleep(0.1)
+
+                async def work():
+                    try:
+                        res = await ask.ask(q, mode=mode, on_event=on_event)
+                        await send_ch.send(("done", _wire_payload(res)))
+                    except cancelled_exc:
+                        raise
+                    except Exception as e:
+                        log.warning("ask stream failed: %r", e)
+                        err_msg = auth.provider_error("[llm_failed] 模型调用失败", e)
+                        try:
+                            await send_ch.send(("error", {"error": err_msg}))
+                        except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                            pass
+                    finally:
+                        await send_ch.aclose()
+
+                tg.start_soon(watch)
+                tg.start_soon(work)
+                async with recv_ch:
+                    async for ev_type, payload in recv_ch:
+                        yield _sse_frame(ev_type, payload)
+                tg.cancel_scope.cancel()
+        finally:
+            with anyio.CancelScope(shield=True):
+                await send_ch.aclose()
+                await recv_ch.aclose()
+            account_time.viewer.reset(prev_zone)
+            tp.utc.reset(prev_utc)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/api/ask/live/{device}", dependencies=[Depends(tenant.processing_request)])

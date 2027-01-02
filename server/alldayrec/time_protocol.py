@@ -46,7 +46,7 @@ def zone(params):
 async def negotiate(conn: HTTPConnection):
     # Keep timezone settings and background jobs independent of the device looking at a recording.
     path = conn.scope["route"].path
-    interactive = path in ("/mcp", "/api/ask", "/api/calendar", "/api/days", "/api/recap", "/api/search",
+    interactive = path in ("/mcp", "/api/ask", "/api/ask/stream", "/api/calendar", "/api/days", "/api/recap", "/api/search",
                            "/api/sentences", "/api/conversations", "/api/sounds/day", "/api/phone-spans",
                            "/api/device-log", "/api/calls", "/api/upgrades", "/api/todos/due")
     v = account_time.viewer.set(zone(conn.query_params) if interactive else None)

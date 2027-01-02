@@ -78,6 +78,7 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("DELETE", "/api/sounds/wrong/{wrong_id}", "sound_wrong_undo"),
     ("GET", "/api/sounds/wrong", "sound_wrongs"),
     ("POST", "/api/ask", "ask_ai"),
+    ("POST", "/api/ask/stream", "ask_ai_stream"),
     ("POST", "/api/ask/live/{device}", "ask_live"),
     ("POST", "/api/ask/voice", "ask_voice"),
     ("WS", "/api/ask/voice/ws", "ask_voice_ws"),
