@@ -49,6 +49,10 @@ type ProgressStatus = Omit<Status, "devices"> & {
   asr?: { timing?: Timing; error?: string; paused: boolean; retry_s: number };
 };
 const status = ref<ProgressStatus | null>(null);
+const serverVersion = computed(() => {
+  const commit = status.value?.commit || "—";
+  return /^[0-9a-f]{40}$/i.test(commit) ? commit.slice(0, 8) : commit;
+});
 const engineName = (name?: string | null) => name === "openai-compatible" ? t("progress.asr.name") : name;
 const engineLine = computed(() => {
   const s = status.value;
@@ -338,7 +342,7 @@ const retryLate = (device: string) =>
         }}</span>
         <span>{{ t("progress.engine") }}</span
         ><span>{{ engineLine || "—" }}</span> <span>{{ t("progress.version") }}</span
-        ><span>{{ status.commit || "—" }}</span>
+        ><span :title="status.commit">{{ serverVersion }}</span>
       </div>
     </section>
     <section v-if="status?.asr" class="card asr">
@@ -592,6 +596,10 @@ main {
 /* English labels run longer */
 .grid:lang(en) {
   grid-template-columns: 7.5em 1fr;
+}
+.grid > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .listen {
   margin-top: 8px;

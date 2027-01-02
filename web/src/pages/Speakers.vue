@@ -701,6 +701,11 @@ h1 span {
 .organize[aria-pressed="true"] {
   background: var(--accent-soft);
 }
+.directory > .identity-editor {
+  flex: none; /* Only the contact list should shrink as it fills up. */
+  max-height: 50dvh; /* The expanded form can scroll within the directory. */
+  margin-bottom: var(--space-2);
+}
 .search {
   flex: none;
   margin: 0 var(--space-2) var(--space-2);
