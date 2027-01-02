@@ -1712,6 +1712,7 @@ enum Glance {
   private static var pendingReset = false
   private static var tickWaiters: [CheckedContinuation<Void, Never>] = []
   private static var delayedTick: DispatchWorkItem?
+  private static var delayedTickAt: Date?
   private static var syncWatch = GlanceSyncWatch()
   private static var idleWatch = GlanceIdleWatch()
   private static var pushTokenTasksStarted = false
@@ -1779,6 +1780,7 @@ enum Glance {
     t.setEventHandler { tick() }
     t.resume()
     timer = t
+    tick(urgent: true)
   }
 
   /// Cached silent-push token events (`apns_live_start` + live non-OTA `apns_live_update`) for cold-start Flutter sync.
@@ -1862,6 +1864,8 @@ enum Glance {
         if state == .ended || state == .dismissed {
           await MainActor.run { revokeUpdateToken(activityId: id) }
           break
+        } else if state == .stale {
+          await MainActor.run { requestTick(urgent: true) }
         }
       }
     }
@@ -1911,6 +1915,7 @@ enum Glance {
     let clearGen = sessionGeneration
     pendingReset = true
     Task { @MainActor in
+      cancelDelayedTick()
       let liveActivities = Activity<RecordingAttributes>.activities.filter { $0.content.state.mode != .updating }
       for a in liveActivities {
         await a.end(nil, dismissalPolicy: .immediate)
@@ -2162,6 +2167,7 @@ enum Glance {
     }
     latestUpdateTokens.removeAll()
     observedUpdateActivityIds.removeAll()
+    cancelDelayedTick()
     shown = nil; shownId = nil; shownAt = .distantPast
     syncWatch.reset()
     idleWatch.reset()
@@ -2205,14 +2211,33 @@ enum Glance {
                  now: nowMs, syncStalled: stalled)
   }
 
-  private static func scheduleDelayedTick(after delay: TimeInterval) {
-    guard delayedTick == nil else { return }
+  private static func cancelDelayedTick() {
+    delayedTick?.cancel()
+    delayedTick = nil
+    delayedTickAt = nil
+  }
+
+  private static func scheduleDelayedTick(after delay: TimeInterval, urgent: Bool = false) {
+    let clamped = max(0.1, delay)
+    let target = Date().addingTimeInterval(clamped)
+    if let existingAt = delayedTickAt, delayedTick != nil, existingAt <= target {
+      return
+    }
+    delayedTick?.cancel()
     let item = DispatchWorkItem {
       delayedTick = nil
-      tick()
+      delayedTickAt = nil
+      tick(urgent: urgent)
     }
     delayedTick = item
-    DispatchQueue.main.asyncAfter(deadline: .now() + max(0.1, delay), execute: item)
+    delayedTickAt = target
+    DispatchQueue.main.asyncAfter(deadline: .now() + clamped, execute: item)
+  }
+
+  private static func scheduleExpiryCleanupIfNeeded(for st: RecordingAttributes.ContentState, nowSec: Int64) {
+    guard let delay = GlanceModel.expiryCleanupDelay(state: st, nowSec: nowSec) else { return }
+    // Fire just after staleAfter so `nowSec >= staleAfter` holds on the cleanup tick.
+    scheduleDelayedTick(after: delay + 0.5, urgent: true)
   }
 
   @MainActor
@@ -2277,6 +2302,7 @@ enum Glance {
                                 pendingTarget: nil,
                                 appActive: appActive, supportsScheduled: false, now: now)
     if plan.endAll {
+      cancelDelayedTick()
       for (a, _) in entries {
         await a.end(nil, dismissalPolicy: .immediate)
         revokeUpdateToken(activityId: a.id)
@@ -2315,8 +2341,12 @@ enum Glance {
         nowSec: againMs / 1000,
         session: currentSessionScope())
       if let fresh, UIApplication.shared.applicationState == .active {
-        _ = startNow(fresh, now: Date())
+        let startedAt = Date()
+        if startNow(fresh, now: startedAt) {
+          scheduleExpiryCleanupIfNeeded(for: fresh, nowSec: Int64(startedAt.timeIntervalSince1970))
+        }
       } else {
+        cancelDelayedTick()
         shown = nil; shownId = nil; shownAt = .distantPast
       }
       return
@@ -2339,13 +2369,14 @@ enum Glance {
       var severityChanged = true
       if let prev = shown { severityChanged = severity(of: prev) != severity(of: st) }
       let nowDate = Date()
-      if newId || GlanceModel.shouldPush(now: nowDate, last: shownAt, contentChanged: contentChanged,
+      if newId || primary.1 == .stale || GlanceModel.shouldPush(now: nowDate, last: shownAt, contentChanged: contentChanged,
                                           severityChanged: severityChanged, urgent: urgent) {
         shown = st; shownId = primary.0.id; shownAt = nowDate
         await primary.0.update(content(st, staleDate: staleDate(for: st, now: nowDate)))
       } else if contentChanged {
         scheduleDelayedTick(after: GlanceModel.minUpdateGapS - nowDate.timeIntervalSince(shownAt))
       }
+      scheduleExpiryCleanupIfNeeded(for: st, nowSec: Int64(nowDate.timeIntervalSince1970))
     }
   }
 }
