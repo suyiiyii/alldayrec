@@ -55,6 +55,7 @@ const SECTIONS: [zh: string, en: string, pages: [string, string, string][]][] = 
       ["如何备份与恢复", "How to back up and restore", "how-to/backup"],
       ["如何用 deploy.sh 部署（维护者）", "How to deploy with deploy.sh (maintainers)", "how-to/deploy-sh"],
       ["如何排查常见问题", "How to troubleshoot common problems", "how-to/troubleshooting"],
+      ["如何用 USB 恢复录音设备", "How to recover a recorder over USB", "how-to/usb-recovery"],
       ["如何参与开发", "How to contribute", "how-to/contribute"],
     ],
   ],

@@ -65,6 +65,7 @@ Yes. The server decodes the audio for playback and live listening on the web pag
 - **Can't ring a nearby recorder?** On the Add recorder page, only unbound LR recorders can ring for 5 seconds without pairing. For your connected recorder, use its controls on the Recorder page.
 - **Unexpected erase prompt?** Cancel. Check the account and server signing key. Holding the button for 10 seconds alone does not erase audio. Confirming a different account or root key and completing authentication does.
 - **HTTP 503 while getting a certificate?** Check storage access and restore the matching database and root keys from the [same backup](./backup.md). Do not generate a replacement key to clear this error.
+- **Interrupted firmware update, unresponsive recorder, or missing from Bluetooth?** DIY open-source models (`LR-X1` / `LR-P3`) can be recovered over USB with a computer; for other LR models and Anker Soundcore Work, see [Recover a recorder over USB](./usb-recovery.md) for the model-by-model steps.
 
 ## The card says "Not formatted"
 

@@ -43,4 +43,4 @@ iPhone App 和安卓 App（1.5.5 起）也能直接连接安克录音豆，见[�
 
 用 nRF Connect SDK v2.7.0 构建，比如 `./lr.sh build promicro-p3`、`./lr.sh flash promicro-p3`。新焊好的板子先刷 [`firmware/selftest`](https://github.com/suyiiyii/alldayrec/tree/main/firmware/selftest) 跑整机自检。固件最初基于 [Omi](https://github.com/BasedHardware/omi) devkit。
 
-App 的 **录音设备 › 固件更新** 列出这个型号在服务器上发布过的固件，点了才经蓝牙 OTA 升级（电量低于 20% 默认阻止以防中途断电，可在确认后手动放行；iPhone 锁屏与灵动岛实时展示进度）。USB 口用于充电与 CDC 串口日志输出。
+App 的 **录音设备 › 固件更新** 列出这个型号在服务器上发布过的固件，点了才经蓝牙 OTA 升级（电量低于 20% 默认阻止以防中途断电，可在确认后手动放行；iPhone 锁屏与灵动岛实时展示进度）。USB 口用于充电与 CDC 串口日志输出。如果 `LR-X1` / `LR-P3` 遇到升级中断、无响应或蓝牙搜不到，可按[如何用 USB 恢复录音设备](../how-to/usb-recovery.md)通过电脑重刷恢复。
