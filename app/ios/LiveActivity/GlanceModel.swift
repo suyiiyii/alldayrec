@@ -1382,12 +1382,20 @@ enum GlanceSessionStore {
     return trimmed
   }
 
+  private static func defaultContainerURL(for group: String) -> URL? {
+    #if canImport(Darwin)
+    return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
+    #else
+    return nil
+    #endif
+  }
+
   /// True only when an App Group ID is configured AND the signed binary actually has access to its shared
   /// container (`containerURL != nil`), preventing false positives when Info.plist carries an ID without the
   /// `com.apple.security.application-groups` entitlement.
   static func hasSharedContainer(
     appGroupId: String? = configuredAppGroupId(),
-    containerURL: (String) -> URL? = { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
+    containerURL: (String) -> URL? = defaultContainerURL(for:)
   ) -> Bool {
     guard let group = appGroupId?.trimmingCharacters(in: .whitespacesAndNewlines),
           !group.isEmpty, !group.contains("$(") else { return false }
@@ -1396,7 +1404,7 @@ enum GlanceSessionStore {
 
   static func sharedDefaults(
     appGroupId: String? = configuredAppGroupId(),
-    containerURL: (String) -> URL? = { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
+    containerURL: (String) -> URL? = defaultContainerURL(for:)
   ) -> UserDefaults {
     if let group = appGroupId?.trimmingCharacters(in: .whitespacesAndNewlines),
        !group.isEmpty, !group.contains("$("),
