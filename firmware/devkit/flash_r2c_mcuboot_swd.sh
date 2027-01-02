@@ -24,7 +24,7 @@ fi
 P=${SWD_PROBE:-}
 case "$TOOL" in
 pyocd)    run() { pyocd commander -W ${P:+-u "$P"} -t nrf52840 --no-config -O chip_erase=sector \
-                    -O auto_unlock=false "$@" </dev/null; } ;;
+                    -O auto_unlock=false -O cmsis_dap.limit_packets=true "$@" </dev/null; } ;;
 nrfjprog) run() { nrfjprog -f NRF52 ${P:+-s "$P"} "$@" </dev/null; } ;;
 probe-rs) run() { local c=$1; shift; probe-rs "$c" --non-interactive --chip nRF52840_xxAA ${P:+--probe "$P"} "$@" </dev/null; } ;;
 *) echo "needs pyocd (uv tool install pyocd), nrfjprog or probe-rs" >&2; exit 2 ;;
@@ -110,15 +110,19 @@ except ValueError as e:
     sys.exit(f"the image at 0xC000: {e}")
 print(f"merged.hex MCUboot + image {info['version']}, hash {info['hash'].hex()[:16]}")
 open(sys.argv[3] + ".bin", "wb").write(flash)
-with open(sys.argv[3] + ".hex", "w") as f:
-    def rec(at, kind, data):
-        b = bytes([len(data)]) + at.to_bytes(2, "big") + bytes([kind]) + data
-        f.write(f":{b.hex().upper()}{-sum(b) & 255:02X}\n")
-    for at in range(0, len(flash), 32):
-        if at % 0x10000 == 0:
-            rec(0, 4, (at >> 16).to_bytes(2, "big"))
-        rec(at & 0xFFFF, 0, flash[at:at + 32])
-    rec(0, 1, b"")
+def write_hex(path, start, stop):
+    with open(path, "w") as f:
+        def rec(at, kind, data):
+            b = bytes([len(data)]) + at.to_bytes(2, "big") + bytes([kind]) + data
+            f.write(f":{b.hex().upper()}{-sum(b) & 255:02X}\n")
+        for at in range(start, stop, 32):
+            if at % 0x10000 == 0 or at == start:
+                rec(0, 4, (at >> 16).to_bytes(2, "big"))
+            rec(at & 0xFFFF, 0, flash[at:at + 32])
+        rec(0, 1, b"")
+write_hex(sys.argv[3] + ".hex", 0, len(flash))
+for i in range(16):
+    write_hex(f"{sys.argv[3]}.{i}.hex", i * 0x10000, (i + 1) * 0x10000)
 P
 
 rc=0; check || rc=$?
@@ -128,12 +132,20 @@ rc=0; check || rc=$?
 [ "$(tr a-f A-F <<<"$ID")" = "$DEVID" ] || { echo "not flashed: this board is $DEVID, not $ID" >&2; exit 1; }
 
 echo "erasing and writing 1 MB, ~1 min: leave the wires alone"
-# a reset and halt first: a running MCUboot has write-protected itself until the next reset
+# a reset and halt first: a running MCUboot has write-protected itself until the next reset.
+# SYSRESETREQ does not stop an already-running nRF52840 WDT (30 s on r2c), and the CPU runs while a flash algorithm
+# programs; reload WDT.RR[0] (harmless when WDT is off) before programming and between 64 KB pyocd slices.
+WDT_RR0=0x40010600 WDT_RELOAD=0x6e524635
 case $TOOL in
-pyocd)    run --connect halt -O resume_on_disconnect=false -c "reset halt" -c "load $T/full.hex" -c "savemem 0 0x100000 $T/back.bin"
+pyocd)    cmds=(-c "reset halt")
+          for i in $(seq 0 15); do
+            cmds+=(-c "write32 $WDT_RR0 $WDT_RELOAD" -c "load $T/full.$i.hex")
+          done
+          cmds+=(-c "write32 $WDT_RR0 $WDT_RELOAD" -c "savemem 0 0x100000 $T/back.bin")
+          run --connect halt -O resume_on_disconnect=false "${cmds[@]}"
           cmp "$T/full.bin" "$T/back.bin" || { echo "VERIFY FAILED: flash again before the board is used" >&2; exit 1; }
           run --connect attach -O resume_on_disconnect=true -c reset ;;
-nrfjprog) run --halt; run --program "$T/full.hex" --sectorerase --verify; run --reset ;;
+nrfjprog) run --halt; run --memwr $WDT_RR0 --val $WDT_RELOAD; run --program "$T/full.hex" --sectorerase --verify; run --reset ;;
 probe-rs) run download --binary-format hex --verify --disable-progressbars "$T/full.hex"; run reset ;;
 esac
 echo "done, read back and the same. Take the probe off (pyocd releases debug mode on disconnect; with nrfjprog/probe-rs, power-cycle once if debug mode stays on), then:
