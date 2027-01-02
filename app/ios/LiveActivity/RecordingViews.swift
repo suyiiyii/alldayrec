@@ -149,8 +149,20 @@ enum Words {
       if let title, !title.isEmpty { return title }
       return people > 0 ? t("\(people) 人", "\(people) ppl") : t("对话摘要", "Summary")
     case .hiddenSummary:
-      return ""
+      return limited ? t("打开", "Open") : t("已过期", "Expired")
     }
+  }
+
+  static var expiredSummaryTitle: String {
+    t("AllDayRec · 摘要已过期", "AllDayRec · Summary expired")
+  }
+
+  static var expiredSummarySubtitle: String {
+    t("打开查看最新对话", "Open to view latest")
+  }
+
+  static var expiredSummaryExpandedSubtitle: String {
+    t("打开 App 查看最新对话", "Open app to view latest")
   }
 
   static func talkBadge(_ talk: RecordingAttributes.Talk) -> String {
@@ -522,6 +534,40 @@ struct LiveSummaryLockScreenView: View {
 }
 
 @available(iOS 17.0, *)
+struct ExpiredSummaryLockScreenView: View {
+  let palette: GlancePalette
+
+  var body: some View {
+    HStack(alignment: .center, spacing: 10) {
+      ZStack {
+        RoundedRectangle(cornerRadius: 9, style: .continuous)
+          .fill(palette.chipFill)
+        Image(systemName: "waveform")
+          .font(.system(.subheadline, design: .rounded, weight: .semibold))
+          .foregroundStyle(palette.secondary)
+      }
+      .frame(width: 28, height: 28)
+
+      VStack(alignment: .leading, spacing: 2) {
+        Text(Words.expiredSummaryTitle)
+          .font(.system(.subheadline, design: .rounded, weight: .semibold))
+          .foregroundStyle(palette.primary)
+          .lineLimit(1)
+          .minimumScaleFactor(0.85)
+        Text(Words.expiredSummarySubtitle)
+          .font(.system(.caption2, design: .rounded, weight: .medium))
+          .foregroundStyle(palette.secondary)
+          .lineLimit(1)
+          .minimumScaleFactor(0.85)
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, 12).padding(.vertical, 10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
+@available(iOS 17.0, *)
 struct LockScreenView: View {
   let s: RecordingAttributes.ContentState
   let stale: Bool
@@ -531,18 +577,20 @@ struct LockScreenView: View {
   var body: some View {
     let p = GlancePalette(scheme: scheme)
     let nowSec = Int64(Date().timeIntervalSince1970)
-    let session = GlanceSessionStore.load()
-    let activeTalk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session, requireSession: true)
-    let hiddenStale = GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session, requireSession: true)
-    let tone = activeTalk != nil ? p.normal : p.severityColor(severity(s))
+    let hasShared = GlanceSessionStore.hasSharedContainer()
+    let session = hasShared ? GlanceSessionStore.load() : nil
+    let activeTalk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session,
+                                                   requireSession: true, hasSharedContainer: hasShared)
+    let hiddenStale = GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session,
+                                                       requireSession: true, hasSharedContainer: hasShared)
+    let tone = activeTalk != nil ? p.normal : (hiddenStale ? p.secondary : p.severityColor(severity(s)))
     Group {
       if let talk = activeTalk {
         LiveSummaryLockScreenView(talk: talk, stale: stale, palette: p)
       } else if hiddenStale {
         // ActivityKit marked the card stale or staleAfter elapsed while the app is suspended:
-        // hide all conversation title, speakers, and summary text completely.
-        Color.clear
-          .frame(maxWidth: .infinity, minHeight: 1, maxHeight: 1)
+        // hide all private conversation content while rendering a compact neutral status card.
+        ExpiredSummaryLockScreenView(palette: p)
       } else {
         let chips = Words.chips(s, stale: stale)
         VStack(alignment: .leading, spacing: 4) {
@@ -630,18 +678,18 @@ private struct CompactLeading: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)  // the Dynamic Island is always black
-    let spec = GlanceModel.islandSpec(s, stale: stale, session: GlanceSessionStore.load(), requireSession: true)
-    if spec.trailing == .hiddenSummary {
-      EmptyView()
-    } else {
-      let tone = p.severityColor(spec.severity)
-      ZStack {
-        Circle().fill(tone.opacity(0.25))
-        Image(systemName: spec.leadingSymbol)
-          .font(.system(.caption, design: .rounded, weight: .bold))
-          .foregroundStyle(tone)
-      }.frame(width: 24, height: 24)
-    }
+    let hasShared = GlanceSessionStore.hasSharedContainer()
+    let session = hasShared ? GlanceSessionStore.load() : nil
+    let spec = GlanceModel.islandSpec(s, stale: stale, session: session,
+                                      requireSession: true, hasSharedContainer: hasShared)
+    let isHidden = spec.trailing == .hiddenSummary
+    let tone = isHidden ? Color.white.opacity(0.78) : p.severityColor(spec.severity)
+    ZStack {
+      Circle().fill(isHidden ? Color.white.opacity(0.16) : tone.opacity(0.25))
+      Image(systemName: spec.leadingSymbol)
+        .font(.system(.caption, design: .rounded, weight: .bold))
+        .foregroundStyle(tone)
+    }.frame(width: 24, height: 24)
   }
 }
 
@@ -678,29 +726,29 @@ private struct CompactTrailingContent: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)  // the Dynamic Island is always black
-    let spec = GlanceModel.islandSpec(s, stale: stale, session: GlanceSessionStore.load(), requireSession: true)
-    if spec.trailing == .hiddenSummary {
-      EmptyView()
-    } else {
-      let tone = p.severityColor(spec.severity)
-      let emphasized: Bool = {
-        switch spec.trailing {
-        case .alert, .lowBattery, .updating, .updateDone, .updateFailed: return true
-        case .today, .battery, .recording, .liveSummary, .hiddenSummary: return false
-        }
-      }()
-      let isSummary: Bool = {
-        if case .liveSummary = spec.trailing { return true }
-        return false
-      }()
-      Text(Words.compactTrailing(spec.trailing, limited: limited))
-        .font(.system(.caption2, design: .rounded, weight: emphasized ? .bold : .semibold))
-        .monospacedDigit()
-        .foregroundStyle(isSummary ? .white.opacity(0.92) : tone)
-        .lineLimit(1)
-        .minimumScaleFactor(0.75)
-        .frame(maxWidth: isSummary && !limited ? 92 : 48, alignment: .trailing)
-    }
+    let hasShared = GlanceSessionStore.hasSharedContainer()
+    let session = hasShared ? GlanceSessionStore.load() : nil
+    let spec = GlanceModel.islandSpec(s, stale: stale, session: session,
+                                      requireSession: true, hasSharedContainer: hasShared)
+    let tone = p.severityColor(spec.severity)
+    let emphasized: Bool = {
+      switch spec.trailing {
+      case .alert, .lowBattery, .updating, .updateDone, .updateFailed: return true
+      case .today, .battery, .recording, .liveSummary, .hiddenSummary: return false
+      }
+    }()
+    let isSummary: Bool = {
+      if case .liveSummary = spec.trailing { return true }
+      return false
+    }()
+    let isHidden = spec.trailing == .hiddenSummary
+    Text(Words.compactTrailing(spec.trailing, limited: limited))
+      .font(.system(.caption2, design: .rounded, weight: emphasized ? .bold : .semibold))
+      .monospacedDigit()
+      .foregroundStyle(isSummary ? .white.opacity(0.92) : (isHidden ? .white.opacity(0.72) : tone))
+      .lineLimit(1)
+      .minimumScaleFactor(0.75)
+      .frame(maxWidth: isSummary && !limited ? 92 : (isHidden && !limited ? 52 : 48), alignment: .trailing)
   }
 }
 
@@ -711,18 +759,18 @@ struct MinimalView: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)  // the Dynamic Island is always black
-    let spec = GlanceModel.islandSpec(s, stale: stale, session: GlanceSessionStore.load(), requireSession: true)
-    if spec.trailing == .hiddenSummary {
-      EmptyView()
-    } else {
-      let tone = p.severityColor(spec.severity)
-      ZStack {
-        Circle().fill(tone.opacity(0.25))
-        Image(systemName: spec.minimalSymbol)
-          .font(.system(.caption, design: .rounded, weight: .bold))
-          .foregroundStyle(tone)
-      }.frame(width: 24, height: 24)
-    }
+    let hasShared = GlanceSessionStore.hasSharedContainer()
+    let session = hasShared ? GlanceSessionStore.load() : nil
+    let spec = GlanceModel.islandSpec(s, stale: stale, session: session,
+                                      requireSession: true, hasSharedContainer: hasShared)
+    let isHidden = spec.trailing == .hiddenSummary
+    let tone = isHidden ? Color.white.opacity(0.78) : p.severityColor(spec.severity)
+    ZStack {
+      Circle().fill(isHidden ? Color.white.opacity(0.16) : tone.opacity(0.25))
+      Image(systemName: spec.minimalSymbol)
+        .font(.system(.caption, design: .rounded, weight: .bold))
+        .foregroundStyle(tone)
+    }.frame(width: 24, height: 24)
   }
 }
 
@@ -736,8 +784,10 @@ struct ExpandedLeading: View {
   var body: some View {
     let p = GlancePalette(scheme: .dark)
     let nowSec = Int64(Date().timeIntervalSince1970)
-    let session = GlanceSessionStore.load()
-    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session, requireSession: true) {
+    let hasShared = GlanceSessionStore.hasSharedContainer()
+    let session = hasShared ? GlanceSessionStore.load() : nil
+    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session,
+                                                requireSession: true, hasSharedContainer: hasShared) {
       HStack(spacing: 6) {
         Image(systemName: "text.bubble.fill")
           .font(.system(.subheadline, design: .rounded, weight: .semibold))
@@ -747,8 +797,14 @@ struct ExpandedLeading: View {
           .foregroundStyle(.white)
           .lineLimit(1)
       }
-    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session, requireSession: true) {
-      EmptyView()
+    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session,
+                                               requireSession: true, hasSharedContainer: hasShared) {
+      ZStack {
+        Circle().fill(Color.white.opacity(0.16))
+        Image(systemName: "waveform")
+          .font(.system(.caption, design: .rounded, weight: .bold))
+          .foregroundStyle(.white.opacity(0.78))
+      }.frame(width: 24, height: 24)
     } else {
       let tone = p.severityColor(severity(s))
       VStack(alignment: .leading, spacing: 1) {
@@ -771,8 +827,10 @@ struct ExpandedTrailing: View {
   var body: some View {
     let p = GlancePalette(scheme: .dark)
     let nowSec = Int64(Date().timeIntervalSince1970)
-    let session = GlanceSessionStore.load()
-    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session, requireSession: true) {
+    let hasShared = GlanceSessionStore.hasSharedContainer()
+    let session = hasShared ? GlanceSessionStore.load() : nil
+    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session,
+                                                requireSession: true, hasSharedContainer: hasShared) {
       Group {
         if let clock = Words.summaryClock(talk.updatedAt) {
           Text(clock).monospacedDigit()
@@ -783,8 +841,12 @@ struct ExpandedTrailing: View {
       .font(.system(.caption, design: .rounded, weight: .semibold))
       .foregroundStyle(.white.opacity(0.72))
       .lineLimit(1)
-    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session, requireSession: true) {
-      EmptyView()
+    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session,
+                                               requireSession: true, hasSharedContainer: hasShared) {
+      Text(Words.t("打开", "Open"))
+        .font(.system(.caption, design: .rounded, weight: .semibold))
+        .foregroundStyle(.white.opacity(0.68))
+        .lineLimit(1)
     } else {
       let tone = p.severityColor(severity(s))
       Group {
@@ -816,8 +878,10 @@ struct ExpandedBottom: View {
   var body: some View {
     let p = GlancePalette(scheme: .dark)
     let nowSec = Int64(Date().timeIntervalSince1970)
-    let session = GlanceSessionStore.load()
-    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session, requireSession: true) {
+    let hasShared = GlanceSessionStore.hasSharedContainer()
+    let session = hasShared ? GlanceSessionStore.load() : nil
+    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session,
+                                                requireSession: true, hasSharedContainer: hasShared) {
       let speakers = talk.effectiveSpeakers
       let count = talk.effectiveSpeakerCount
       let summaryBody = Words.resolvedBody(talk)
@@ -834,8 +898,20 @@ struct ExpandedBottom: View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session, requireSession: true) {
-      EmptyView()
+    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session,
+                                               requireSession: true, hasSharedContainer: hasShared) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(Words.expiredSummaryTitle)
+          .font(.system(.subheadline, design: .rounded, weight: .semibold))
+          .foregroundStyle(.white)
+          .lineLimit(1)
+          .minimumScaleFactor(0.85)
+        Text(Words.expiredSummaryExpandedSubtitle)
+          .font(.system(.caption, design: .rounded, weight: .regular))
+          .foregroundStyle(.white.opacity(0.75))
+          .lineLimit(2)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
     } else {
       let tone = p.severityColor(severity(s))
       let chips = Words.chips(s, stale: stale)
@@ -873,7 +949,7 @@ struct ExpandedGallery: View {
       HStack {
         ExpandedLeading(s: s, stale: stale)
         Spacer(minLength: 6)
-        ExpandedTrailing(s: s)
+        ExpandedTrailing(s: s, stale: stale)
       }
       ExpandedBottom(s: s, stale: stale)
     }

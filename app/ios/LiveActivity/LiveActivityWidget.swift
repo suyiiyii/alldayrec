@@ -39,13 +39,16 @@ struct RecordingControl: ControlWidget {
 struct RecordingLiveActivity: Widget {
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: RecordingAttributes.self) { ctx in
-      let session = GlanceSessionStore.load()
+      let hasShared = GlanceSessionStore.hasSharedContainer()
+      let session = hasShared ? GlanceSessionStore.load() : nil
       LockScreenView(s: ctx.state, stale: ctx.isStale)
-        .widgetURL(GlanceLink.url(for: ctx.state, stale: ctx.isStale, session: session, requireSession: true))
+        .widgetURL(GlanceLink.url(for: ctx.state, stale: ctx.isStale, session: session,
+                                  requireSession: true, hasSharedContainer: hasShared))
     } dynamicIsland: { ctx in
       let s = ctx.state
       let isStale = ctx.isStale
-      let session = GlanceSessionStore.load()
+      let hasShared = GlanceSessionStore.hasSharedContainer()
+      let session = hasShared ? GlanceSessionStore.load() : nil
       return DynamicIsland {
         DynamicIslandExpandedRegion(.leading) { ExpandedLeading(s: s, stale: isStale) }
         DynamicIslandExpandedRegion(.trailing) { ExpandedTrailing(s: s, stale: isStale) }
@@ -57,7 +60,8 @@ struct RecordingLiveActivity: Widget {
       } minimal: {
         MinimalView(s: s, stale: isStale)
       }
-      .widgetURL(GlanceLink.url(for: s, stale: isStale, session: session, requireSession: true))
+      .widgetURL(GlanceLink.url(for: s, stale: isStale, session: session,
+                                requireSession: true, hasSharedContainer: hasShared))
     }
   }
 }

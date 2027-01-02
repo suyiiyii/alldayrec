@@ -558,10 +558,12 @@ enum GlanceLink {
   static func url(for state: GlanceState, stale: Bool = false,
                   nowSec: Int64 = Int64(Date().timeIntervalSince1970),
                   session: GlanceModel.SessionScope? = nil,
-                  requireSession: Bool = false) -> URL? {
+                  requireSession: Bool = false,
+                  hasSharedContainer: Bool = true) -> URL? {
     if state.mode == .updating { return URL(string: "\(scheme)://device") }
     if let talk = GlanceModel.activeDisplayTalk(state, stale: stale, nowSec: nowSec,
-                                                session: session, requireSession: requireSession) {
+                                                session: session, requireSession: requireSession,
+                                                hasSharedContainer: hasSharedContainer) {
       if let raw = talk.deepLink, let u = URL(string: raw), host(u) != nil { return u }
       if let cid = talk.conversationId, let u = conversationURL(id: cid) { return u }
       return URL(string: "\(scheme)://live")
@@ -690,18 +692,52 @@ enum GlanceModel {
     return (existingMode == .updating) != (targetMode == .updating)
   }
 
+  /// True when the activity state was issued locally by Runner with a non-empty owner key and a session
+  /// generation (as opposed to an unauthenticated remote APNs push carrying neither stamp).
+  static func hasLocalSessionStamp(_ state: GlanceState) -> Bool {
+    guard let owner = state.ownerKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !owner.isEmpty,
+          state.sessionGen != nil else { return false }
+    return true
+  }
+
+  /// Seconds remaining until `state.talk.staleAfter` expires (`0` when already expired, `nil` when not applicable).
+  static func expiryCleanupDelay(state: GlanceState?, nowSec: Int64) -> TimeInterval? {
+    guard let state, state.mode != .updating, let talk = state.talk,
+          let staleAfter = talk.staleAfter, staleAfter > 0 else { return nil }
+    return max(0, TimeInterval(staleAfter - nowSec))
+  }
+
   /// Returns the live summary to render only when the activity is not `.updating`, not stale, not expired,
-  /// and matches the active account/server/generation/floor. When `requireSession` is true (all real widget
-  /// display and deep-link entries), a missing or corrupt shared session (`session == nil`) fails closed (P1-1b).
+  /// and authorized for the current session:
+  /// - When `session` is present, strict `matchesSession` validation always applies.
+  /// - When `requireSession` is true and `session == nil`:
+  ///   - With a real shared App Group container (`hasSharedContainer == true`), missing/corrupt shared session
+  ///     fails closed (`nil`, P1-1b).
+  ///   - Without a shared App Group container (`hasSharedContainer == false`), the Widget Extension cannot read
+  ///     Runner's sandboxed `UserDefaults.standard`: allow locally stamped Runner activities (`ownerKey` +
+  ///     `sessionGen`, immediately torn down by Runner on logout/switch/toggle-off), while keeping remote
+  ///     unstamped APNs pushes strictly fail-closed (`nil`).
   static func activeDisplayTalk(_ state: GlanceState, stale: Bool, nowSec: Int64,
                                 session: SessionScope? = nil,
-                                requireSession: Bool = false) -> GlanceTalk? {
+                                requireSession: Bool = false,
+                                hasSharedContainer: Bool = true) -> GlanceTalk? {
     guard state.mode != .updating, let talk = state.talk,
           talk.isDisplayableLiveSummary(stale: stale, nowSec: nowSec) else { return nil }
-    if requireSession && session == nil { return nil }
     if let session {
-      let isRemote = state.ownerKey == nil && state.sessionGen == nil
+      let isRemote = !hasLocalSessionStamp(state)
       guard matchesSession(state, scope: session, isRemote: isRemote) else { return nil }
+      return talk
+    }
+    if requireSession {
+      if hasSharedContainer { return nil }
+      guard hasLocalSessionStamp(state) else { return nil }
+      if let tOwner = talk.ownerKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+         !tOwner.isEmpty,
+         let sOwner = state.ownerKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+         tOwner != sOwner {
+        return nil
+      }
     }
     return talk
   }
@@ -710,9 +746,11 @@ enum GlanceModel {
   /// whose content must be hidden.
   static func isHiddenStaleSummary(_ state: GlanceState, stale: Bool, nowSec: Int64,
                                    session: SessionScope? = nil,
-                                   requireSession: Bool = false) -> Bool {
+                                   requireSession: Bool = false,
+                                   hasSharedContainer: Bool = true) -> Bool {
     state.mode != .updating && state.talk != nil &&
-      activeDisplayTalk(state, stale: stale, nowSec: nowSec, session: session, requireSession: requireSession) == nil
+      activeDisplayTalk(state, stale: stale, nowSec: nowSec, session: session,
+                        requireSession: requireSession, hasSharedContainer: hasSharedContainer) == nil
   }
 
   /// Strict on-demand Live Activity gate:
@@ -961,7 +999,8 @@ enum GlanceModel {
   static func islandSpec(_ s: GlanceState, stale: Bool = false,
                          nowSec: Int64 = Int64(Date().timeIntervalSince1970),
                          session: SessionScope? = nil,
-                         requireSession: Bool = false) -> GlanceIslandSpec {
+                         requireSession: Bool = false,
+                         hasSharedContainer: Bool = true) -> GlanceIslandSpec {
     let sev = severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
                        behindDeferred: s.behindDeferred, dfuStage: s.dfuStage,
                        lowBatteryPct: s.lowBatteryPct, backlogBehindS: s.backlogBehindS,
@@ -977,18 +1016,20 @@ enum GlanceModel {
       }
       return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: trailing)
     }
-    if let talk = activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session, requireSession: requireSession) {
+    if let talk = activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session,
+                                    requireSession: requireSession, hasSharedContainer: hasSharedContainer) {
       return GlanceIslandSpec(
         severity: .normal,
         leadingSymbol: "text.bubble.fill",
         minimalSymbol: "text.bubble.fill",
         trailing: .liveSummary(title: talk.effectiveTitle, people: talk.effectiveSpeakerCount))
     }
-    if isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session, requireSession: requireSession) {
+    if isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session,
+                            requireSession: requireSession, hasSharedContainer: hasSharedContainer) {
       return GlanceIslandSpec(
         severity: .normal,
-        leadingSymbol: "circle.fill",
-        minimalSymbol: "circle.fill",
+        leadingSymbol: "waveform",
+        minimalSymbol: "waveform",
         trailing: .hiddenSummary)
     }
     if s.mode == .away {
@@ -1341,8 +1382,34 @@ enum GlanceSessionStore {
     return trimmed
   }
 
-  static func sharedDefaults(appGroupId: String? = configuredAppGroupId()) -> UserDefaults {
-    if let group = appGroupId, !group.isEmpty, let shared = UserDefaults(suiteName: group) {
+  private static func defaultContainerURL(for group: String) -> URL? {
+    #if canImport(Darwin)
+    return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
+    #else
+    return nil
+    #endif
+  }
+
+  /// True only when an App Group ID is configured AND the signed binary actually has access to its shared
+  /// container (`containerURL != nil`), preventing false positives when Info.plist carries an ID without the
+  /// `com.apple.security.application-groups` entitlement.
+  static func hasSharedContainer(
+    appGroupId: String? = configuredAppGroupId(),
+    containerURL: (String) -> URL? = defaultContainerURL(for:)
+  ) -> Bool {
+    guard let group = appGroupId?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !group.isEmpty, !group.contains("$(") else { return false }
+    return containerURL(group) != nil
+  }
+
+  static func sharedDefaults(
+    appGroupId: String? = configuredAppGroupId(),
+    containerURL: (String) -> URL? = defaultContainerURL(for:)
+  ) -> UserDefaults {
+    if let group = appGroupId?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !group.isEmpty, !group.contains("$("),
+       containerURL(group) != nil,
+       let shared = UserDefaults(suiteName: group) {
       return shared
     }
     return .standard

@@ -1592,4 +1592,194 @@ do {
   check(WidgetToggleEvaluator.resolveSource(prefsSource: "ble", snapshotSource: "ble", activeSource: "both"), "mic", "ble prefs + ble snapshot + both resolves to mic")
 }
 
+// MARK: No-App-Group local Live Activity display, remote fail-closed, neutral expired spec & expiry cleanup
+
+do {
+  let nowSec: Int64 = 1_767_034_800
+
+  // 1. GlanceSessionStore.hasSharedContainer verifies BOTH non-empty ID and non-nil containerURL.
+  check(GlanceSessionStore.hasSharedContainer(appGroupId: nil, containerURL: { _ in URL(fileURLWithPath: "/tmp") }), false,
+        "nil App Group ID means no shared container")
+  check(GlanceSessionStore.hasSharedContainer(appGroupId: "", containerURL: { _ in URL(fileURLWithPath: "/tmp") }), false,
+        "empty App Group ID means no shared container")
+  check(GlanceSessionStore.hasSharedContainer(appGroupId: "$(LR_APP_GROUP)", containerURL: { _ in URL(fileURLWithPath: "/tmp") }), false,
+        "unresolved xcconfig variable means no shared container")
+  check(GlanceSessionStore.hasSharedContainer(appGroupId: "group.example.app", containerURL: { _ in nil }), false,
+        "configured ID without entitlement containerURL returns false")
+  check(GlanceSessionStore.hasSharedContainer(appGroupId: "group.example.app", containerURL: { _ in URL(fileURLWithPath: "/tmp") }), true,
+        "configured ID with real containerURL returns true")
+
+  let localTalk = GlanceTalk(
+    going: true,
+    people: 2,
+    minutes: 4,
+    topic: nil,
+    summarized: false,
+    todos: 0,
+    conversationId: "c_local_nogroup",
+    title: "产品需求评审",
+    summary: "确认锁屏实时摘要在无共享容器环境下正常展示。",
+    speakers: ["Alice", "Bob"],
+    updatedAt: nowSec,
+    staleAfter: nowSec + 1800,
+    ownerKey: "owner-local"
+  )
+  let localStamped = GlanceState(
+    mode: .recording,
+    source: "mic",
+    talk: localTalk,
+    ownerKey: "owner-local",
+    sessionGen: 3
+  )
+  let remoteUnstamped = GlanceState(
+    mode: .recording,
+    source: "mic",
+    talk: GlanceTalk(
+      going: false,
+      people: 2,
+      minutes: 0,
+      summarized: true,
+      conversationId: "c_remote_apns",
+      title: "远端推送摘要",
+      summary: "无共享容器且无本机身份戳时必须保持关闭。",
+      speakers: ["Alice"],
+      updatedAt: nowSec,
+      staleAfter: nowSec + 1800
+    ),
+    ownerKey: nil,
+    sessionGen: nil
+  )
+  let partialStampNoGen = GlanceState(mode: .recording, source: "mic", talk: localTalk, ownerKey: "owner-local", sessionGen: nil)
+  let partialStampEmptyOwner = GlanceState(mode: .recording, source: "mic", talk: localTalk, ownerKey: "  ", sessionGen: 3)
+  let mismatchedTalkOwner = GlanceState(
+    mode: .recording,
+    source: "mic",
+    talk: GlanceTalk(going: true, conversationId: "c_bad", title: "冲突", summary: "冲突摘要", updatedAt: nowSec, staleAfter: nowSec + 1800, ownerKey: "owner-other"),
+    ownerKey: "owner-local",
+    sessionGen: 3
+  )
+
+  // 2. Without App Group (hasSharedContainer: false, session: nil): local Runner-stamped activity displays normally.
+  check(GlanceModel.hasLocalSessionStamp(localStamped), true, "local stamped state recognized")
+  check(GlanceModel.hasLocalSessionStamp(remoteUnstamped), false, "remote unstamped state is not local")
+  check(GlanceModel.hasLocalSessionStamp(partialStampNoGen), false, "missing sessionGen is not local")
+  check(GlanceModel.hasLocalSessionStamp(partialStampEmptyOwner), false, "blank ownerKey is not local")
+
+  check(
+    GlanceModel.activeDisplayTalk(localStamped, stale: false, nowSec: nowSec, session: nil,
+                                  requireSession: true, hasSharedContainer: false)?.conversationId,
+    "c_local_nogroup",
+    "no-App-Group local Runner activity displays summary"
+  )
+  check(
+    GlanceModel.isHiddenStaleSummary(localStamped, stale: false, nowSec: nowSec, session: nil,
+                                     requireSession: true, hasSharedContainer: false),
+    false,
+    "no-App-Group local Runner activity is not hidden"
+  )
+  check(
+    GlanceLink.url(for: localStamped, stale: false, nowSec: nowSec, session: nil,
+                   requireSession: true, hasSharedContainer: false)?.absoluteString,
+    "alldayrec://conversation/c_local_nogroup",
+    "no-App-Group local Runner activity preserves conversation deep link"
+  )
+  check(
+    GlanceModel.islandSpec(localStamped, stale: false, nowSec: nowSec, session: nil,
+                           requireSession: true, hasSharedContainer: false),
+    GlanceIslandSpec(severity: .normal, leadingSymbol: "text.bubble.fill", minimalSymbol: "text.bubble.fill",
+                     trailing: .liveSummary(title: "产品需求评审", people: 2)),
+    "no-App-Group local Runner activity renders live summary on Dynamic Island"
+  )
+
+  // 3. Without App Group (hasSharedContainer: false, session: nil): remote / partial / mismatched stays fail-closed.
+  for (label, badState) in [
+    ("remote unstamped", remoteUnstamped),
+    ("missing sessionGen", partialStampNoGen),
+    ("empty ownerKey", partialStampEmptyOwner),
+    ("mismatched talk.ownerKey", mismatchedTalkOwner),
+  ] {
+    check(
+      GlanceModel.activeDisplayTalk(badState, stale: false, nowSec: nowSec, session: nil,
+                                    requireSession: true, hasSharedContainer: false),
+      nil,
+      "no-App-Group \(label) stays fail-closed"
+    )
+    check(
+      GlanceModel.isHiddenStaleSummary(badState, stale: false, nowSec: nowSec, session: nil,
+                                       requireSession: true, hasSharedContainer: false),
+      true,
+      "no-App-Group \(label) routes to neutral hidden summary state"
+    )
+    check(
+      GlanceLink.url(for: badState, stale: false, nowSec: nowSec, session: nil,
+                     requireSession: true, hasSharedContainer: false),
+      nil,
+      "no-App-Group \(label) exposes no conversation deep link"
+    )
+  }
+
+  // 4. With App Group (hasSharedContainer: true): missing or mismatched session still fails closed even for local activity.
+  check(
+    GlanceModel.activeDisplayTalk(localStamped, stale: false, nowSec: nowSec, session: nil,
+                                  requireSession: true, hasSharedContainer: true),
+    nil,
+    "with App Group, missing session still fails closed for local activity"
+  )
+  let wrongSession = GlanceModel.SessionScope(ownerKey: "owner-other", server: nil, accountId: nil, generation: 3, floorSec: 0)
+  check(
+    GlanceModel.activeDisplayTalk(localStamped, stale: false, nowSec: nowSec, session: wrongSession,
+                                  requireSession: true, hasSharedContainer: true),
+    nil,
+    "with App Group, wrong session fails closed for local activity"
+  )
+  let matchingSession = GlanceModel.SessionScope(ownerKey: "owner-local", server: nil, accountId: nil, generation: 3, floorSec: 0)
+  check(
+    GlanceModel.activeDisplayTalk(localStamped, stale: false, nowSec: nowSec, session: matchingSession,
+                                  requireSession: true, hasSharedContainer: true)?.conversationId,
+    "c_local_nogroup",
+    "with App Group, matching session displays local activity"
+  )
+
+  // 5. Expired / stale local activity hides all private content, exposes nil deep link, and uses neutral waveform spec.
+  let staleSpec = GlanceModel.islandSpec(localStamped, stale: true, nowSec: nowSec, session: nil,
+                                         requireSession: true, hasSharedContainer: false)
+  check(staleSpec, GlanceIslandSpec(severity: .normal, leadingSymbol: "waveform", minimalSymbol: "waveform",
+                                    trailing: .hiddenSummary),
+        "stale summary renders neutral waveform icon instead of empty/circle")
+  check(GlanceLink.url(for: localStamped, stale: true, nowSec: nowSec, session: nil,
+                       requireSession: true, hasSharedContainer: false),
+        nil, "stale local activity exposes no private deep link")
+  check(GlanceModel.activeDisplayTalk(localStamped, stale: false, nowSec: nowSec + 1800, session: nil,
+                                      requireSession: true, hasSharedContainer: false),
+        nil, "expired local activity past staleAfter hides summary")
+  check(GlanceModel.isHiddenStaleSummary(localStamped, stale: false, nowSec: nowSec + 1800, session: nil,
+                                         requireSession: true, hasSharedContainer: false),
+        true, "expired local activity marks hiddenStale")
+
+  // 6. Lifecycle expiry cleanup delay and endAll plan when staleAfter elapses or activity becomes .stale.
+  check(GlanceModel.expiryCleanupDelay(state: localStamped, nowSec: nowSec), 1800, "fresh activity schedules cleanup at staleAfter")
+  check(GlanceModel.expiryCleanupDelay(state: localStamped, nowSec: nowSec + 1800), 0, "expired activity schedules immediate cleanup")
+  check(GlanceModel.expiryCleanupDelay(state: GlanceState(mode: .updating, source: "ble", dfuStage: .uploading, dfuPct: 50), nowSec: nowSec),
+        nil, "OTA activity has no summary expiry cleanup delay")
+
+  let expiredResolved = GlanceModel.resolveLiveSummaryState(
+    localState: nil,
+    existingRemoteState: localStamped,
+    existingRemoteStale: false,
+    glanceEnabled: true,
+    nowSec: nowSec + 1800,
+    session: matchingSession
+  )
+  check(expiredResolved, nil, "resolveLiveSummaryState drops expired activity at staleAfter")
+  let cleanupPlan = GlanceModel.plan(
+    recording: expiredResolved != nil,
+    activities: [GlanceActivity(startedAt: Date(timeIntervalSince1970: Double(nowSec)), state: .stale)],
+    pendingTarget: nil,
+    appActive: false,
+    supportsScheduled: false,
+    now: Date(timeIntervalSince1970: Double(nowSec + 1800))
+  )
+  check(cleanupPlan.endAll, true, "expired/stale activity triggers endAll even in background")
+}
+
 print("livecheck ok")
