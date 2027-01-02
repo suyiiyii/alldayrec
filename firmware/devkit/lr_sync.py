@@ -23,7 +23,7 @@ import time
 import wave
 from pathlib import Path
 
-from bleak import BleakClient, BleakScanner
+import lr_auth
 
 U = lambda n: f"7c3e{n:04x}-1a2b-4c5d-8e9f-6c6976657265"
 TIME, CTRL, DATA, LIVE = U(1), U(2), U(3), U(4)
@@ -185,95 +185,97 @@ def decode(frames) -> bytes:
     return b"".join(map(decoder(), frames))
 
 
-async def main(out: Path, delete: bool, name: str, follow: float, server: str | None, token: str):
-    dev = await BleakScanner.find_device_by_filter(
-        lambda d, a: U(0) in a.service_uuids and (a.local_name or "").startswith(name), 20)
-    if not dev:
-        sys.exit("no device")
-    async with BleakClient(dev) as c:
-        replies, data, live = asyncio.Queue(), {}, {}
-        last = [time.time()]  # the last DATA notify: a file takes as long as it takes while bytes keep coming
+async def main(out: Path, delete: bool, name: str, follow: float, server: str | None, token: str,
+               auth: lr_auth.AuthOptions | None = None):
+    try:
+        conn = lr_auth.open_board(name, service_uuid=U(0), auth=auth, timeout=20.0)
+        async with conn as c:
+            dev_name = c.name
+            replies, data, live = asyncio.Queue(), {}, {}
+            last = [time.time()]  # the last DATA notify: a file takes as long as it takes while bytes keep coming
 
-        def on_data(_, d):
-            data[struct.unpack_from("<I", d)[0]] = bytes(d[4:])
-            last[0] = time.time()
+            def on_data(_, d):
+                data[struct.unpack_from("<I", d)[0]] = bytes(d[4:])
+                last[0] = time.time()
 
-        await c.start_notify(CTRL, lambda _, d: replies.put_nowait(bytes(d)))
-        await c.start_notify(DATA, on_data)
-        if follow:  # before LIST: nothing the stream adds after it is missed
-            await c.start_notify(LIVE, lambda _, d: live.setdefault(struct.unpack_from("<I", d)[0], {}).__setitem__(
-                struct.unpack_from("<I", d, 4)[0], bytes(d[8:])))
-        now = int(time.time() * 1000)
-        await c.write_gatt_char(TIME, struct.pack("<Q", now), response=True)  # a 'T' record, into the stream
-        boot, frame, store, free_kb, total_kb = struct.unpack("<HIhII", (await c.read_gatt_char(TIME))[:16])
-        print(f"boot {boot}, frame {frame} = {dt.datetime.fromtimestamp(now / 1000)}, store {store}, "
-              f"card {free_kb / 1024:.0f} of {total_kb / 1024:.0f} MB free")
+            await c.start_notify(CTRL, lambda _, d: replies.put_nowait(bytes(d)))
+            await c.start_notify(DATA, on_data)
+            if follow:  # before LIST: nothing the stream adds after it is missed
+                await c.start_notify(LIVE, lambda _, d: live.setdefault(struct.unpack_from("<I", d)[0], {}).__setitem__(
+                    struct.unpack_from("<I", d, 4)[0], bytes(d[8:])))
+            now = int(time.time() * 1000)
+            await c.write_gatt_char(TIME, struct.pack("<Q", now), response=True)  # a 'T' record, into the stream
+            boot, frame, store, free_kb, total_kb = struct.unpack("<HIhII", (await c.read_gatt_char(TIME))[:16])
+            print(f"boot {boot}, frame {frame} = {dt.datetime.fromtimestamp(now / 1000)}, store {store}, "
+                  f"card {free_kb / 1024:.0f} of {total_kb / 1024:.0f} MB free")
 
-        async def listing():
-            await c.write_gatt_char(CTRL, b"\x01", response=True)
-            files = []
-            while (r := await asyncio.wait_for(replies.get(), 10))[0] != 0x80:
-                files.append(struct.unpack_from("<II", r, 1))
-            return files, struct.unpack_from("<I", r, 2)[0]
+            async def listing():
+                await c.write_gatt_char(CTRL, b"\x01", response=True)
+                files = []
+                while (r := await asyncio.wait_for(replies.get(), 10))[0] != 0x80:
+                    files.append(struct.unpack_from("<II", r, 1))
+                return files, struct.unpack_from("<I", r, 2)[0]
 
-        async def read(f: int, off: int) -> dict[int, bytes]:
-            """READ from off to where the card's file ends (the open one: what the stream has finished)."""
-            data.clear()
-            last[0] = time.time()
-            await c.write_gatt_char(CTRL, struct.pack("<BII", 2, f, off), response=True)
-            while True:
-                try:
-                    if (await asyncio.wait_for(replies.get(), 5))[0] == 0x82:
-                        return dict(data)
-                except TimeoutError:
-                    if time.time() - last[0] > 15:
-                        sys.exit(f"{f:08X}: stalled")
+            async def read(f: int, off: int) -> dict[int, bytes]:
+                """READ from off to where the card's file ends (the open one: what the stream has finished)."""
+                data.clear()
+                last[0] = time.time()
+                await c.write_gatt_char(CTRL, struct.pack("<BII", 2, f, off), response=True)
+                while True:
+                    try:
+                        if (await asyncio.wait_for(replies.get(), 5))[0] == 0x82:
+                            return dict(data)
+                    except TimeoutError:
+                        if time.time() - last[0] > 15:
+                            sys.exit(f"{f:08X}: stalled")
 
-        files, open_file = await listing() if not store else ([], None)
-        print("files:", [(f"{f:08X}", s) for f, s in files], f"open {open_file:08X}" if open_file is not None else "")
-        got = {}
-        for f, size in files:
-            t = time.time()
-            b, hole = assemble(await read(f, 0))
-            ok = hole is None and len(b) >= size  # the open file grows while it is read
-            t = time.time() - t
-            print(f"{f:08X}: {len(b)} B of {size} in {t:.1f} s, {len(b) / 1024 / t:.1f} KB/s{'' if ok else '  INCOMPLETE'}")
-            if ok:
-                got[f] = b
-        if follow:
-            print(f"following the stream for {follow:.0f} s")
-            await asyncio.sleep(follow)
-            await c.stop_notify(LIVE)
-            for f, parts in sorted(live.items()):
-                # the mirror: what READ took, then the stream; a hole (a lost notify) is READ again from there
-                b, hole = assemble({0: got.get(f, b""), **parts})
-                if hole is not None:
-                    print(f"{f:08X}: hole at {hole}, READ from there")
-                    b, hole = assemble({0: b, **(await read(f, len(b))), **parts})
-                card, _ = assemble(await read(f, 0))  # the card's copy, now
-                n = min(len(b), len(card))
-                print(f"{f:08X}: stream {len(b)} B, card {len(card)} B, first {n} B "
-                      f"{'the same' if b[:n] == card[:n] else 'DIFFER'}{'' if hole is None else f', hole at {hole}'}")
-                got[f] = b
-        for f, b in got.items():
-            (out / f"{f:08X}.BIN").write_bytes(b)  # as on the card, for a second look
-        for i, (start, frames, at) in enumerate(runs(got)):
-            when = dt.datetime.fromtimestamp(start / 1000).strftime("%m%d-%H%M%S.%f")[:-3] if start else "undated"
-            p = out / f"{i:03d}-{when}.wav"
-            with wave.open(str(p), "wb") as w:
-                w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000), w.writeframes(decode(frames))
-            sent = ""
-            if server and start:
-                upload(server, token, dev.name, at, frames)  # a failure stops here: nothing is deleted
-                sent = f", sent as {dev.name}"
-            print(f"run {i}: {len(frames) * FRAME_MS / 1000:.2f} s from {when} -> {p.name}{sent}")
-        if delete:
-            for f in got:
-                if f == open_file:
-                    continue  # the stream goes on in it
-                await c.write_gatt_char(CTRL, struct.pack("<BI", 4, f), response=True)
-                r = await asyncio.wait_for(replies.get(), 10)
-                print(f"delete {f:08X}: {struct.unpack_from('<b', r, 5)[0]}")
+            files, open_file = await listing() if not store else ([], None)
+            print("files:", [(f"{f:08X}", s) for f, s in files], f"open {open_file:08X}" if open_file is not None else "")
+            got = {}
+            for f, size in files:
+                t = time.time()
+                b, hole = assemble(await read(f, 0))
+                ok = hole is None and len(b) >= size  # the open file grows while it is read
+                t = time.time() - t
+                print(f"{f:08X}: {len(b)} B of {size} in {t:.1f} s, {len(b) / 1024 / t:.1f} KB/s{'' if ok else '  INCOMPLETE'}")
+                if ok:
+                    got[f] = b
+            if follow:
+                print(f"following the stream for {follow:.0f} s")
+                await asyncio.sleep(follow)
+                await c.stop_notify(LIVE)
+                for f, parts in sorted(live.items()):
+                    # the mirror: what READ took, then the stream; a hole (a lost notify) is READ again from there
+                    b, hole = assemble({0: got.get(f, b""), **parts})
+                    if hole is not None:
+                        print(f"{f:08X}: hole at {hole}, READ from there")
+                        b, hole = assemble({0: b, **(await read(f, len(b))), **parts})
+                    card, _ = assemble(await read(f, 0))  # the card's copy, now
+                    n = min(len(b), len(card))
+                    print(f"{f:08X}: stream {len(b)} B, card {len(card)} B, first {n} B "
+                          f"{'the same' if b[:n] == card[:n] else 'DIFFER'}{'' if hole is None else f', hole at {hole}'}")
+                    got[f] = b
+            for f, b in got.items():
+                (out / f"{f:08X}.BIN").write_bytes(b)  # as on the card, for a second look
+            for i, (start, frames, at) in enumerate(runs(got)):
+                when = dt.datetime.fromtimestamp(start / 1000).strftime("%m%d-%H%M%S.%f")[:-3] if start else "undated"
+                p = out / f"{i:03d}-{when}.wav"
+                with wave.open(str(p), "wb") as w:
+                    w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000), w.writeframes(decode(frames))
+                sent = ""
+                if server and start:
+                    upload(server, token, dev_name, at, frames)  # a failure stops here: nothing is deleted
+                    sent = f", sent as {dev_name}"
+                print(f"run {i}: {len(frames) * FRAME_MS / 1000:.2f} s from {when} -> {p.name}{sent}")
+            if delete:
+                for f in got:
+                    if f == open_file:
+                        continue  # the stream goes on in it
+                    await c.write_gatt_char(CTRL, struct.pack("<BI", 4, f), response=True)
+                    r = await asyncio.wait_for(replies.get(), 10)
+                    print(f"delete {f:08X}: {struct.unpack_from('<b', r, 5)[0]}")
+    except (TimeoutError, lr_auth.AuthError) as e:
+        sys.exit(str(e))
 
 
 #
@@ -477,22 +479,22 @@ def timeline(recs):
         yield seq, when, boot, name, fmt(x, a, b)
 
 
-async def log(name: str, start: int):
-    dev = await BleakScanner.find_device_by_filter(
-        lambda d, a: U(0) in a.service_uuids and (a.local_name or "").startswith(name), 20)
-    if not dev:
-        sys.exit("no device")
-    async with BleakClient(dev) as c:
-        # this boot's frames on the wall clock: the TIME write is an event too
-        await c.write_gatt_char(TIME, struct.pack("<Q", int(time.time() * 1000)), response=True)
-        replies, packets = asyncio.Queue(), []
-        await c.start_notify(CTRL, lambda _, d: replies.put_nowait(bytes(d)))
-        await c.start_notify(DATA, lambda _, d: packets.append(bytes(d)))
-        await c.write_gatt_char(CTRL, struct.pack("<BI", 7, start), response=True)
-        while (r := await asyncio.wait_for(replies.get(), 30))[0] != 0x87:
-            pass
-        nxt = struct.unpack_from("<I", r, 1)[0]
-    print(f"{dev.name}:")
+async def log(name: str, start: int, auth: lr_auth.AuthOptions | None = None):
+    try:
+        async with lr_auth.open_board(name, service_uuid=U(0), auth=auth, timeout=20.0) as c:
+            dev_name = c.name
+            # this boot's frames on the wall clock: the TIME write is an event too
+            await c.write_gatt_char(TIME, struct.pack("<Q", int(time.time() * 1000)), response=True)
+            replies, packets = asyncio.Queue(), []
+            await c.start_notify(CTRL, lambda _, d: replies.put_nowait(bytes(d)))
+            await c.start_notify(DATA, lambda _, d: packets.append(bytes(d)))
+            await c.write_gatt_char(CTRL, struct.pack("<BI", 7, start), response=True)
+            while (r := await asyncio.wait_for(replies.get(), 30))[0] != 0x87:
+                pass
+            nxt = struct.unpack_from("<I", r, 1)[0]
+    except (TimeoutError, lr_auth.AuthError) as e:
+        sys.exit(str(e))
+    print(f"{dev_name}:")
     for seq, when, boot, ev, args in timeline(log_records(packets)):
         print(f"{seq:6d}  {when:26s} boot {boot:<4d} {ev:11s} {args}")
     print(f"next: lr_sync.py log --from {nxt}")
@@ -520,19 +522,19 @@ def gain_kept(status: bytes) -> bool | None:
     return not status[54] & 1 if len(status) > 54 else None
 
 
-async def gain(name: str, db: float | None):
+async def gain(name: str, db: float | None, auth: lr_auth.AuthOptions | None = None):
     code = None if db is None else gain_code(db)
-    dev = await BleakScanner.find_device_by_filter(
-        lambda d, a: U(0) in a.service_uuids and (a.local_name or "").startswith(name), 20)
-    if not dev:
-        sys.exit("no device")
-    async with BleakClient(dev) as c:
-        if code is not None:  # an ATT error (0x13 out of range) raises here; NVS takes it later, no time promised
-            await c.write_gatt_char(CTRL, bytes([0x21, code]), response=True)
-            await asyncio.sleep(0.5)
-        status = await c.read_gatt_char(TIME)
+    try:
+        async with lr_auth.open_board(name, service_uuid=U(0), auth=auth, timeout=20.0) as c:
+            dev_name = c.name
+            if code is not None:  # an ATT error (0x13 out of range) raises here; NVS takes it later, no time promised
+                await c.write_gatt_char(CTRL, bytes([0x21, code]), response=True)
+                await asyncio.sleep(0.5)
+            status = await c.read_gatt_char(TIME)
+    except (TimeoutError, lr_auth.AuthError) as e:
+        sys.exit(str(e))
     got, kept = gain_db(status), gain_kept(status)
-    print(f"{dev.name}: mic gain {'unknown (firmware without it)' if got is None else f'{got:+.1f} dB'}"
+    print(f"{dev_name}: mic gain {'unknown (firmware without it)' if got is None else f'{got:+.1f} dB'}"
           + ("" if kept is not False else ", NOT kept in NVS: the next boot takes another (lr_sync.py log: GAIN)"))
 
 
@@ -649,12 +651,13 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--selftest"]:
         sys.exit(selftest())
     arg = lambda k, default=None: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else default
+    auth = lr_auth.auth_options_from_argv(sys.argv)
     if sys.argv[1] == "log":
-        sys.exit(asyncio.run(log(arg("--name", "LR-"), int(arg("--from", 0)))))
+        sys.exit(asyncio.run(log(arg("--name", "LR-"), int(arg("--from", 0)), auth)))
     if sys.argv[1] == "gain":
         v = sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith("--") else None
-        sys.exit(asyncio.run(gain(arg("--name", "LR-"), None if v is None else float(v))))
+        sys.exit(asyncio.run(gain(arg("--name", "LR-"), None if v is None else float(v), auth)))
     d = Path(sys.argv[1])
     d.mkdir(parents=True, exist_ok=True)
     asyncio.run(main(d, "--delete" in sys.argv, arg("--name", "LR-"), float(arg("--follow", 0)), arg("--server"),
-                     arg("--token", "")))
+                     arg("--token", ""), auth))

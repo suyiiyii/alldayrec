@@ -18,6 +18,8 @@ import sys
 import time
 from datetime import datetime, timedelta
 
+import lr_auth
+
 U = lambda n: f"7c3e{n:04x}-1a2b-4c5d-8e9f-6c6976657265"
 TIME, CTRL, LIVE = U(1), U(2), U(4)
 MIC, CODEC, CARD, LED, ADV, PARAM, HOLD, WRITES, ONLINE_VAD = range(1, 10)
@@ -77,25 +79,29 @@ def cmd_bytes(sub, a=0, b=0, c=0, d=0):
 class Rec:
     """One link to the recorder: commands, their replies, LIVE followed and acked like the app."""
 
-    def __init__(self, name):
-        self.name, self.c, self.replies, self.live_at, self.live_n = name, None, None, None, 0
+    def __init__(self, name, auth: lr_auth.AuthOptions | None = None):
+        self.name, self.auth, self._conn, self.c, self.replies, self.live_at, self.live_n = name, auth, None, None, None, None, 0
         self.lock = asyncio.Lock()  # one CTRL write at a time: bleak on macOS lost one of two at once (a hang)
 
     async def connect(self, timeout=90):
-        from bleak import BleakClient, BleakScanner
         t0 = time.monotonic()
         while time.monotonic() - t0 < timeout:
-            dev = await BleakScanner.find_device_by_name(self.name, timeout=10)
-            if dev is None:
-                continue
             try:
-                self.c = BleakClient(dev)
-                await self.c.connect(timeout=15)
+                self._conn = lr_auth.open_board(self.name, exact=True, auth=self.auth, timeout=10.0)
+                self.c = await self._conn.__aenter__()
                 self.replies = asyncio.Queue()
                 await self.c.start_notify(CTRL, lambda _, d: self.replies.put_nowait(bytes(d)))
                 await self.c.write_gatt_char(TIME, struct.pack("<Q", int(time.time() * 1000)), response=True)
                 return
+            except lr_auth.AuthError:
+                raise
             except Exception as e:  # noqa: BLE001 -- a link that failed coming up: try again
+                if self._conn:
+                    try:
+                        await self._conn.__aexit__(None, None, None)
+                    except Exception:
+                        pass
+                    self._conn = self.c = None
                 print(f"connect: {type(e).__name__}: {e}", flush=True)
                 await asyncio.sleep(2)
         raise RuntimeError(f"{self.name} not connectable for {timeout} s (a phone holding it?)")
@@ -125,8 +131,9 @@ class Rec:
                     await self.c.write_gatt_char(CTRL, struct.pack("<BII", 8, *self.live_at), response=True)
 
     async def close(self):
-        if self.c and self.c.is_connected:
-            await self.c.disconnect()
+        if self._conn:
+            await self._conn.__aexit__(None, None, None)
+            self._conn = self.c = None
 
 
 async def set_parts(r, on, adv, writes=(0, 0)):
@@ -138,9 +145,9 @@ async def set_parts(r, on, adv, writes=(0, 0)):
     return await r.send(ADV, adv)
 
 
-async def run(name, out, secs, only):
+async def run(name, out, secs, only, auth: lr_auth.AuthOptions | None = None):
     states = [s for s in STATES if not only or s[0] in only]
-    r = Rec(name)
+    r = Rec(name, auth=auth)
     await r.connect()
     print(f"connected {name}: {await r.send(0)}", flush=True)
     fh = open(out, "a", newline="")
@@ -232,6 +239,7 @@ def main():
     p.add_argument("--secs", type=int, default=60)
     p.add_argument("--only", default="")
     p.add_argument("--skip", type=float, default=5)
+    lr_auth.add_auth_args(p)
     a = p.parse_args()
     if a.what == "stats":
         print("state | link | asked | got ms | mean mA | P1 | P99 | n | OL")
@@ -239,10 +247,10 @@ def main():
             m = f"{r['mean']:.3f} | {r['p1']:.3f} | {r['p99']:.3f}" if r["n"] else "- | - | -"
             print(f"{r['state']} | {r['link']} | {r['asked']} | {r['got']} | {m} | {r['n']} | {r['ol']}")
     elif a.what == "run":
-        asyncio.run(run(a.name, a.out, a.secs, set(filter(None, a.only.split(",")))))
+        asyncio.run(run(a.name, a.out, a.secs, set(filter(None, a.only.split(","))), lr_auth.auth_options_from_args(a)))
     else:
         async def cmds():
-            r = Rec(a.name)
+            r = Rec(a.name, auth=lr_auth.auth_options_from_args(a))
             await r.connect()
             nums = [int(x, 0) for x in a.args] or [0]
             print(await r.send(nums[0], *nums[1:5]))
